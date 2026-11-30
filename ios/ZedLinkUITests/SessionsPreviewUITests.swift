@@ -16,7 +16,9 @@ final class SessionsPreviewUITests: XCTestCase {
         XCTAssertTrue(app.staticTexts["Improve project navigation"].exists)
         app.buttons["pin-demo-nav"].tap()
         XCTAssertTrue(app.staticTexts["No matching sessions"].exists)
-        app.buttons["session-filter-All"].tap()
+        app.buttons["Show all sessions"].tap()
+        XCTAssertTrue(app.staticTexts["Review deployment changes"].exists)
+        XCTAssertTrue(app.staticTexts["Improve project navigation"].exists)
         let image = XCTAttachment(screenshot: app.screenshot())
         image.name = "Sessions-demo-dark"; image.lifetime = .keepAlways; add(image)
     }

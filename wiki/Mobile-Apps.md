@@ -58,7 +58,11 @@ adb install -r android/app/build/outputs/apk/debug/app-debug.apk
 
 Android rejects an update signed by a different key. Uninstalling clears app data and requires pairing again.
 
-Every Android UI change must increment version/build metadata. When reporting a problem, copy **Settings → Help & about → Version, build, and interface revision**. The current source declares version **0.2.16 (18)** and interface revision **2026.10.30.2**; that identifies source metadata, not a verified installed APK.
+Every Android UI change must increment version/build metadata. When reporting a problem, copy **Settings → Help & about → Version, build, and interface revision**. The current source declares version **0.2.18 (20)** and interface revision **2026.11.30.1**; that identifies source metadata, not a verified installed APK.
+
+## Finding a session and copying a reply
+
+In Sessions, use **Show all sessions** to clear a search and its activity filter together. The pin beside a recently opened session works the same way as the pin in the main list. To search the loaded messages on either phone, open **Session actions → Find in conversation**. After an assistant answer, **Copy reply** copies its Markdown to the phone clipboard and briefly shows **Copied**. Thinking stays in its own disclosure.
 
 ## Pairing
 

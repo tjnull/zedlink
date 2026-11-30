@@ -50,7 +50,9 @@ struct SessionsView: View {
                                 Button { filter = label; dismissZedLinkKeyboard() } label: {
                                     Text(label).font(.subheadline).foregroundStyle(filter == label ? ZLTheme.ink : ZLTheme.muted)
                                         .frame(minHeight: 44).overlay(alignment: .bottom) { if filter == label { Rectangle().fill(ZLTheme.ink).frame(height: 2) } }
-                                }.buttonStyle(.plain).accessibilityIdentifier("session-filter-" + label)
+                                }.buttonStyle(.plain)
+                                    .accessibilityAddTraits(filter == label ? .isSelected : [])
+                                    .accessibilityIdentifier("session-filter-" + label)
                             }
                         }.padding(.horizontal, 16)
                     }
@@ -64,27 +66,26 @@ struct SessionsView: View {
                     if !recentThreads.isEmpty {
                         SectionLabel("Recently opened").padding(.horizontal, 16).padding(.top, 8)
                         ForEach(recentThreads) { thread in
-                            NavigationLink(value: thread.id) {
-                                SessionRow(thread: thread, live: session.state == .live && session.threads.contains(where: { $0.id == thread.id }), updated: library.updated.contains(key(thread)))
-                            }.buttonStyle(.plain).accessibilityIdentifier("thread-" + thread.id)
-                                .allowsHitTesting(!session.demoPreview)
-                                .simultaneousGesture(TapGesture().onEnded { dismissZedLinkKeyboard(); library.opened(key(thread)) })
+                            sessionLink(thread)
                             Hairline().padding(.leading, 16)
                         }
                     }
                     if visibleThreads.isEmpty {
                         VStack(alignment: .leading, spacing: 8) {
                             Text(session.profile == nil ? "Choose a connection" : session.visibleThreads.isEmpty ? (session.state == .live ? "No exposed sessions" : "Sessions unavailable") : "No matching sessions").font(.headline)
-                            Text(session.profile == nil ? "Pair a private gateway in Connections." : session.visibleThreads.isEmpty ? (session.state == .live ? "Expose a conversation with /remote-control in desktop Zed, or create a session using +." : "Reconnect to refresh your sessions.") : "Try another search or filter.").font(.subheadline).foregroundStyle(ZLTheme.muted)
-                            if session.profile == nil {
+                            Text(session.profile == nil ? "Pair a private gateway in Connections." : session.visibleThreads.isEmpty ? (session.state == .live ? "Open a conversation in desktop Zed and enter /remote-control to see it here." : "Reconnect to refresh your sessions.") : "Try another search or filter.").font(.subheadline).foregroundStyle(ZLTheme.muted)
+                            if !session.visibleThreads.isEmpty {
+                                Button("Show all sessions") {
+                                    search = ""
+                                    filter = "All"
+                                    dismissZedLinkKeyboard()
+                                }.buttonStyle(.bordered)
+                            } else if session.profile == nil {
                                 Button("Open Connections") { session.showConnections = true }
                                     .buttonStyle(ZLPrimaryButtonStyle())
                             } else if session.state != .live {
                                 Button("Reconnect") { Task { await session.refresh() } }
                                     .buttonStyle(.bordered).disabled(session.state == .connecting || session.state == .reconnecting)
-                            } else if session.visibleThreads.isEmpty && session.capabilities.contains("thread.create") {
-                                Button("Create Agent session") { showingNewSession = true }
-                                    .buttonStyle(.bordered)
                             }
                         }.padding(20)
                     }
@@ -96,17 +97,7 @@ struct SessionsView: View {
                             HStack { SectionLabel(group); Spacer(); Text("\(rows.count)").font(.caption.monospaced()).foregroundStyle(ZLTheme.muted) }
                                 .padding(.horizontal, 16).padding(.top, 18).padding(.bottom, 6)
                             ForEach(rows) { thread in
-                                HStack(spacing: 0) {
-                                    NavigationLink(value: thread.id) {
-                                        SessionRow(thread: thread, live: session.state == .live && session.threads.contains(where: { $0.id == thread.id }), updated: library.updated.contains(key(thread)))
-                                    }.buttonStyle(.plain).accessibilityIdentifier("thread-" + thread.id)
-                                        .allowsHitTesting(!session.demoPreview)
-                                        .simultaneousGesture(TapGesture().onEnded { dismissZedLinkKeyboard(); library.opened(key(thread)) })
-                                    Button { library.toggle(key(thread)) } label: {
-                                        Image(systemName: library.pins.contains(key(thread)) ? "pin.fill" : "pin")
-                                            .foregroundStyle(library.pins.contains(key(thread)) ? ZLTheme.focus : ZLTheme.muted).frame(width: 44, height: 44)
-                                    }.accessibilityLabel(library.pins.contains(key(thread)) ? "Unpin session" : "Pin session").accessibilityIdentifier("pin-" + thread.id)
-                                }
+                                sessionLink(thread)
                                 Hairline().padding(.leading, 16)
                             }
                         }
@@ -117,10 +108,6 @@ struct SessionsView: View {
                 .onSubmit(of: .search) { dismissZedLinkKeyboard() }
                 .toolbar(.visible, for: .navigationBar).navigationTitle("Sessions").navigationBarTitleDisplayMode(.inline)
                 .toolbar {
-                    ToolbarItem(placement: .topBarTrailing) {
-                        Button { showingNewSession = true } label: { Image(systemName: "plus") }
-                            .disabled(session.state != .live || !session.capabilities.contains("thread.create")).accessibilityLabel("Create Agent session")
-                    }
                     ToolbarItem(placement: .topBarTrailing) {
                         Button { Task { await session.refresh() } } label: { Image(systemName: "arrow.clockwise") }
                             .disabled(session.profile == nil).accessibilityLabel("Refresh sessions").accessibilityIdentifier("reconnect")
@@ -137,6 +124,20 @@ struct SessionsView: View {
                 .refreshable { await session.refresh() }
         }
     }
+    private func sessionLink(_ thread: NativeThread) -> some View {
+        HStack(spacing: 0) {
+            NavigationLink(value: thread.id) {
+                SessionRow(thread: thread, live: session.state == .live && session.threads.contains(where: { $0.id == thread.id }), updated: library.updated.contains(key(thread)))
+            }.buttonStyle(.plain).accessibilityIdentifier("thread-" + thread.id)
+                .allowsHitTesting(!session.demoPreview)
+                .simultaneousGesture(TapGesture().onEnded { dismissZedLinkKeyboard(); library.opened(key(thread)) })
+            Button { library.toggle(key(thread)) } label: {
+                Image(systemName: library.pins.contains(key(thread)) ? "pin.fill" : "pin")
+                    .foregroundStyle(library.pins.contains(key(thread)) ? ZLTheme.focus : ZLTheme.muted).frame(width: 44, height: 44)
+            }.accessibilityLabel(library.pins.contains(key(thread)) ? "Unpin session" : "Pin session").accessibilityIdentifier("pin-" + thread.id)
+        }
+    }
+
     private var connectionHeader: some View {
         HStack(spacing: 8) {
             Menu {
@@ -1489,14 +1490,24 @@ struct NativeMessageView: View, Equatable {
         ([message.body] + message.reasoning).filter { !$0.isEmpty }.joined(separator: "\n\n")
     }
 
+    @State private var copied = false
+
     private var copyMessageButton: some View {
-        Button { UIPasteboard.general.string = selectableText } label: {
-            Image(systemName: "doc.on.doc")
+        Button {
+            UIPasteboard.general.string = message.kind == .assistant ? message.body : selectableText
+            copied = true
+        } label: {
+            Label(copied ? "Copied" : message.kind == .assistant ? "Copy reply" : "Copy",
+                  systemImage: copied ? "checkmark" : "doc.on.doc")
                 .font(.caption).foregroundStyle(ZLTheme.muted)
-                .frame(width: 44, height: 44)
+                .frame(minWidth: 44, minHeight: 44)
+        }
+        .task(id: copied) {
+            guard copied else { return }
+            do { try await Task.sleep(for: .seconds(2)); copied = false } catch {}
         }
         .buttonStyle(.plain)
-        .accessibilityLabel("Copy entire message")
+        .accessibilityLabel(copied ? "Copied" : message.kind == .assistant ? "Copy reply" : "Copy entire message")
         .accessibilityIdentifier("copy-message-\(message.id)")
     }
 
@@ -1516,7 +1527,7 @@ struct NativeMessageView: View, Equatable {
                     NativeMarkdownView(markdown: message.body)
                 }
                 .padding(.horizontal, 14).padding(.vertical, 11)
-                .background(ZLTheme.raised)
+                .background(ZLTheme.raised, in: RoundedRectangle(cornerRadius: 16))
             }
             .padding(.horizontal, 14).padding(.vertical, 12)
         case .tool:
@@ -1526,12 +1537,15 @@ struct NativeMessageView: View, Equatable {
                 HStack(spacing: 4) {
                     SectionLabel(message.label)
                     Spacer(minLength: 0)
-                    if !selectableText.isEmpty { copyMessageButton }
+                    if message.kind != .assistant && !selectableText.isEmpty { copyMessageButton }
                 }
                 ForEach(Array(message.reasoning.enumerated()), id: \.offset) { _, thought in
                     ThinkingDisclosure(thought: thought, live: thinkingLive)
                 }
-                if !message.body.isEmpty { NativeMarkdownView(markdown: message.body) }
+                if !message.body.isEmpty {
+                    NativeMarkdownView(markdown: message.body)
+                    if message.kind == .assistant { copyMessageButton }
+                }
             }
             .padding(.horizontal, 16).padding(.vertical, 14)
             .frame(maxWidth: .infinity, alignment: .leading)

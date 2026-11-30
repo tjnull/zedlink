@@ -152,15 +152,15 @@ private fun SessionsScreen(state: AppState, model: ZedLinkViewModel, showConnect
     LazyColumn(Modifier.fillMaxSize()) {
         item {
             Header("Sessions", "") {
-                Row {
-                    IconButton(onClick = { showingNew = true }, enabled = state.live && "thread.create" in state.capabilities) { Icon(Icons.Default.Add, "Create Agent session", tint = Ink) }
-                    IconButton(onClick = model::refresh, enabled = state.profile != null) { Icon(Icons.Default.Refresh, "Refresh", tint = Ink) }
-                }
+                IconButton(onClick = model::refresh, enabled = state.profile != null) { Icon(Icons.Default.Refresh, "Refresh sessions") }
             }
-            if (state.profile == null) TextButton(onClick = showConnections) { Text("Choose a connection") } else ConnectionStrip(state, model)
+            if (state.profile != null) ConnectionStrip(state, model)
             if (state.issue.isNotBlank()) Notice(state.issue)
             OutlinedTextField(query, { query = it }, modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
-                placeholder = { Text("Search sessions or agents") }, leadingIcon = { Icon(Icons.Default.Search, null) },
+                label = { Text("Search sessions or agents") }, leadingIcon = { Icon(Icons.Default.Search, null) },
+                trailingIcon = {
+                    if (query.isNotEmpty()) IconButton(onClick = { query = "" }) { Icon(Icons.Default.Close, "Clear search") }
+                },
                 singleLine = true, shape = RoundedCornerShape(16.dp))
             Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -187,7 +187,21 @@ private fun SessionsScreen(state: AppState, model: ZedLinkViewModel, showConnect
         if (threads.isEmpty()) item {
             Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(if (state.profile == null) "Choose a connection" else if (state.threads.isEmpty()) { if (state.live) "No exposed sessions" else "Sessions unavailable" } else "No matching sessions", fontSize = 19.sp)
-                Text(if (state.threads.isEmpty()) "Expose a conversation with /remote-control in desktop Zed, or create a session using +." else "Try another search or filter.", color = Muted)
+                when {
+                    state.threads.isNotEmpty() -> {
+                        Text("Try another search or filter.", color = Muted)
+                        OutlinedButton(onClick = { query = ""; filter = "All"; focusManager.clearFocus() }) { Text("Show all sessions") }
+                    }
+                    state.profile == null -> {
+                        Text("Pair a private gateway in Connections.", color = Muted)
+                        Button(onClick = showConnections) { Text("Open Connections") }
+                    }
+                    state.live -> Text("Open a conversation in desktop Zed and enter /remote-control to see it here.", color = Muted)
+                    else -> {
+                        Text("Reconnect to refresh your sessions.", color = Muted)
+                        OutlinedButton(onClick = model::refresh, enabled = !state.connecting) { Text("Reconnect") }
+                    }
+                }
             }
         }
         listOf("Needs attention", "Running", "Ready & other").forEach { group ->
@@ -331,6 +345,7 @@ private fun ConversationScreen(state: AppState, model: ZedLinkViewModel) {
     var showClipboard by remember { mutableStateOf(false) }
     if (showClipboard) RemoteClipboardDialog(state, model, model::setDraft, { showClipboard = false }, "prompt")
     var showActions by remember { mutableStateOf(false) }
+    var searchOpen by rememberSaveable(state.selectedThreadId) { mutableStateOf(false) }
     var showRename by remember { mutableStateOf(false) }
     var showUnexpose by remember { mutableStateOf(false) }
     var showContextPage by remember { mutableStateOf<String?>(null) }
@@ -376,6 +391,8 @@ private fun ConversationScreen(state: AppState, model: ZedLinkViewModel) {
             Box {
                 IconButton(onClick = { showActions = true }) { Icon(Icons.Default.MoreVert, "Session actions", tint = Ink) }
                 DropdownMenu(expanded = showActions, onDismissRequest = { showActions = false }) {
+                    DropdownMenuItem(text = { Text("Find in conversation") }, leadingIcon = { Icon(Icons.Default.Search, null) },
+                        enabled = snapshot != null, onClick = { showActions = false; searchOpen = true })
                     DropdownMenuItem(text = { Text("Agent history") }, onClick = { showActions = false; showAgentHistory = true })
                     DropdownMenuItem(text = { Text("Agent settings") }, onClick = { showActions = false; showAgentSettings = true })
                     if (state.delivery.startsWith("Delivery unknown") && state.live && !state.sending) {
@@ -396,7 +413,7 @@ private fun ConversationScreen(state: AppState, model: ZedLinkViewModel) {
         Rule()
         if (state.issue.isNotBlank()) Notice(state.issue)
         if (snapshot == null) Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) { CircularProgressIndicator(color = Ink) }
-        else Messages(snapshot, model, Modifier.weight(1f))
+        else Messages(snapshot, model, searchOpen, { searchOpen = false }, Modifier.weight(1f))
         snapshot?.agentError?.let { error ->
             Column(Modifier.fillMaxWidth().background(Surface).padding(12.dp)) {
                 Text(error.title, color = Warning, fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
@@ -615,14 +632,13 @@ private fun diffSection(content: String, path: String): String? {
 }
 
 @Composable
-private fun Messages(snapshot: ThreadSnapshot, model: ZedLinkViewModel, modifier: Modifier = Modifier) {
+private fun Messages(snapshot: ThreadSnapshot, model: ZedLinkViewModel, searchOpen: Boolean, closeSearch: () -> Unit, modifier: Modifier = Modifier) {
     var selectedChildId by remember(snapshot.threadId) { mutableStateOf<String?>(null) }
     val list = rememberLazyListState()
     val scrollScope = rememberCoroutineScope()
     var rewindPoint by remember { mutableStateOf<NativeRewindPoint?>(null) }
     var following by remember(snapshot.threadId) { mutableStateOf(true) }
     var lastReadTotal by remember(snapshot.threadId) { mutableIntStateOf(snapshot.totalEntries) }
-    var searchOpen by rememberSaveable(snapshot.threadId) { mutableStateOf(false) }
     var searchQuery by rememberSaveable(snapshot.threadId) { mutableStateOf("") }
     var chosenMatch by remember(snapshot.threadId) { mutableIntStateOf(-1) }
     val matches = remember(snapshot.entries, snapshot.entryStartIndex, searchQuery) {
@@ -666,15 +682,17 @@ private fun Messages(snapshot: ThreadSnapshot, model: ZedLinkViewModel, modifier
         if (following && snapshot.entries.isNotEmpty()) list.scrollToItem(maxOf(0, list.layoutInfo.totalItemsCount - 1))
     }
     Column(modifier.fillMaxWidth()) {
-    Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-        TextButton(onClick = { searchOpen = !searchOpen; if (!searchOpen) { searchQuery = ""; chosenMatch = -1 } }) {
-            Text(if (searchOpen) "Close search" else "Search conversation")
-        }
-        if (searchOpen) Text("Loaded entries only", color = Muted, fontSize = 11.sp)
-    }
     if (searchOpen) {
-        OutlinedTextField(searchQuery, { searchQuery = it; chosenMatch = -1 }, modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp),
-            label = { Text("Find in loaded conversation") }, singleLine = true)
+        val searchFocus = remember { FocusRequester() }
+        LaunchedEffect(Unit) { searchFocus.requestFocus() }
+        OutlinedTextField(searchQuery, { searchQuery = it; chosenMatch = -1 },
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp).focusRequester(searchFocus),
+            label = { Text("Find in loaded conversation") }, singleLine = true,
+            trailingIcon = {
+                IconButton(onClick = { searchQuery = ""; chosenMatch = -1; closeSearch() }) {
+                    Icon(Icons.Default.Close, "Close search")
+                }
+            })
         if (searchQuery.isNotBlank()) Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
             val selected = matches.indexOf(chosenMatch)
             Text(if (matches.isEmpty()) "No matches in loaded entries" else "${if (selected < 0) 0 else selected + 1} of ${matches.size}",
@@ -846,14 +864,14 @@ private fun ActivityPanel(snapshot: ThreadSnapshot) {
 }
 
 @Composable
-private fun Message(entry: NativeEntry, thinkingLive: Boolean = false) {
+internal fun Message(entry: NativeEntry, thinkingLive: Boolean = false) {
     var reasoningExpanded by remember(entry.reasoning, thinkingLive) { mutableStateOf(thinkingLive) }
     when (entry.kind) {
         EntryKind.TOOL -> ToolCard(entry)
         EntryKind.USER -> Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
             Spacer(Modifier.width(42.dp))
             Column(Modifier.weight(1f).wrapContentWidth(Alignment.End).widthIn(max = 760.dp)
-                .background(Raised).padding(horizontal = 14.dp, vertical = 11.dp)) {
+                .background(Raised, RoundedCornerShape(16.dp)).padding(horizontal = 14.dp, vertical = 11.dp)) {
                 Text(entry.label.uppercase(), color = Subtle, fontSize = 10.sp, fontFamily = FontFamily.Monospace,
                     fontWeight = FontWeight.SemiBold)
                 SelectionContainer { MarkdownLikeText(entry.body) }
@@ -871,6 +889,16 @@ private fun Message(entry: NativeEntry, thinkingLive: Boolean = false) {
                 }
             }
             SelectionContainer { MarkdownLikeText(entry.body) }
+            if (entry.kind == EntryKind.ASSISTANT && entry.body.isNotEmpty()) {
+                val clipboard = LocalClipboardManager.current
+                var copied by remember { mutableStateOf(false) }
+                LaunchedEffect(copied) { if (copied) { delay(2000); copied = false } }
+                TextButton(onClick = { clipboard.setText(AnnotatedString(entry.body)); copied = true }) {
+                    Icon(if (copied) Icons.Default.Check else Icons.Default.ContentCopy, null, Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text(if (copied) "Copied" else "Copy reply")
+                }
+            }
         }
     }
     Rule(14.dp)
