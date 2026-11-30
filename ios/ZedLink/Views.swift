@@ -35,75 +35,7 @@ struct SessionsView: View {
     }
     var body: some View {
         NavigationStack(path: $navigationPath) {
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 0) {
-                    connectionHeader
-                    if session.demoPreview { Text("DEMO PREVIEW · Sample sessions, no live connection").font(.caption).foregroundStyle(ZLTheme.warning).padding(.horizontal, 16).padding(.vertical, 8) }
-                    if !session.issue.isEmpty { SessionIssueBanner() }
-                    if session.visibleThreads.contains(where: { thread in !session.threads.contains(where: { $0.id == thread.id }) }) {
-                        Text(session.state == .live ? "Saved sessions · expose in desktop Zed to update" : session.state == .connecting ? "Saved sessions · reconciling with desktop Zed" : "Saved sessions · reconnect to update")
-                            .font(.caption).foregroundStyle(ZLTheme.warning).padding(.horizontal, 16).padding(.vertical, 8)
-                    }
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 16) {
-                            ForEach(["All", "Needs attention", "Running", "Pinned"], id: \.self) { label in
-                                Button { filter = label; dismissZedLinkKeyboard() } label: {
-                                    Text(label).font(.subheadline).foregroundStyle(filter == label ? ZLTheme.ink : ZLTheme.muted)
-                                        .frame(minHeight: 44).overlay(alignment: .bottom) { if filter == label { Rectangle().fill(ZLTheme.ink).frame(height: 2) } }
-                                }.buttonStyle(.plain)
-                                    .accessibilityAddTraits(filter == label ? .isSelected : [])
-                                    .accessibilityIdentifier("session-filter-" + label)
-                            }
-                        }.padding(.horizontal, 16)
-                    }
-                    Hairline()
-                    if session.state == .live && session.capabilities.contains("thread.create") {
-                        Button { showingNewSession = true } label: {
-                            Label("New Agent session", systemImage: "plus.circle.fill")
-                                .frame(maxWidth: .infinity, alignment: .leading).frame(minHeight: 44)
-                        }.buttonStyle(.bordered).padding(.horizontal, 16).padding(.vertical, 10)
-                    }
-                    if !recentThreads.isEmpty {
-                        SectionLabel("Recently opened").padding(.horizontal, 16).padding(.top, 8)
-                        ForEach(recentThreads) { thread in
-                            sessionLink(thread)
-                            Hairline().padding(.leading, 16)
-                        }
-                    }
-                    if visibleThreads.isEmpty {
-                        VStack(alignment: .leading, spacing: 8) {
-                            Text(session.profile == nil ? "Choose a connection" : session.visibleThreads.isEmpty ? (session.state == .live ? "No exposed sessions" : "Sessions unavailable") : "No matching sessions").font(.headline)
-                            Text(session.profile == nil ? "Pair a private gateway in Connections." : session.visibleThreads.isEmpty ? (session.state == .live ? "Open a conversation in desktop Zed and enter /remote-control to see it here." : "Reconnect to refresh your sessions.") : "Try another search or filter.").font(.subheadline).foregroundStyle(ZLTheme.muted)
-                            if !session.visibleThreads.isEmpty {
-                                Button("Show all sessions") {
-                                    search = ""
-                                    filter = "All"
-                                    dismissZedLinkKeyboard()
-                                }.buttonStyle(.bordered)
-                            } else if session.profile == nil {
-                                Button("Open Connections") { session.showConnections = true }
-                                    .buttonStyle(ZLPrimaryButtonStyle())
-                            } else if session.state != .live {
-                                Button("Reconnect") { Task { await session.refresh() } }
-                                    .buttonStyle(.bordered).disabled(session.state == .connecting || session.state == .reconnecting)
-                            }
-                        }.padding(20)
-                    }
-                    ForEach(groups, id: \.self) { group in
-                        let rows = visibleThreads.filter { thread in
-                            SessionActivity(thread).group == group && !recentThreads.contains { $0.id == thread.id }
-                        }
-                        if !rows.isEmpty {
-                            HStack { SectionLabel(group); Spacer(); Text("\(rows.count)").font(.caption.monospaced()).foregroundStyle(ZLTheme.muted) }
-                                .padding(.horizontal, 16).padding(.top, 18).padding(.bottom, 6)
-                            ForEach(rows) { thread in
-                                sessionLink(thread)
-                                Hairline().padding(.leading, 16)
-                            }
-                        }
-                    }
-                }.padding(.bottom, 16)
-            }.background(ZLTheme.background).scrollDismissesKeyboard(.interactively)
+            sessionList.background(ZLTheme.background).scrollDismissesKeyboard(.interactively)
                 .searchable(text: $search, placement: .navigationBarDrawer(displayMode: .always), prompt: "Search sessions and agents")
                 .onSubmit(of: .search) { dismissZedLinkKeyboard() }
                 .toolbar(.visible, for: .navigationBar).navigationTitle("Sessions").navigationBarTitleDisplayMode(.inline)
@@ -124,6 +56,90 @@ struct SessionsView: View {
                 .refreshable { await session.refresh() }
         }
     }
+    private var sessionList: some View {
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 0) {
+                connectionHeader
+                if session.demoPreview { Text("DEMO PREVIEW · Sample sessions, no live connection").font(.caption).foregroundStyle(ZLTheme.warning).padding(.horizontal, 16).padding(.vertical, 8) }
+                if !session.issue.isEmpty { SessionIssueBanner() }
+                if session.visibleThreads.contains(where: { thread in !session.threads.contains(where: { $0.id == thread.id }) }) {
+                    Text(session.state == .live ? "Saved sessions · expose in desktop Zed to update" : session.state == .connecting ? "Saved sessions · reconciling with desktop Zed" : "Saved sessions · reconnect to update")
+                        .font(.caption).foregroundStyle(ZLTheme.warning).padding(.horizontal, 16).padding(.vertical, 8)
+                }
+                filterBar
+                Hairline()
+                if session.state == .live && session.capabilities.contains("thread.create") {
+                    Button { showingNewSession = true } label: {
+                        Label("New Agent session", systemImage: "plus.circle.fill")
+                            .frame(maxWidth: .infinity, alignment: .leading).frame(minHeight: 44)
+                    }.buttonStyle(.bordered).padding(.horizontal, 16).padding(.vertical, 10)
+                }
+                if !recentThreads.isEmpty {
+                    SectionLabel("Recently opened").padding(.horizontal, 16).padding(.top, 8)
+                    ForEach(recentThreads) { thread in
+                        sessionLink(thread)
+                        Hairline().padding(.leading, 16)
+                    }
+                }
+                if visibleThreads.isEmpty {
+                    emptyState
+                }
+                groupedSessions
+            }.padding(.bottom, 16)
+        }
+    }
+
+    private var filterBar: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 16) {
+                ForEach(["All", "Needs attention", "Running", "Pinned"], id: \.self) { label in
+                    Button { filter = label; dismissZedLinkKeyboard() } label: {
+                        Text(label).font(.subheadline).foregroundStyle(filter == label ? ZLTheme.ink : ZLTheme.muted)
+                            .frame(minHeight: 44).overlay(alignment: .bottom) { if filter == label { Rectangle().fill(ZLTheme.ink).frame(height: 2) } }
+                    }.buttonStyle(.plain)
+                        .accessibilityAddTraits(filter == label ? .isSelected : [])
+                        .accessibilityIdentifier("session-filter-" + label)
+                }
+            }.padding(.horizontal, 16)
+        }
+    }
+
+    private var emptyState: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(session.profile == nil ? "Choose a connection" : session.visibleThreads.isEmpty ? (session.state == .live ? "No exposed sessions" : "Sessions unavailable") : "No matching sessions").font(.headline)
+            Text(session.profile == nil ? "Pair a private gateway in Connections." : session.visibleThreads.isEmpty ? (session.state == .live ? "Open a conversation in desktop Zed and enter /remote-control to see it here." : "Reconnect to refresh your sessions.") : "Try another search or filter.").font(.subheadline).foregroundStyle(ZLTheme.muted)
+            if !session.visibleThreads.isEmpty {
+                Button("Show all sessions") {
+                    search = ""
+                    filter = "All"
+                    dismissZedLinkKeyboard()
+                }.buttonStyle(.bordered)
+            } else if session.profile == nil {
+                Button("Open Connections") { session.showConnections = true }
+                    .buttonStyle(ZLPrimaryButtonStyle())
+            } else if session.state != .live {
+                Button("Reconnect") { Task { await session.refresh() } }
+                    .buttonStyle(.bordered).disabled(session.state == .connecting || session.state == .reconnecting)
+            }
+        }.padding(20)
+    }
+
+    private var groupedSessions: some View {
+        ForEach(groups, id: \.self) { group in
+            let rows = visibleThreads.filter { thread in
+                SessionActivity(thread).group == group && !recentThreads.contains { $0.id == thread.id }
+            }
+            if !rows.isEmpty {
+                HStack { SectionLabel(group); Spacer(); Text("\(rows.count)").font(.caption.monospaced()).foregroundStyle(ZLTheme.muted) }
+                    .padding(.horizontal, 16).padding(.top, 18).padding(.bottom, 6)
+                ForEach(rows) { thread in
+                    sessionLink(thread)
+                    Hairline().padding(.leading, 16)
+                }
+            }
+        }
+    }
+
     private func sessionLink(_ thread: NativeThread) -> some View {
         HStack(spacing: 0) {
             NavigationLink(value: thread.id) {
@@ -288,6 +304,10 @@ private struct SessionRow: View {
     }
 
     var body: some View {
+        withDialogs(screen)
+    }
+
+    private var transcriptLayout: some View {
         VStack(spacing: 0) {
             SessionIssueBanner()
             if let snapshot = session.snapshot, snapshot.threadID == threadID {
@@ -350,6 +370,10 @@ private struct SessionRow: View {
                 }.frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
+    }
+
+    private var screen: some View {
+        transcriptLayout
         .background(ZLTheme.background)
         .safeAreaInset(edge: .bottom, spacing: 0) { composer }
         .safeAreaInset(edge: .top, spacing: 0) { conversationHeader }
@@ -462,6 +486,10 @@ private struct SessionRow: View {
             } catch { if scope == session.operationScope { session.reportIssue("Image unavailable: " + error.localizedDescription) } }
             self.composerPhoto = nil
         }
+    }
+
+    private func withDialogs(_ screen: some View) -> some View {
+        screen
         .confirmationDialog("Clear uncertain delivery?", isPresented: $showingClearConfirmation) {
             Button("Clear locally", role: .destructive) { session.clearPending() }
         } message: {
@@ -501,14 +529,16 @@ private struct SessionRow: View {
                 Task { if await session.unexposeSelectedThread() { dismiss() } }
             }
         } message: { Text("The Agent keeps running in desktop Zed. Remote access to this session stops.") }
-        .confirmationDialog("Rewind this conversation?", isPresented: Binding(
-            get: { rewindPoint != nil }, set: { if !$0 { rewindPoint = nil } }
-        )) {
+        .confirmationDialog("Rewind this conversation?", isPresented: rewindDialogShown) {
             Button("Rewind", role: .destructive) {
                 if let point = rewindPoint { Task { await session.rewind(to: point) } }
                 rewindPoint = nil
             }
         } message: { Text("Messages and Agent edits after this point may be removed.") }
+    }
+
+    private var rewindDialogShown: Binding<Bool> {
+        Binding(get: { rewindPoint != nil }, set: { if !$0 { rewindPoint = nil } })
     }
 
     private func savedConversationBanner(_ message: String) -> some View {
