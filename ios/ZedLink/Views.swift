@@ -372,14 +372,20 @@ private struct SessionRow: View {
         }
     }
 
-    private var screen: some View {
+    private var conversationIdentity: [String] {
+        let exposed = session.threads.contains { $0.id == threadID }
+        return [threadID, session.profile?.id.uuidString ?? "", session.targetID ?? "",
+                session.instanceID ?? "", session.epoch ?? "", String(session.state == .live), String(exposed)]
+    }
+
+    private var conversationLifecycle: some View {
         transcriptLayout
         .background(ZLTheme.background)
         .safeAreaInset(edge: .bottom, spacing: 0) { composer }
         .safeAreaInset(edge: .top, spacing: 0) { conversationHeader }
         .toolbar(.hidden, for: .navigationBar)
         .toolbar(.hidden, for: .tabBar)
-        .task(id: [threadID, session.profile?.id.uuidString ?? "", session.targetID ?? "", session.instanceID ?? "", session.epoch ?? "", String(session.state == .live), String(session.threads.contains(where: { $0.id == threadID }))]) {
+        .task(id: conversationIdentity) {
             guard session.state == .live, session.threads.contains(where: { $0.id == threadID }) else { return }
             if let profile = session.profile, let targetID = session.targetID {
                 let recentKey = SessionLibrary.key(profile: profile.gatewayID, target: targetID, thread: threadID)
@@ -395,6 +401,10 @@ private struct SessionRow: View {
         .onChange(of: session.cachedConversations.count, initial: true) { _, _ in
             if let title = session.cachedConversation(threadID)?.title, lastKnownTitle.isEmpty { lastKnownTitle = title }
         }
+    }
+
+    private var conversationNavigation: some View {
+        conversationLifecycle
         .sheet(isPresented: $showingAgentHistory) { SubagentHistoryView() }
         .sheet(isPresented: $showingConversationSearch) {
             ConversationSearchSheet(threadID: threadID) { index in
@@ -407,6 +417,10 @@ private struct SessionRow: View {
         .sheet(isPresented: Binding(get: { selectedChildID != nil }, set: { if !$0 { selectedChildID = nil } })) {
             if let id = selectedChildID { SubagentReader(childID: id) }
         }
+    }
+
+    private var composerSheets: some View {
+        conversationNavigation
         .sheet(isPresented: $showingCommands, onDismiss: {
             if pendingCommandReplacement != nil { showingCommandReplacement = true }
             else if focusComposerAfterCommand { composerFocused = true; focusComposerAfterCommand = false }
@@ -453,6 +467,10 @@ private struct SessionRow: View {
                 }
             }
         }
+    }
+
+    private var screen: some View {
+        composerSheets
         .sheet(isPresented: $showingModelControls) { SessionModelControls() }
         .sheet(isPresented: Binding(get: { selectedElicitationID != nil }, set: { if !$0 { selectedElicitationID = nil } })) {
             NavigationStack {
