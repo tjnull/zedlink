@@ -64,6 +64,10 @@ Every Android UI change must increment version/build metadata. When reporting a 
 
 In Sessions, use **Show all sessions** to clear a search and its activity filter together. The pin beside a recently opened session works the same way as the pin in the main list. To search the loaded messages on either phone, open **Session actions → Find in conversation**. After an assistant answer, **Copy reply** copies its Markdown to the phone clipboard and briefly shows **Copied**. Thinking stays in its own disclosure.
 
+The November 30 test build passed 26 Android unit tests and 17 tests on an Android 16 emulator. The debug APK is version 0.2.18 (20), interface 2026.11.30.1. [Download the APK archive](https://github.com/tjnull/zedlink/actions/runs/46543950198/artifacts/15438063037) or [view the Android run](https://github.com/tjnull/zedlink/actions/runs/46543950198).
+
+On an iPhone 16 Pro simulator running iOS 18.5, 40 unit tests and the Sessions UI test passed. The preview archive contains the light and dark screenshots and the Xcode result bundle. Physical iPhone installation requires a signed build. [iOS simulator run](https://github.com/tjnull/zedlink/actions/runs/46541898408) · [Download the previews](https://github.com/tjnull/zedlink/actions/runs/46541898408/artifacts/15436734521)
+
 ## Pairing
 
 1. Keep patched Zed and the gateway running.
