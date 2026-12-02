@@ -5,6 +5,7 @@ This serves the current web bundle over HTTP loopback and proxies API requests t
 throwaway TLS gateway/Unix-socket probe. It never attaches to a running Zed instance.
 """
 
+import argparse
 import base64
 import hashlib
 import json
@@ -79,12 +80,14 @@ def preview_server(backend_port, context, gateway_id, state_dir):
                 html = (WEB / "index.html").read_text()
                 html = html.replace("<title>ZedLink · Remote Agent</title>",
                                     '<title>ZedLink · Interactive Mock Preview</title>')
-                html = html.replace("Desktop Agent workspace",
-                                    "Mock workspace · disposable data", 1)
+                html = html.replace("Your agents in Zed",
+                                    "Mock preview", 1)
                 self.respond(200, html.encode(), "text/html; charset=utf-8")
                 return
-            if path in ALLOWED_FILES:
-                asset = WEB / path.lstrip("/")
+            filename = Path(path).name
+            local_artwork = path == f"/icons/agents/{filename}" and filename.endswith(".svg")
+            asset = WEB / path.lstrip("/")
+            if path in ALLOWED_FILES or (local_artwork and asset.is_file()):
                 content_type = mimetypes.guess_type(asset.name)[0] or "application/octet-stream"
                 if path.endswith(".webmanifest"):
                     content_type = "application/manifest+json"
@@ -201,6 +204,9 @@ def preview_server(backend_port, context, gateway_id, state_dir):
 
 
 def main():
+    parser = argparse.ArgumentParser(description="Serve the web UI against disposable Zed session data.")
+    parser.add_argument("--empty", action="store_true", help="Start with empty conversations to preview the welcome layout.")
+    args = parser.parse_args()
     if not BINARY.is_file():
         raise SystemExit("Build the local gateway first: cargo build --manifest-path gateway/Cargo.toml --offline")
     if not (WEB / "ui.js").is_file():
@@ -214,20 +220,45 @@ def main():
         probe.subagents = []
         probe.entries = [
             "## User\n\nReview the ZedLink gateway interface for everyday use.\n\n",
-            "## Assistant\n\nThe current preview uses the **neutral OLED palette** and flat controls. "
+            "## Assistant\n\nThe preview opens in **OLED black**. Choose Graphite, Slate, or Paper in Settings. "
             "The session rail now includes search, status counts, pinning, and keyboard navigation.\n\n"
             "### Try the interface\n\n"
             "- Search for either disposable session, then clear the filter.\n"
-            "- Open **Context** to inspect the mock workspace and terminal.\n"
+            "- Choose **+ → Workspace** to inspect the mock workspace and terminal.\n"
             "- Send a prompt; the local fixture will return a canned reply.\n\n"
             "No real Zed thread, model, project, or permission is connected.\n\n",
-            "## User\n\nShow me how code and structured results read here.\n\n",
-            "## Assistant\n\nHere is a small example of the conversation layout:\n\n"
-            "| Area | Current behavior |\n| --- | --- |\n"
-            "| Sessions | Searchable and pinnable |\n| Composer | Two-row text input |\n"
-            "| Context | Project tools in a side panel |\n\n"
-            "```typescript\nconst session = { status: \"ready\", source: \"mock\" };\n```\n\n",
+            "## User\n\nShow me a TypeScript example that keeps pinned sessions at the top.\n\n",
+            """## Assistant
+
+This example puts pinned sessions first, then sorts each group by its last update.
+
+```typescript
+type Session = {
+  title: string;
+  pinned: boolean;
+  updatedAt: number;
+};
+
+function compareSessions(a: Session, b: Session): number {
+  if (a.pinned !== b.pinned) {
+    return a.pinned ? -1 : 1;
+  }
+
+  return b.updatedAt - a.updatedAt;
+}
+
+export function listSessions(
+  sessions: readonly Session[],
+): Session[] {
+  return [...sessions].sort(compareSessions);
+}
+```
+
+The copy keeps the original session order available to other views.
+""",
         ]
+        if args.empty:
+            probe.entries.clear()
         cert = root / "cert.pem"
         key = root / "key.pem"
         subprocess.run([

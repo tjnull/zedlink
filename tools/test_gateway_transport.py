@@ -132,7 +132,11 @@ class ProbeFixture:
             except OSError:
                 break
             with connection:
-                request = json.loads(connection.makefile("rb").readline())
+                with connection.makefile("rb") as stream:
+                    line = stream.readline()
+                if not line:
+                    continue
+                request = json.loads(line)
                 method = request["method"]
                 self.method_calls[method] += 1
                 params = request["params"]
@@ -178,6 +182,10 @@ class ProbeFixture:
                               "project": "fixture-project", "agents": [
                                   {"id": "zed-agent", "name": "Zed Agent", "kind": "zed"},
                                   {"id": "codex-acp", "name": "Codex", "kind": "external_acp"},
+                                  {"id": "claude-acp", "name": "Claude Agent", "kind": "external_acp"},
+                                  {"id": "Cheetah Claws (GLM Brain)", "name": "Cheetah Claws (GLM Brain)", "kind": "external_acp"},
+                                  {"id": "Hermes Agent", "name": "Hermes Agent", "kind": "external_acp"},
+                                  {"id": "Hermes Agent (GLM 5.3)", "name": "Hermes Agent (GLM 5.3)", "kind": "external_acp"},
                               ]}
                 elif method == "thread.rename":
                     if params.get("thread_id") != "fixture-thread" or not params.get("title", "").strip():
@@ -498,7 +506,8 @@ class ProbeFixture:
                             self.accepted += 1
                             self.entries.extend([
                                 f"## User\n\n{text}\n\n",
-                                "## Assistant\n\n**Synthetic fixture reply.**\n\n- One\n- Two\n\n| Step | State |\n| --- | --- |\n| Build | Ready |\n\n```text\nok\n```\n\n",
+                                "## Assistant\n\n**Synthetic fixture reply.**\n\n- [x] One\n- [ ] Two\n\n| Step | State |\n| --- | --- |\n| Build | Ready |\n\n```text\nok\n```\n\n```js\n"
+                                + "\n".join(f"const item{i} = {i};" for i in range(48)) + "\n```\n",
                             ])
                             self.sequence += 1
                         result = {"outcome": "unknown"}
@@ -566,7 +575,10 @@ class ProbeFixture:
                     result = transform(method, params, result)
                 response = {"version": 1, "request_id": request["request_id"]}
                 response["error" if error else "result"] = error or result
-                connection.sendall(json.dumps(response).encode() + b"\n")
+                try:
+                    connection.sendall(json.dumps(response).encode() + b"\n")
+                except (BrokenPipeError, ConnectionResetError):
+                    continue
 
     def close(self):
         self.stopped = True
@@ -1020,7 +1032,7 @@ def main():
                 browser.find_element(By.ID, "pair-button").click()
                 wait.until(lambda driver: driver.find_elements(By.CSS_SELECTOR, ".thread-item"))
                 try:
-                    wait.until(lambda driver: driver.find_element(By.ID, "thread-title").text == "Synthetic test thread")
+                    wait.until(lambda driver: driver.find_element(By.ID, "thread-title").get_attribute("textContent") == "Synthetic test thread")
                 except TimeoutException:
                     print("initial browser state:", browser.execute_script(
                         "return {title:document.getElementById('thread-title').textContent,"
@@ -1043,8 +1055,8 @@ def main():
                 assert browser.execute_async_script("const done=arguments[0]; checkGatewayHTTPS().then(done)") is True
                 assert browser.find_element(By.ID, "notification-state")
                 assert browser.find_element(By.ID, "enable-notifications")
-                wait.until(lambda driver: "checking" not in driver.find_element(By.ID, "notification-state").text.casefold())
-                assert "checking" not in browser.find_element(By.ID, "header-notifications").text.casefold()
+                wait.until(lambda driver: "checking" not in driver.find_element(By.ID, "notification-state").get_attribute("textContent").casefold())
+                assert "checking" not in browser.find_element(By.ID, "header-notifications").get_attribute("textContent").casefold()
                 assert browser.execute_script(
                     "return document.getElementById('show-sessions').closest('.topbar') !== null"
                 )
@@ -1063,11 +1075,9 @@ def main():
                     "(KHTML, like Gecko) Chrome/150.0.0.0 Safari/537.36 Edg/150.0.0.0",
                 ) == "Edge on Windows"
                 browser.find_element(By.ID, "new-session").click()
-                wait.until(lambda driver: len(Select(driver.find_element(By.ID, "new-session-agent")).options) == 2)
-                Select(browser.find_element(By.ID, "new-session-agent")).select_by_value("codex-acp")
-                browser.find_element(By.ID, "new-session-title").send_keys("Created from browser")
-                browser.find_element(By.ID, "create-session").click()
-                wait.until(lambda driver: driver.find_element(By.ID, "thread-title").text == "Created from browser")
+                wait.until(lambda driver: len(driver.find_elements(By.CSS_SELECTOR, "#agent-picker-options button")) == 6)
+                browser.find_element(By.CSS_SELECTOR, '#agent-picker-options [data-agent-id="codex-acp"]').click()
+                wait.until(lambda driver: driver.find_element(By.ID, "thread-title").get_attribute("textContent") == "Created from browser")
                 assert browser.find_element(By.ID, "thread-count").text == "2"
                 assert len(probe.created_requests) == 1
                 assert next(iter(probe.created_requests.values()))["agent_id"] == "codex-acp"
@@ -1087,20 +1097,30 @@ def main():
                 wait.until(lambda driver: driver.find_elements(By.CSS_SELECTOR, ".thread-item"))
                 search.send_keys(Keys.ARROW_DOWN)
                 assert "thread-item" in browser.switch_to.active_element.get_attribute("class")
-                assert {item.get_attribute("textContent") for item in browser.find_elements(By.CSS_SELECTOR, ".thread-badge")} == {"ZED AGENT", "CODEX"}, browser.find_element(By.ID, "thread-list").get_attribute("textContent")
+                first_result = browser.switch_to.active_element
+                first_result.send_keys(Keys.ARROW_DOWN)
+                assert browser.switch_to.active_element != first_result
+                browser.switch_to.active_element.send_keys(Keys.ARROW_UP, Keys.ESCAPE)
+                assert browser.switch_to.active_element.get_attribute("id") == "session-search"
+                assert {item.get_attribute("textContent") for item in browser.find_elements(By.CSS_SELECTOR, ".thread-badge")} == {"Zed Agent", "Codex"}, browser.find_element(By.ID, "thread-list").get_attribute("textContent")
                 browser.find_element(By.CSS_SELECTOR, '.session-pin[aria-label="Pin Synthetic test thread"]').click()
-                Select(browser.find_element(By.ID, "desktop-session-filter")).select_by_value("Pinned")
+                browser.find_element(By.CSS_SELECTOR, ".history-options > summary").click()
+                browser.find_element(By.CSS_SELECTOR, '#session-filters [data-filter="Pinned"]').click()
                 assert len(browser.find_elements(By.CSS_SELECTOR, ".thread-item")) == 1
                 assert "Synthetic test thread" in browser.find_element(By.ID, "thread-list").text
                 browser.refresh()
                 wait.until(lambda driver: driver.find_elements(By.CSS_SELECTOR, '.session-pin[aria-label="Unpin Synthetic test thread"]'))
-                Select(browser.find_element(By.ID, "desktop-session-filter")).select_by_value("Pinned")
+                browser.find_element(By.CSS_SELECTOR, ".history-options > summary").click()
+                browser.find_element(By.CSS_SELECTOR, '#session-filters [data-filter="Pinned"]').click()
                 assert len(browser.find_elements(By.CSS_SELECTOR, ".thread-item")) == 1
                 browser.find_element(By.CSS_SELECTOR, '.session-pin[aria-label="Unpin Synthetic test thread"]').click()
                 assert "No sessions match" in browser.find_element(By.ID, "thread-list").text
-                Select(browser.find_element(By.ID, "desktop-session-filter")).select_by_value("All")
+                browser.find_element(By.CSS_SELECTOR, ".history-options > summary").click()
+                browser.find_element(By.CSS_SELECTOR, '#session-filters [data-filter="All"]').click()
                 browser.find_element(By.XPATH, '//button[contains(@class,"thread-item")][strong[text()="Synthetic test thread"]]').click()
-                wait.until(lambda driver: driver.find_element(By.ID, "thread-title").text == "Synthetic test thread")
+                wait.until(lambda driver: driver.find_element(By.ID, "thread-title").get_attribute("textContent") == "Synthetic test thread")
+                browser.find_element(By.CSS_SELECTOR, ".history-options > summary").click()
+                browser.find_element(By.CSS_SELECTOR, "#session-tags > summary").click()
                 browser.find_element(By.ID, "edit-session-tag").click()
                 browser.find_element(By.ID, "session-tag-input").send_keys("Fixture")
                 browser.find_element(By.ID, "session-tag-form").submit()
@@ -1112,24 +1132,31 @@ def main():
                 browser.find_element(By.ID, "message-search-query").send_keys("syntheticXss")
                 browser.find_element(By.ID, "message-search-form").submit()
                 wait.until(lambda driver: driver.find_elements(By.CSS_SELECTOR, ".message-search-result"))
+                assert browser.find_element(By.CSS_SELECTOR, ".message-search-result mark").text.casefold() == "syntheticxss"
                 assert "Synthetic test thread" in browser.find_element(By.ID, "message-search-results").text
                 browser.find_element(By.CSS_SELECTOR, ".message-search-result").click()
                 wait.until(lambda driver: not driver.find_element(By.ID, "conversation-search").get_attribute("open"))
+                browser.find_element(By.ID, "show-actions").click()
                 browser.find_element(By.ID, "show-context").click()
                 assert browser.find_element(By.ID, "context-panel").is_displayed()
                 assert browser.find_element(By.ID, "context-files-tab").get_attribute("aria-selected") == "true"
                 browser.find_element(By.ID, "close-context").click()
-                browser.find_element(By.ID, "open-connection").click()
-                assert browser.find_element(By.ID, "connection-panel").is_displayed()
-                browser.find_element(By.ID, "connection-back").click()
+                browser.find_element(By.ID, "open-settings").click()
+                browser.find_element(By.ID, "settings-tab-connection").click()
+                assert browser.find_element(By.ID, "settings-connection").is_displayed()
+                browser.find_element(By.ID, "settings-back").click()
                 assert browser.find_element(By.ID, "sessions-panel").is_displayed()
                 wait.until(lambda driver: "Zed connected · live updates" in driver.find_element(By.ID, "connection").get_attribute("textContent"))
                 browser.find_element(By.ID, "show-actions").click()
-                browser.find_element(By.ID, "action-delegate").click()
+                assert browser.switch_to.active_element.get_attribute("id") == "action-file"
+                browser.switch_to.active_element.send_keys(Keys.ESCAPE)
+                assert not browser.find_element(By.ID, "action-menu").is_displayed()
+                assert browser.switch_to.active_element.get_attribute("id") == "show-actions"
+                browser.find_element(By.ID, "show-actions").click()
+                browser.find_element(By.ID, "action-settings").click()
+                wait.until(lambda driver: driver.find_element(By.ID, "settings-panel").is_displayed())
+                browser.find_element(By.ID, "settings-back").click()
                 prompt = browser.find_element(By.ID, "prompt")
-                assert "native spawn_agent tool" in prompt.get_attribute("value")
-                assert "Task:" in prompt.get_attribute("value")
-                prompt.send_keys(Keys.CONTROL, "a", Keys.DELETE)
                 wait.until(lambda driver: len(driver.find_elements(By.CSS_SELECTOR, "#subagents .subagent")) == 2)
                 assert "1 active" in browser.find_element(By.CSS_SELECTOR, ".subagents-head").text
                 assert not browser.find_element(By.CSS_SELECTOR, ".subagent.archived").is_displayed()
@@ -1182,7 +1209,9 @@ def main():
                                         "properties": {"channel": {"type": "string", "title": "Channel"}}}}}]
                 probe.queued_messages = [{"index": 0, "preview": "Run the follow-up checks", "steer": False}]
                 probe.edit_review = {"changed_files": 2, "lines_added": 12, "lines_removed": 3}
-                wait.until(lambda driver: driver.find_element(By.ID, "elicitations").is_displayed())
+                # This fixture mutates auxiliary state without sending a stream event.
+                # Allow the idle snapshot interval (15 s) plus polling and RPC time.
+                WebDriverWait(browser, 22).until(lambda driver: driver.find_element(By.ID, "elicitations").is_displayed())
                 field = browser.find_element(By.CSS_SELECTOR, "#elicitations input")
                 field.send_keys("stable")
                 browser.find_element(By.CSS_SELECTOR, "#elicitations button.primary").click()
@@ -1200,27 +1229,45 @@ def main():
                 wait.until(lambda driver: not probe.queued_messages)
                 browser.find_element(By.ID, "open-settings").click()
                 wait.until(lambda driver: "Local GLM fixture" in Select(driver.find_element(By.ID, "zed-model")).first_selected_option.text)
-                assert 390 <= browser.execute_script("return document.querySelector('.sidebar').getBoundingClientRect().width") <= 420
-                assert "Local GLM fixture" in browser.find_element(By.ID, "header-model").text
+                assert browser.execute_script("return document.querySelector('.sidebar').clientWidth === innerWidth && document.querySelector('.settings-content').clientWidth >= 450 && document.querySelector('.workspace').offsetWidth === 0")
                 assert "1,200 / 131,072" in browser.find_element(By.ID, "zed-context-usage").text
+                browser.find_element(By.ID, "settings-tab-appearance").click()
+                assert Select(browser.find_element(By.ID, "send-shortcut")).first_selected_option.get_attribute("value") == "enter"
+                Select(browser.find_element(By.ID, "send-shortcut")).select_by_value("modified")
+                browser.find_element(By.ID, "settings-tab-appearance").click()
+                theme = Select(browser.find_element(By.ID, "reading-theme"))
+                assert theme.first_selected_option.get_attribute("value") == "oled"
+                for name, color in [("graphite", "rgb(24, 24, 24)"), ("paper", "rgb(250, 249, 247)"), ("slate", "rgb(35, 45, 58)")]:
+                    theme.select_by_value(name)
+                    assert browser.execute_script("return getComputedStyle(document.querySelector('.workspace')).backgroundColor") == color
+                browser.refresh()
+                wait.until(lambda driver: driver.find_element(By.ID, "open-settings").is_displayed())
+                browser.find_element(By.ID, "open-settings").click()
+                browser.find_element(By.ID, "settings-tab-appearance").click()
+                theme = Select(browser.find_element(By.ID, "reading-theme"))
+                assert theme.first_selected_option.get_attribute("value") == "slate"
+                assert browser.execute_script("return document.body.dataset.readingTheme") == "slate"
+                assert Select(browser.find_element(By.ID, "send-shortcut")).first_selected_option.get_attribute("value") == "modified"
+                theme.select_by_value("oled")
                 Select(browser.find_element(By.ID, "reading-width")).select_by_value("focused")
                 Select(browser.find_element(By.ID, "reading-size")).select_by_value("large")
                 assert browser.execute_script("return [document.body.dataset.readingWidth, document.body.dataset.readingSize]") == ["focused", "large"]
                 Select(browser.find_element(By.ID, "reading-width")).select_by_value("comfortable")
                 Select(browser.find_element(By.ID, "reading-size")).select_by_value("default")
+                browser.find_element(By.ID, "settings-tab-session").click()
                 assert Select(browser.find_element(By.ID, "zed-profile")).first_selected_option.get_attribute("value") == "write"
                 Select(browser.find_element(By.ID, "zed-profile")).select_by_value("ask")
                 browser.find_element(By.ID, "zed-thinking").click()
                 browser.find_element(By.ID, "save-zed-settings").click()
                 wait.until(lambda driver: probe.settings_updates == 1)
                 assert probe.profile_id == "ask" and probe.thinking_enabled is False
-                assert "updated" in browser.find_element(By.ID, "notice").text
+                assert "updated" in browser.find_element(By.ID, "settings-notice").text
                 title_input = browser.find_element(By.ID, "session-title-input")
                 title_input.send_keys(Keys.CONTROL, "a", Keys.DELETE)
                 title_input.send_keys("Renamed from browser")
                 browser.find_element(By.ID, "rename-session").click()
                 wait.until(lambda driver: probe.renamed_title == "Renamed from browser")
-                wait.until(lambda driver: driver.find_element(By.ID, "thread-title").text == "Renamed from browser")
+                wait.until(lambda driver: driver.find_element(By.ID, "zed-settings-thread").text == "Renamed from browser")
                 title_input = browser.find_element(By.ID, "session-title-input")
                 title_input.send_keys(Keys.CONTROL, "a", Keys.DELETE)
                 title_input.send_keys("Synthetic test thread")
@@ -1229,10 +1276,17 @@ def main():
                 browser.save_screenshot("/tmp/zedlink-browser-settings.png")
                 browser.find_element(By.ID, "settings-back").click()
                 assert browser.find_element(By.ID, "sessions-panel").is_displayed()
+                assert "Local GLM fixture" in browser.find_element(By.ID, "mobile-session-meta").get_attribute("textContent")
+                browser.save_screenshot("/tmp/zedlink-browser-history.png")
+                browser.find_element(By.ID, "open-settings").click()
+                browser.find_element(By.CSS_SELECTOR, "#thread-details > summary").click()
                 assert "Context 1%" in browser.find_element(By.ID, "context-budget").text
                 browser.find_element(By.ID, "context-budget").click()
                 assert "1,200" in browser.find_element(By.ID, "context-budget-detail").text
                 browser.find_element(By.ID, "context-budget").click()
+                browser.find_element(By.CSS_SELECTOR, "#thread-details > summary").click()
+                browser.find_element(By.ID, "settings-back").click()
+                browser.find_element(By.ID, "show-actions").click()
                 browser.find_element(By.ID, "show-context").click()
                 wait.until(lambda driver: driver.find_element(By.ID, "context-panel").is_displayed())
                 assert browser.find_element(By.ID, "context-project").text == "fixture-project"
@@ -1274,6 +1328,7 @@ def main():
                 assert "println" in browser.find_element(By.ID, "file-preview-content").text
                 browser.find_element(By.ID, "attach-preview").click()
                 assert "src/main.rs" in browser.find_element(By.ID, "attachment-strip").text
+                browser.find_element(By.ID, "show-actions").click()
                 browser.find_element(By.ID, "show-context").click()
                 browser.find_element(By.ID, "context-changes-tab").click()
                 wait.until(lambda driver: "main · 1 changed file" in driver.find_element(By.ID, "changes-summary").text)
@@ -1355,10 +1410,13 @@ def main():
                 upload.write_text("browser upload fixture\n")
                 browser.find_element(By.ID, "upload-file").send_keys(str(upload))
                 wait.until(lambda driver: "browser-note.txt" in driver.find_element(By.ID, "attachment-strip").text)
-                assert not browser.find_elements(By.CSS_SELECTOR, "#messages img")
+                assert not browser.find_elements(By.CSS_SELECTOR, "#messages img:not(.message-label > .agent-artwork)")
                 assert browser.execute_script("return window.syntheticXss || 0") == 0
-                browser.find_element(By.ID, "prompt").send_keys("Browser fixture prompt")
-                browser.execute_script("const original = window.matchMedia; window.matchMedia = () => ({matches:false}); const prompt = document.getElementById('prompt'); prompt.dispatchEvent(new KeyboardEvent('keydown', {key:'Enter', bubbles:true, cancelable:true})); window.matchMedia = original;")
+                prompt = browser.find_element(By.ID, "prompt")
+                prompt.send_keys("Browser fixture prompt", Keys.ENTER, "Second line")
+                assert prompt.get_attribute("value") == "Browser fixture prompt\nSecond line"
+                assert probe.accepted == accepted_before_browser
+                prompt.send_keys(Keys.CONTROL, Keys.ENTER)
                 try:
                     wait.until(lambda driver: "Browser fixture prompt" in driver.find_element(By.ID, "messages").text)
                 except TimeoutException:
@@ -1370,25 +1428,71 @@ def main():
                 sent_payload = json.loads(list(probe.seen_sends.values())[-1])
                 assert sent_payload["context_paths"] == ["src/main.rs"]
                 assert sent_payload["uploads"][0]["name"] == "browser-note.txt"
+                browser.find_element(By.ID, "show-actions").click()
+                browser.find_element(By.ID, "thread-search").click()
+                wait.until(lambda driver: driver.find_elements(By.CSS_SELECTOR, ".prompt-jump"))
+                browser.find_element(By.CSS_SELECTOR, ".prompt-jump").click()
+                assert browser.switch_to.active_element.get_attribute("aria-label") == "Your message"
                 user_message = browser.find_elements(By.CSS_SELECTOR, ".message.user")[-1]
                 assert user_message.get_attribute("aria-label") == "Your message"
                 assert not user_message.find_elements(By.CSS_SELECTOR, ".message-label")
-                assert user_message.find_element(By.CSS_SELECTOR, ".message-copy-compact").get_attribute("textContent") == "⧉"
+                assert user_message.find_element(By.CSS_SELECTOR, ".prompt-copy").get_attribute("aria-label") == "Copy your message"
+                # The search jump temporarily highlights this otherwise transparent prompt.
+                wait.until(lambda driver: not driver.find_elements(By.CSS_SELECTOR, ".message.user.search-target"))
                 user_style = browser.execute_script(
                     "const style=getComputedStyle(arguments[0]); const box=arguments[0].getBoundingClientRect(); "
-                    "return {width: box.width, border: style.borderTopWidth, radius: style.borderTopLeftRadius};",
+                    "return {width: box.width, border: style.borderTopWidth, radius: style.borderTopLeftRadius, background: style.backgroundColor};",
                     user_message,
                 )
-                assert user_style["width"] < 400 and user_style["border"] == "0px", user_style
-                assert 8 <= float(user_style["radius"].removesuffix("px")) <= 12, user_style
-                assert browser.find_elements(By.CSS_SELECTOR, ".message.assistant .message-label")[-1].get_attribute("textContent") == "Zed Agent"
+                assert 0 < user_style["width"] <= browser.find_element(By.CSS_SELECTOR, "#transcript-entries > .assistant").rect["width"] * .94 and user_style["border"] == "0px", user_style
+                assert user_style["radius"] == "0px" and user_style["background"] == "rgba(0, 0, 0, 0)", user_style
+                assistant_label = browser.find_elements(By.CSS_SELECTOR, ".message.assistant .message-label")[-1]
+                assert browser.execute_script("const label=arguments[0].cloneNode(true); label.querySelectorAll('[aria-hidden=true]').forEach(icon=>icon.remove()); return label.textContent", assistant_label) == "Zed Agent"
+                native_icon = assistant_label.find_element(By.CSS_SELECTOR, "img.agent-artwork")
+                wait.until(lambda driver: driver.execute_script("return arguments[0].naturalWidth > 0", native_icon))
+                assert native_icon.get_attribute("src").endswith("/icons/agents/zed-agent.svg")
                 assert browser.find_elements(By.CSS_SELECTOR, ".message.assistant strong")
                 assert browser.find_elements(By.CSS_SELECTOR, ".message.assistant pre code")
                 assert browser.find_element(By.CSS_SELECTOR, ".message.assistant table").text == "Step State\nBuild Ready"
                 assert browser.find_element(By.CSS_SELECTOR, ".message.assistant .code-block-head").text.startswith("TEXT")
+                checks = browser.find_elements(By.CSS_SELECTOR, ".assistant .markdown-task input")
+                assert checks[0].is_selected() and not checks[1].is_selected()
+                assert not any(check.is_enabled() for check in checks)
+                expand = browser.find_element(By.CSS_SELECTOR, ".assistant .read-full-code")
+                block = expand.find_element(By.XPATH, "..")
+                assert len(block.find_element(By.TAG_NAME, "code").text.splitlines()) == 24
+                assert block.find_element(By.CLASS_NAME, "syntax-keyword").text == "const"
+                expand.click()
+                query = browser.find_element(By.ID, "code-review-query")
+                query.send_keys("const item2")
+                assert browser.find_element(By.ID, "code-review-count").text == "11 matches"
+                query.send_keys(Keys.ENTER)
+                assert "const item20" in browser.find_element(By.CSS_SELECTOR, ".current-match").text
+                assert "const item23" in browser.find_element(By.ID, "code-review-content").text
+                query.send_keys(Keys.ESCAPE)
+                assert browser.switch_to.active_element == expand
                 assert not browser.find_element(By.ID, "delivery-details").is_displayed()
                 assert browser.find_element(By.ID, "send").is_enabled()
                 assert browser.find_element(By.ID, "last-conversation-change").get_attribute("textContent") not in ("No session", "Checking…")
+                # A selected passage extends the local draft without submitting a turn.
+                prompt = browser.find_element(By.ID, "prompt")
+                prompt.send_keys("Follow-up")
+                browser.execute_script("""
+                    const text = document.querySelector('#transcript-entries .assistant strong');
+                    const range = document.createRange();
+                    range.selectNodeContents(text);
+                    const selection = getSelection();
+                    selection.removeAllRanges();
+                    selection.addRange(range);
+                """)
+                passage = browser.execute_script("return getSelection().toString()")
+                quote = browser.find_element(By.ID, "quote-selection")
+                wait.until(lambda _: quote.is_displayed())
+                quote.click()
+                assert prompt.get_attribute("value") == f"Follow-up\n\n> {passage}\n\n"
+                assert browser.switch_to.active_element == prompt
+                assert probe.accepted == accepted_before_browser + 1
+                prompt.clear()
                 probe.active_turn_id = 8
                 probe.activity = {"phase": "compacting", "label": "Compacting context", "detail": None}
                 probe.entries[-1] = "## Assistant\n\n<thinking>\nChecking the fixture stream\n</thinking>\n\n**Synthetic fixture reply.**\n\n"
@@ -1410,11 +1514,16 @@ def main():
                 assert progress.is_displayed()
                 wait.until(lambda driver: "working" in driver.find_element(By.ID, "thread-state").get_attribute("class"))
                 progress = browser.find_element(By.ID, "thread-state")
-                assert progress.text == "GENERATING"
+                assert progress.text == "Generating"
                 assert "Generating a response in desktop Zed" in progress.get_attribute("title")
                 assert browser.find_element(By.ID, "send").get_attribute("data-mode") == "stop"
                 assert not browser.find_element(By.ID, "activity").is_displayed()
                 assert browser.find_element(By.CSS_SELECTOR, ".message.assistant details.thinking-block").get_attribute("open") == "true"
+                browser.find_element(By.CSS_SELECTOR, ".thinking-block > summary").click()
+                probe.entries[-1] += "A streamed update."
+                probe.sequence += 1
+                wait.until(lambda driver: "A streamed update." in driver.find_element(By.ID, "transcript-entries").text)
+                assert browser.find_element(By.CSS_SELECTOR, ".thinking-block").get_attribute("open") is None
                 probe.activity_truncated = True
                 probe.sequence += 1
                 probe.activity_truncated = False
@@ -1426,7 +1535,7 @@ def main():
                 assert "InProgress" in browser.find_element(By.CSS_SELECTOR, ".message.tool .tool-state").text
                 tool_details = browser.find_element(By.CSS_SELECTOR, ".message.tool .tool-details")
                 assert tool_details.get_attribute("open") == "true"
-                assert "Hide live tool output" in tool_details.find_element(By.TAG_NAME, "summary").text
+                assert "Run safe fixture command" in tool_details.find_element(By.TAG_NAME, "summary").text
                 outputs = browser.find_elements(By.CSS_SELECTOR, ".message.tool .tool-output")
                 assert len(outputs) == 2
                 assert "line two" in outputs[0].text
@@ -1472,11 +1581,17 @@ def main():
                                or driver.find_element(By.ID, "load-history").text != prior_label)
                 assert len(browser.find_elements(By.CSS_SELECTOR, "#transcript-entries .message")) <= 192
                 assert browser.find_element(By.ID, "show-newer-entries").is_displayed()
+                latest = browser.find_element(By.ID, "jump-latest")
+                wait.until(lambda _: latest.is_displayed())
+                latest.click()
+                wait.until(lambda _: not latest.is_displayed())
+                assert browser.execute_script("return nearTranscriptEnd(document.getElementById('messages'))")
+                assert "Bounded entry 229" in browser.find_element(By.ID, "transcript-entries").text
                 probe.entries = original_entries
                 probe.transcript_page_size = None
                 browser.execute_script("selectThread('fixture-thread')")
                 probe.sequence += 1
-                wait.until(lambda driver: "conversation entries" in driver.find_element(By.ID, "thread-meta").text)
+                wait.until(lambda driver: "conversation entries" in driver.find_element(By.ID, "thread-meta").get_attribute("textContent"))
                 probe.approvals = [{"approval_id": "fixture-approval", "turn_id": 8,
                                     "tool_name": "fetch", "display": "Fetch https://example.test/docs",
                                     "raw_input": {"url": "https://example.test/docs"},
@@ -1528,8 +1643,8 @@ def main():
                 assert "supported vision checkpoint" in browser.find_element(By.ID, "agent-health-message").text
                 assert "CONVERSATION ITEMS WILL BE REMOVED" in browser.find_element(By.ID, "agent-health-recovery").text
                 assert browser.find_element(By.ID, "rewind-image").is_displayed()
-                assert browser.find_element(By.ID, "thread-state").text == "REQUEST FAILED"
-                assert "request failed" in browser.find_element(By.ID, "header-model").text.casefold()
+                assert browser.find_element(By.ID, "thread-state").text == "Request failed"
+                assert "request failed" in browser.find_element(By.ID, "mobile-session-meta").get_attribute("textContent").casefold()
                 assert "error" in browser.find_element(By.ID, "header-model").get_attribute("class")
                 wait.until(lambda driver: driver.find_elements(By.CSS_SELECTOR, ".thread-item.error"))
                 rewind_button = browser.find_element(By.ID, "rewind-image")
@@ -1549,8 +1664,8 @@ def main():
                     "const done=arguments[0]; loadThreads().then(() => done('ok'), error => done(String(error)))"
                 ) == "ok"
                 wait.until(lambda driver: "ATTEMPT 2 OF 5" in driver.find_element(By.ID, "agent-health-recovery").text)
-                assert browser.find_element(By.ID, "thread-state").text == "RETRYING"
-                assert "retrying" in browser.find_element(By.ID, "header-model").text.casefold()
+                assert browser.find_element(By.ID, "thread-state").text == "Retrying"
+                assert "retrying" in browser.find_element(By.ID, "mobile-session-meta").get_attribute("textContent").casefold()
                 assert "warning" in browser.find_element(By.ID, "header-model").get_attribute("class")
                 probe.agent_error = None
                 probe.retry_status = None
@@ -1559,13 +1674,13 @@ def main():
                     "const done=arguments[0]; loadThreads().then(() => done('ok'), error => done(String(error)))"
                 ) == "ok"
                 wait.until(lambda driver: not driver.find_element(By.ID, "agent-health").is_displayed())
-                assert "request failed" not in browser.find_element(By.ID, "header-model").text.casefold()
+                assert "request failed" not in browser.find_element(By.ID, "mobile-session-meta").get_attribute("textContent").casefold()
                 browser.find_element(By.ID, "show-actions").click()
                 browser.find_element(By.ID, "action-commands").click()
-                wait.until(lambda driver: driver.find_element(By.ID, "command-menu").is_displayed())
-                assert "/compact" in browser.find_element(By.ID, "command-menu").text
-                assert "/orbit:review" in browser.find_element(By.ID, "command-menu").text
-                assert "<url>" in browser.find_element(By.ID, "command-menu").text
+                wait.until(lambda driver: driver.find_element(By.ID, "action-runtime-commands").is_displayed())
+                assert "/compact" in browser.find_element(By.ID, "action-runtime-commands").text
+                assert "/orbit:review" in browser.find_element(By.ID, "action-runtime-commands").text
+                assert "<url>" in browser.find_element(By.ID, "action-runtime-commands").text
                 browser.find_element(By.ID, "prompt").clear()
                 browser.find_element(By.ID, "prompt").send_keys("/helpful")
                 accepted_before_feedback = probe.accepted
@@ -1601,13 +1716,14 @@ def main():
                 browser.save_screenshot("/tmp/zedlink-browser-fixture.png")
                 browser.set_window_size(1920, 1080)
                 wide = browser.execute_script("return {width:innerWidth, sidebarWidth:document.querySelector('.sidebar').getBoundingClientRect().width, workspaceWidth:document.querySelector('.workspace').getBoundingClientRect().width}")
-                assert wide["sidebarWidth"] + wide["workspaceWidth"] >= wide["width"] - 2 and 290 <= wide["sidebarWidth"] <= 340, wide
-                assert browser.execute_script("return getComputedStyle(document.querySelector('.workspace')).backgroundColor") == "rgb(0, 0, 0)"
-                flat_shell = browser.execute_script("return {brand:getComputedStyle(document.querySelector('.brand')).borderRightWidth, sidebar:getComputedStyle(document.querySelector('.sidebar')).borderRightWidth, header:getComputedStyle(document.querySelector('.topbar-right')).borderBottomWidth, badge:getComputedStyle(document.getElementById('header-model')).backgroundColor}")
-                assert flat_shell == {"brand": "0px", "sidebar": "0px", "header": "0px", "badge": "rgba(0, 0, 0, 0)"}, flat_shell
+                assert wide["sidebarWidth"] + wide["workspaceWidth"] >= wide["width"] - 2 and 296 <= wide["sidebarWidth"] <= 336, wide
+                for selector in (".brand", ".sidebar", ".topbar-right", ".workspace", ".conversation-toolbar", ".messages", ".composer-wrap"):
+                    assert browser.find_element(By.CSS_SELECTOR, selector).value_of_css_property("background-color") in ("rgb(0, 0, 0)", "rgba(0, 0, 0, 1)"), selector
+                layout = browser.execute_script("const rail=document.querySelector('.sidebar').getBoundingClientRect(), footer=document.querySelector('.topbar-right').getBoundingClientRect(), chat=document.querySelector('.workspace').getBoundingClientRect(); return {top:chat.top,railBottom:rail.bottom,footerTop:footer.top,footerRight:footer.right,chatLeft:chat.left}")
+                assert layout["top"] == 0 and layout["railBottom"] == layout["footerTop"] and layout["footerRight"] == layout["chatLeft"], layout
                 composer = browser.execute_script("const box=document.getElementById('composer-form').getBoundingClientRect(); const workspace=document.querySelector('.workspace').getBoundingClientRect(); const add=document.getElementById('show-actions').getBoundingClientRect(); const send=document.getElementById('send').getBoundingClientRect(); return {width:box.width,height:box.height,radius:getComputedStyle(document.getElementById('composer-form')).borderRadius,addWidth:add.width,sendWidth:send.width,centerDelta:Math.abs((box.left+box.width/2)-(workspace.left+workspace.width/2))}")
-                assert 900 <= composer["width"] <= 1062 and 100 <= composer["height"] <= 145, composer
-                assert 8 <= float(composer["radius"].split()[0].removesuffix("px")) <= 14 and composer["addWidth"] == 42 and composer["sendWidth"] == 38 and composer["centerDelta"] <= 1, composer
+                assert composer["width"] == 800 and 54 <= composer["height"] <= 66, composer
+                assert float(composer["radius"].split()[0].removesuffix("px")) == 8 and composer["addWidth"] == 44 and composer["sendWidth"] == 44 and composer["centerDelta"] <= 1, composer
                 browser.find_element(By.ID, "show-sessions").click()
                 collapsed = browser.execute_script("return {sidebarHidden:getComputedStyle(document.querySelector('.sidebar')).visibility==='hidden', workspaceWidth:document.querySelector('.workspace').getBoundingClientRect().width, width:innerWidth}")
                 assert collapsed["sidebarHidden"] and collapsed["workspaceWidth"] >= collapsed["width"] - 60, collapsed
@@ -1620,14 +1736,15 @@ def main():
                 browser.save_screenshot("/tmp/zedlink-browser-fixture-wide-collapsed.png")
                 browser.find_element(By.ID, "show-sessions").click()
                 assert browser.find_element(By.ID, "show-sessions").get_attribute("aria-label") == "Hide sessions"
-                rail = browser.execute_script("const first=document.querySelector('.thread-item').getBoundingClientRect(),list=document.getElementById('thread-list').getBoundingClientRect(),footer=document.querySelector('.sidebar-footer').getBoundingClientRect();return {firstTop:first.top,listHeight:list.height,footerBottom:footer.bottom,viewport:innerHeight,filtersHidden:getComputedStyle(document.getElementById('session-filters')).display==='none',filterVisible:getComputedStyle(document.getElementById('desktop-session-filter')).display!=='none',projectTools:document.getElementById('sidebar-project')}")
+                rail = browser.execute_script("const first=document.querySelector('.thread-item').getBoundingClientRect(),list=document.getElementById('thread-list').getBoundingClientRect(),footer=document.querySelector('.sidebar-footer').getBoundingClientRect();return {firstTop:first.top,listHeight:list.height,footerBottom:footer.bottom,viewport:innerHeight,filtersHidden:!document.querySelector('.history-options').open,filterVisible:document.querySelector('.history-options > summary').getBoundingClientRect().height>=44,projectTools:document.getElementById('sidebar-project')}")
                 assert rail["filtersHidden"] and rail["filterVisible"] and rail["projectTools"] is None, rail
                 assert rail["firstTop"] < 620 and rail["listHeight"] >= 220 and rail["footerBottom"] <= rail["viewport"] + 1, rail
                 browser.save_screenshot("/tmp/zedlink-browser-fixture-wide.png")
+                browser.find_element(By.ID, "show-actions").click()
                 browser.find_element(By.ID, "show-context").click()
                 wait.until(lambda driver: driver.find_element(By.ID, "workspace-resize").is_displayed())
                 dock = browser.execute_script("const w=document.querySelector('.workspace').getBoundingClientRect(),p=document.getElementById('context-panel').getBoundingClientRect(),m=document.getElementById('messages').getBoundingClientRect(),c=document.querySelector('.composer-wrap').getBoundingClientRect(),s=getComputedStyle(document.getElementById('messages'));return {chatWidth:m.width,readingWidth:m.width-parseFloat(s.paddingLeft)-parseFloat(s.paddingRight),composerWidth:document.getElementById('composer-form').getBoundingClientRect().width,chatRight:m.right,panelLeft:p.left,panelWidth:p.width,workspaceRight:w.right,composerRight:c.right}")
-                assert dock["chatWidth"] >= 600 and dock["readingWidth"] >= 900 and dock["composerWidth"] >= 900 and abs(dock["chatRight"] - dock["panelLeft"]) <= 2 and abs(dock["composerRight"] - dock["panelLeft"]) <= 2, dock
+                assert dock["chatWidth"] >= 600 and abs(dock["readingWidth"] - 800) <= 18 and dock["composerWidth"] == 800 and abs(dock["chatRight"] - dock["panelLeft"]) <= 2 and abs(dock["composerRight"] - dock["panelLeft"]) <= 2, dock
                 browser.save_screenshot("/tmp/zedlink-browser-workspace-docked.png")
                 resize = browser.find_element(By.ID, "workspace-resize")
                 resize.send_keys(Keys.ARROW_LEFT)
@@ -1670,12 +1787,14 @@ def main():
                 assert browser.find_element(By.ID, "prompt").is_displayed()
                 assert browser.find_element(By.ID, "send").is_displayed()
                 back = browser.find_element(By.ID, "back-sessions")
-                assert back.is_displayed() and back.get_attribute("aria-label") == "Back to sessions"
+                assert back.is_displayed() and back.find_element(By.TAG_NAME, "span").text == "Chats"
+                assert back.get_attribute("aria-label") == "Back to sessions"
+                assert back.find_element(By.TAG_NAME, "svg").get_attribute("aria-hidden") == "true"
                 assert not browser.find_element(By.ID, "thread-state").is_displayed()
-                assert browser.find_element(By.ID, "mobile-session-meta").text == "Local GLM fixture · Live"
+                assert browser.find_element(By.ID, "mobile-session-meta").get_attribute("textContent") == "Local GLM fixture · Live"
                 assert browser.find_element(By.ID, "show-context").get_attribute("aria-label") == "Open workspace"
-                mobile_header = browser.execute_script("const title=document.getElementById('thread-title').getBoundingClientRect(); const context=document.getElementById('show-context').getBoundingClientRect(); return {titleWidth:title.width,titleHeight:title.height,contextWidth:context.width,pageWidth:document.documentElement.scrollWidth,viewport:innerWidth}")
-                assert mobile_header["titleWidth"] >= 150 and mobile_header["titleHeight"] <= 42 and mobile_header["contextWidth"] == 38, mobile_header
+                mobile_header = browser.execute_script("const bar=document.querySelector('.conversation-toolbar'); return {height:bar.getBoundingClientRect().height,repeatedControls:!!bar.querySelector('#thread-title,#thread-search,#show-context'),pageWidth:document.documentElement.scrollWidth,viewport:innerWidth}")
+                assert mobile_header["height"] <= 52 and not mobile_header["repeatedControls"], mobile_header
                 assert mobile_header["pageWidth"] <= mobile_header["viewport"] + 1, mobile_header
                 browser.execute_script("openContextPanel('files'); navigateProjectDirectory('src')")
                 wait.until(lambda driver: driver.find_elements(By.CSS_SELECTOR, '#file-list [data-path="src/main.rs"]'))
@@ -1688,20 +1807,21 @@ def main():
                 assert browser.find_element(By.ID, "file-browser").is_displayed()
                 browser.find_element(By.ID, "close-context").click()
                 mobile_composer = browser.execute_script("const box=document.getElementById('composer-form').getBoundingClientRect(); return {width:box.width,height:box.height,radius:getComputedStyle(document.getElementById('composer-form')).borderRadius,viewport:innerWidth}")
-                assert mobile_composer["width"] <= mobile_composer["viewport"] - 16 and 85 <= mobile_composer["height"] <= 135 and 8 <= float(mobile_composer["radius"].split()[0].removesuffix("px")) <= 14, mobile_composer
+                assert mobile_composer["width"] <= mobile_composer["viewport"] - 16 and 80 <= mobile_composer["height"] <= 98 and float(mobile_composer["radius"].split()[0].removesuffix("px")) == 8, mobile_composer
+                browser.find_element(By.ID, "show-actions").click()
                 browser.find_element(By.ID, "show-context").click()
-                Select(browser.find_element(By.ID, "context-mobile-view")).select_by_value("terminal")
+                browser.find_element(By.ID, "context-terminal-tab").click()
                 wait.until(lambda driver: driver.find_element(By.ID, "terminal-mode").get_attribute("aria-label") == "Interactive")
                 mobile_terminal = browser.execute_script("const panel=document.getElementById('context-panel').getBoundingClientRect(); const consoleBox=document.getElementById('terminal-preview').getBoundingClientRect(); return {left:panel.left,right:panel.right,width:innerWidth,pageWidth:document.documentElement.scrollWidth,consoleWidth:consoleBox.width}")
                 assert mobile_terminal["left"] >= 0 and mobile_terminal["right"] <= mobile_terminal["width"] + 1, mobile_terminal
                 assert mobile_terminal["right"] - mobile_terminal["left"] >= mobile_terminal["width"] - 1, mobile_terminal
                 assert mobile_terminal["pageWidth"] <= mobile_terminal["width"] + 1 and mobile_terminal["consoleWidth"] <= mobile_terminal["width"], mobile_terminal
                 terminal_layout = browser.execute_script("const out=document.getElementById('terminal-output').getBoundingClientRect(); const panel=document.getElementById('context-panel').getBoundingClientRect(); return {output:out.height,total:panel.height,top:out.top-panel.top}")
-                assert terminal_layout["top"] <= 105 and terminal_layout["output"] > terminal_layout["total"] * 0.45, terminal_layout
-                assert not browser.find_element(By.CSS_SELECTOR, ".context-tabs").is_displayed()
+                assert terminal_layout["top"] <= 280 and terminal_layout["output"] > terminal_layout["total"] * 0.40, terminal_layout
+                assert browser.find_element(By.CSS_SELECTOR, ".context-tabs").is_displayed()
                 assert browser.find_element(By.ID, "context-mobile-view").get_attribute("value") == "terminal"
                 assert browser.find_element(By.ID, "copy-terminal").is_enabled()
-                for control in ["close-context", "context-mobile-view", "copy-terminal", "refresh-terminal"]:
+                for control in ["close-context", "context-terminal-tab", "copy-terminal", "refresh-terminal"]:
                     assert browser.find_element(By.ID, control).rect["height"] >= 44
                 browser.save_screenshot("/tmp/zedlink-workspace-compact-mobile.png")
                 assert browser.find_element(By.ID, "terminal-output").value_of_css_property("white-space") == "pre-wrap"
@@ -1773,9 +1893,11 @@ def main():
                 browser.find_element(By.ID, "close-context").click()
                 probe.edit_review = {"changed_files": 3, "lines_added": 18, "lines_removed": 4}
                 probe.sequence += 1
-                wait.until(lambda driver: driver.find_element(By.ID, "edit-review").is_displayed())
+                # This generic entry event can arrive inside the auxiliary-state throttle.
+                # The next idle snapshot refreshes the edit review after 15 seconds.
+                WebDriverWait(browser, 22).until(lambda driver: driver.find_element(By.ID, "edit-review").is_displayed())
                 collapsed_review = browser.execute_script("const review=document.getElementById('edit-review'); const control=review.getBoundingClientRect(); const composer=document.getElementById('composer-form').getBoundingClientRect(); return {controlWidth:control.width, controlHeight:control.height, composerBottom:composer.bottom, visibleBottom:visualViewport.height + visualViewport.offsetTop, menuVisible:review.open}")
-                assert collapsed_review["controlWidth"] <= 38 and collapsed_review["controlHeight"] <= 38, collapsed_review
+                assert collapsed_review["controlWidth"] == 44 and collapsed_review["controlHeight"] == 44, collapsed_review
                 assert not collapsed_review["menuVisible"] and collapsed_review["composerBottom"] <= collapsed_review["visibleBottom"] + 1, collapsed_review
                 browser.find_element(By.CSS_SELECTOR, "#edit-review > summary").click()
                 wait.until(lambda driver: driver.find_element(By.CSS_SELECTOR, "#edit-review .edit-review-menu").is_displayed())
@@ -1794,25 +1916,30 @@ def main():
                 assert browser.find_elements(By.CSS_SELECTOR, "#code-review-content .syntax-keyword")
                 browser.save_screenshot("/tmp/zedlink-browser-code-review-mobile.png")
                 browser.find_element(By.ID, "close-code-review").click()
+                activity_was_visible = browser.find_element(By.ID, "activity-content").is_displayed()
                 browser.find_element(By.ID, "back-sessions").click()
                 assert browser.find_element(By.ID, "sessions-panel").is_displayed()
                 assert browser.find_element(By.CSS_SELECTOR, ".topbar").is_displayed()
                 assert browser.find_element(By.ID, "tab-sessions").is_displayed()
                 mobile_icons = browser.execute_script("return [...document.querySelectorAll('.mobile-tab-icon')].map(icon => { const box=icon.getBoundingClientRect(); const style=getComputedStyle(icon); return {width:box.width,height:box.height,fontSize:style.fontSize,lineHeight:style.lineHeight}; })")
-                assert len(mobile_icons) == 3 and len({tuple(icon.values()) for icon in mobile_icons}) == 1, mobile_icons
-                assert len(browser.find_elements(By.CSS_SELECTOR, ".mobile-tabs .mobile-tab-icon svg")) == 3
-                sessions_layout = browser.execute_script("const filters=[...document.querySelectorAll('#session-filters button')].map(button=>button.getBoundingClientRect());const first=document.querySelector('.thread-item').getBoundingClientRect();const tabs=document.querySelector('.mobile-tabs').getBoundingClientRect();return {filterRows:filters.map(box=>box.top),firstTop:first.top,tabsTop:tabs.top,pageWidth:document.documentElement.scrollWidth,viewport:innerWidth,projectTools:document.querySelector('.sidebar-project'),footer:getComputedStyle(document.querySelector('.sidebar-footer')).display}")
-                assert max(sessions_layout["filterRows"]) - min(sessions_layout["filterRows"]) <= 1, sessions_layout
+                assert len(mobile_icons) == 2 and len({tuple(icon.values()) for icon in mobile_icons}) == 1, mobile_icons
+                assert len(browser.find_elements(By.CSS_SELECTOR, ".mobile-tabs .mobile-tab-icon svg")) == 2
+                sessions_layout = browser.execute_script("const first=document.querySelector('.thread-item').getBoundingClientRect();const tabs=document.querySelector('.mobile-tabs').getBoundingClientRect();return {filtersClosed:!document.querySelector('.history-options').open,firstTop:first.top,tabsTop:tabs.top,pageWidth:document.documentElement.scrollWidth,viewport:innerWidth,projectTools:document.querySelector('.sidebar-project'),footer:getComputedStyle(document.querySelector('.sidebar-footer')).display}")
+                assert sessions_layout["filtersClosed"], sessions_layout
                 assert sessions_layout["firstTop"] < sessions_layout["tabsTop"] - 75, sessions_layout
                 assert sessions_layout["pageWidth"] <= sessions_layout["viewport"] + 1, sessions_layout
                 assert sessions_layout["projectTools"] is None and sessions_layout["footer"] == "none", sessions_layout
+                assert browser.find_element(By.CSS_SELECTOR, "#sessions-panel h1").text.startswith("Chats")
+                assert len(browser.find_elements(By.CSS_SELECTOR, "#thread-list .thread-item")) >= 2
+                assert browser.switch_to.active_element.get_attribute("aria-current") == "page"
                 browser.save_screenshot("/tmp/zedlink-browser-sessions-mobile.png")
                 browser.execute_script("document.querySelector('.thread-item').click()")
                 wait.until(lambda driver: driver.find_element(By.CSS_SELECTOR, ".workspace").is_displayed())
-                assert not browser.find_element(By.ID, "activity-content").is_displayed()
+                assert browser.find_element(By.ID, "activity-content").is_displayed() == activity_was_visible
                 browser.find_element(By.ID, "back-sessions").click()
-                browser.find_element(By.ID, "tab-connections").click()
-                assert browser.find_element(By.ID, "connection-panel").is_displayed()
+                browser.find_element(By.ID, "tab-settings").click()
+                browser.find_element(By.ID, "settings-tab-connection").click()
+                assert browser.find_element(By.ID, "settings-connection").is_displayed()
                 assert browser.find_element(By.ID, "device-network-state").text.casefold() == "online"
                 assert browser.find_element(By.ID, "gateway-connection-state").text.casefold() == "reachable"
                 assert browser.find_element(By.ID, "zed-connection-state").text.casefold() == "connected"
@@ -1822,15 +1949,28 @@ def main():
                 browser.find_element(By.ID, "tab-sessions").click()
                 assert browser.find_element(By.ID, "sessions-panel").is_displayed()
                 probe.extra_thread = True
+                browser.find_element(By.CSS_SELECTOR, ".history-options > summary").click()
                 browser.find_element(By.ID, "refresh").click()
                 wait.until(lambda driver: len(driver.find_elements(By.CSS_SELECTOR, ".thread-item")) == 3)
-                browser.find_element(By.XPATH, '//button[contains(@class,"thread-item")][strong[text()="Second synthetic thread"]]').click()
-                wait.until(lambda driver: driver.find_element(By.ID, "thread-title").text == "Second synthetic thread")
+                second_thread = browser.find_element(By.XPATH, '//button[contains(@class,"thread-item")][strong[text()="Second synthetic thread"]]')
+                assert browser.execute_script("""
+                    const node = id => document.getElementById(id);
+                    if (!node("transcript-entries").childElementCount) return false;
+                    arguments[0].click();
+                    return node("history-loading").offsetHeight > 0 && !node("transcript-entries").childElementCount
+                      && !node("approvals").offsetHeight && !node("first-message").offsetHeight;
+                """, second_thread)
+                wait.until(lambda driver: not driver.find_element(By.ID, "history-loading").is_displayed())
+                wait.until(lambda driver: driver.find_element(By.ID, "thread-title").get_attribute("textContent") == "Second synthetic thread")
                 assert browser.find_element(By.ID, "messages").is_displayed()
                 assert browser.find_element(By.ID, "send").is_enabled()
                 assert browser.find_element(By.ID, "thread-agent-kind").get_attribute("textContent") == "EXTERNAL ACP AGENT"
                 assert browser.find_element(By.ID, "prompt").get_attribute("placeholder") == "Message Codex…"
-                assert browser.find_element(By.CSS_SELECTOR, ".message.assistant .message-label").get_attribute("textContent") == "Codex"
+                assistant_label = browser.find_element(By.CSS_SELECTOR, ".message.assistant .message-label")
+                assert browser.execute_script("const label=arguments[0].cloneNode(true); label.querySelectorAll('[aria-hidden=true]').forEach(icon=>icon.remove()); return label.textContent", assistant_label) == "Codex"
+                codex_icon = assistant_label.find_element(By.CSS_SELECTOR, "img.agent-artwork")
+                wait.until(lambda driver: driver.execute_script("return arguments[0].naturalWidth > 0", codex_icon))
+                assert codex_icon.get_attribute("src").endswith("/icons/agents/codex-acp.svg")
                 browser.find_element(By.ID, "back-sessions").click()
                 browser.find_element(By.ID, "tab-settings").click()
                 wait.until(lambda driver: Select(driver.find_element(By.ID, "zed-model")).first_selected_option.text == "Managed by Codex")
@@ -1856,6 +1996,28 @@ def main():
                 browser.close()
                 browser.switch_to.window(original_tab)
                 browser.set_window_size(1440, 900)
+                # A confirmed empty, exposed session offers editable starting prompts.
+                probe.entries = []
+                probe.sequence += 1
+                browser.execute_async_script("refreshSnapshot().then(arguments[0])")
+                starters = browser.find_element(By.ID, "prompt-starters")
+                wait.until(lambda _: starters.is_displayed())
+                assert browser.find_element(By.ID, "first-message-title").text == "Codex"
+                suggested = starters.find_elements(By.TAG_NAME, "button")[0]
+                heading = browser.find_element(By.ID, "first-message")
+                assert heading.value_of_css_property("justify-content") == "center"
+                composer_box = browser.find_element(By.ID, "composer-form").rect
+                assert abs(heading.rect["x"] + heading.rect["width"] / 2 - composer_box["x"] - composer_box["width"] / 2) <= 1
+                assert suggested.rect["x"] >= composer_box["x"]
+                assert suggested.rect["y"] > browser.find_element(By.ID, "composer-form").rect["y"]
+                browser.execute_script("document.body.dataset.readingTheme = 'graphite'")
+                browser.save_screenshot("/tmp/zedlink-graphite-welcome.png")
+                browser.execute_script("document.body.dataset.readingTheme = 'oled'")
+                starts_before = probe.accepted
+                starters.find_elements(By.TAG_NAME, "button")[0].click()
+                assert "tour of this project" in browser.find_element(By.ID, "prompt").get_attribute("value")
+                assert not starters.is_displayed() and probe.accepted == starts_before
+                browser.find_element(By.ID, "prompt").clear()
                 probe.no_threads = True
                 assert browser.execute_async_script(
                     "const done=arguments[0]; loadThreads().then(() => done('ok'), error => done(String(error)))"
@@ -1880,16 +2042,17 @@ def main():
                 assert browser.execute_async_script(
                     "const done=arguments[0]; loadThreads().then(() => selectThread('fixture-second')).then(() => done('ok'), error => done(String(error)))"
                 ) == "ok"
-                wait.until(lambda driver: driver.find_element(By.ID, "thread-title").text == "Second synthetic thread")
+                wait.until(lambda driver: driver.find_element(By.ID, "thread-title").get_attribute("textContent") == "Second synthetic thread")
                 assert browser.execute_async_script(
                     "const done=arguments[0]; selectThread('fixture-thread').then(() => done('ok'), error => done(String(error)))"
                 ) == "ok"
-                wait.until(lambda driver: driver.find_element(By.ID, "thread-title").text == "Synthetic test thread")
+                wait.until(lambda driver: driver.find_element(By.ID, "thread-title").get_attribute("textContent") == "Synthetic test thread")
                 browser.find_element(By.ID, "open-settings").click()
                 wait.until(lambda driver: driver.find_element(By.ID, "settings-panel").is_displayed())
                 browser.find_element(By.ID, "unexpose-session").click()
                 browser.switch_to.alert.accept()
                 wait.until(lambda driver: not probe.exposed_primary)
+                wait.until(lambda driver: not driver.find_element(By.ID, "settings-panel").is_displayed())
                 wait.until(lambda driver: driver.find_element(By.ID, "thread-count").text == "2")
                 assert "Synthetic test thread" not in browser.find_element(By.ID, "thread-list").text
                 assert "Second synthetic thread" in browser.find_element(By.ID, "thread-list").text
@@ -1906,6 +2069,8 @@ def main():
                 assert browser.find_element(By.ID, "messages").is_displayed()
                 browser_device = next(device for device in admin(state, "devices")["devices"]
                                       if device["name"] == "Firefox on Linux")
+                browser.execute_script('openMessageSearch("current")')
+                assert browser.find_element(By.ID, "conversation-search").is_displayed()
                 assert admin(state, "revoke", browser_device["id"])["revoked"]
                 try:
                     WebDriverWait(browser, 15).until(
@@ -1921,6 +2086,8 @@ def main():
                     raise
                 assert browser.find_element(By.ID, "expected-id").get_attribute("value") == info["gateway_id"]
                 assert browser.find_element(By.ID, "pair-origin").get_attribute("textContent") == base
+                assert not browser.find_element(By.ID, "conversation-search").is_displayed()
+                assert not browser.find_element(By.CSS_SELECTOR, ".runtime-summary").is_displayed()
                 assert browser.find_element(By.ID, "manual-confirm").is_displayed()
                 assert not browser.find_element(By.ID, "verify-gateway").is_selected()
                 manual_layout = browser.execute_script(

@@ -35,6 +35,30 @@ You are using official Zed, an outdated patched build, or a profile that did not
 
 Stop before sending. ZedLink does not choose the model. Check the selected Zed profile/user-data path and the model selection in desktop Zed. Repair does not change provider keys or model settings.
 
+## Patched Zed closes during an Agent turn
+
+When started from **ZedLink — Patched Zed**, the private launcher log at `~/.local/state/zedlink/patched-zed-launcher.log` now records the launched process ID and its final exit status or signal. Reopen the patched window from that launcher to activate this record for a new session. A `SIGKILL` record can indicate memory pressure or an external kill, but needs a matching system record to establish the cause. A status of `0` may be a normal close or a launch handed to an already running Zed instance.
+
+On Kali systems running `nohang`, a memory-pressure exit can appear as **SIGTERM (15)**. Check the minute of the exit and compare the victim PID with the launcher's PID. For example, replace the times below with the local time of your exit.
+
+```sh
+journalctl -t nohang --since '2026-11-19 10:53' --until '2026-11-19 10:54' -o cat
+```
+
+Look for the victim name and PID, available RAM, free swap and the signal sent. If Zed already uses several GiB immediately after opening a workspace, check its restored tabs. Save any large untitled documents to private files and verify the copies before closing the tabs. Closing a saved editor tab removes it from the startup layout. The Agent conversation has its own history.
+
+Save work and close the patched window before reproducing. Start it from a terminal so the shell records how the whole process exits:
+
+```sh
+RUST_BACKTRACE=1 python3 tools/zedlink_manager.py start-zed
+result=$?
+printf 'Zed exit status: %s\n' "$result"
+```
+
+Record the local time, exit status, whether the same existing conversation or a new disposable conversation was open, and the action immediately before the exit. A status above 128 commonly indicates a signal; a Rust panic should print a backtrace. Check `~/.local/share/zed/logs/Zed.log` for the matching time. A log that ends without a panic does not establish the cause. Do not delete a saved conversation or reset the profile to test this. Share only redacted error categories and stack frames; logs and backtraces may contain project paths or tool arguments.
+
+For an isolated native Agent check, run `env -u WAYLAND_DISPLAY xvfb-run -a python3 tools/test_native_agent_smoke.py` on Linux with a virtual display. It creates and removes a disposable project/profile and uses a deterministic loopback model. A pass proves the bridge's native send, replay, cancellation, and approval paths on that build; it cannot reproduce a failure specific to a saved conversation, production model, or desktop session.
+
 ## Gateway will not start
 
 Run **ZedLink: Diagnose setup** and check:

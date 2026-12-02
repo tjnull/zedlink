@@ -16,11 +16,13 @@ if not chromium:
     raise SystemExit('NOT RUN: existing Chromium required')
 source = (ROOT / 'gateway/web/app.js').read_text()
 viewport = source[source.index('function appViewportHeight('):source.index('window.addEventListener("keydown", (event) => {', source.index('function appViewportHeight('))]
+menu_position = source[source.index('function positionComposerActions()'):source.index('function closeComposerTools()')]
 html = (ROOT / 'gateway/web/index.html').read_text()
 html = html.replace('<script src="/app.js" defer></script>', '')
 html = html.replace('<script src="/ui.js" defer></script>', '')
 fixture_script = '''
 const UI_BUILD = 'layout-test';
+const $ = id => document.getElementById(id);
 window.addEventListener('error', event => { document.body.dataset.result = 'ERROR: '+event.message; });
 const params = new URLSearchParams(location.search);
 document.documentElement.style.setProperty('--test-top', params.get('top')+'px');
@@ -52,23 +54,36 @@ setTimeout(() => {
  if (Math.abs(tabs.getBoundingClientRect().bottom - allocatedHeight) > 1) errors.push('dead space below tabs');
  if (Math.abs(document.body.getBoundingClientRect().height - allocatedHeight) > 1) errors.push('body does not fill allocated viewport');
  if (sidebar.getBoundingClientRect().bottom > tabs.getBoundingClientRect().top + 1) errors.push('sidebar under tabs');
- const actions = document.querySelector('#sessions-panel #refresh').getBoundingClientRect();
+ const actions = document.querySelector('.history-options > summary').getBoundingClientRect();
  const heading = document.querySelector('#sessions-panel h1').getBoundingClientRect();
  if (actions.right > sidebar.getBoundingClientRect().right - 8 || heading.right > actions.left - 4) errors.push('session header controls overlap');
  if (document.querySelector('.session-search-field').getBoundingClientRect().right > sidebar.getBoundingClientRect().right - 8) errors.push('session search exceeds rail');
+ const historyOptions = document.querySelector('.history-options');
+ historyOptions.open = true;
  const filters = [...document.querySelectorAll('#session-filters button')].map(button => button.getBoundingClientRect());
- if (filters.some(box => Math.abs(box.top - filters[0].top) > 1)) errors.push('mobile filters stack vertically');
- if (getComputedStyle(document.querySelector('.session-search-field')).borderBottomWidth === '0px') errors.push('session search has no visible focus line');
+ if (filters.some(box => box.left < 0 || box.right > innerWidth || box.height < 44)) errors.push('chat filters clip or lose touch targets');
+ const panel = historyOptions.querySelector('.history-menu');
+ const menuBounds = panel.getBoundingClientRect();
+ const refresh = document.getElementById('refresh').getBoundingClientRect();
+ if (menuBounds.left < 0 || menuBounds.right > innerWidth || refresh.height < 44) errors.push('chat options clip or lose touch targets');
+ historyOptions.open = false;
+ if (document.getElementById('refresh').getClientRects().length || document.getElementById('open-message-search').getClientRects().length) errors.push('secondary actions crowd the sidebar');
+ document.getElementById('session-search').focus();
+ if (getComputedStyle(document.querySelector('.session-search-field')).outlineStyle === 'none') errors.push('session search has no visible focus outline');
+ document.getElementById('session-search').blur();
  if (document.querySelector('.sidebar-project')) errors.push('duplicate project tools occupy session list');
  if (getComputedStyle(document.querySelector('.sidebar-footer')).display !== 'none') errors.push('duplicate navigation occupies session list');
- if (document.querySelectorAll('.mobile-tabs .mobile-tab-icon svg').length !== 3) errors.push('mobile tab icons missing');
+ if (document.querySelectorAll('.mobile-tabs .mobile-tab-icon svg').length !== 2) errors.push('mobile tab icons missing');
  if (allocatedHeight >= 500 && document.querySelector('.thread-item').getBoundingClientRect().top > tabs.getBoundingClientRect().top - 75) errors.push('session list starts below visible area');
  if (document.documentElement.scrollWidth > innerWidth + 1) errors.push('sessions overflow viewport horizontally');
+ for (const title of document.querySelectorAll('.thread-item strong')) {
+  if (title.scrollHeight > title.clientHeight + 1 || title.scrollWidth > title.clientWidth + 1) errors.push('history title is clipped');
+ }
  document.querySelectorAll('.thread-item')[1].scrollIntoView({block:'end'});
  if (document.querySelectorAll('.thread-item')[1].getBoundingClientRect().bottom > tabs.getBoundingClientRect().top) errors.push('recent sessions inaccessible');
  sidebar.scrollTop = sidebar.scrollHeight;
  if (document.querySelector('.sidebar-footer').getBoundingClientRect().bottom > tabs.getBoundingClientRect().top - 4) errors.push('last content obscured');
- for (const page of ['mobile-connections','mobile-settings']) {
+ for (const page of ['mobile-settings']) {
   document.body.className = page;
   if (sidebar.getBoundingClientRect().bottom > tabs.getBoundingClientRect().top + 1) errors.push(page+' under tabs');
  }
@@ -78,17 +93,39 @@ setTimeout(() => {
  document.getElementById('thread-state').classList.add('working');
  const title = document.getElementById('thread-title');
  const toolbar = document.querySelector('.conversation-toolbar');
+ if (getComputedStyle(toolbar).borderBottomWidth !== '0px' || getComputedStyle(document.querySelector('.topbar')).borderBottomWidth !== '0px' || getComputedStyle(sidebar).borderRightWidth !== '0px') errors.push('navigation divider remains');
  const back = document.getElementById('back-sessions');
- if (title.scrollHeight > title.clientHeight + 1) errors.push('title is line clamped');
- if (title.getBoundingClientRect().top < back.getBoundingClientRect().bottom) errors.push('title overlaps controls');
- if (title.getBoundingClientRect().bottom > toolbar.getBoundingClientRect().bottom) errors.push('title exceeds header');
- const headerActions = ['back-sessions','context-budget','edit-review','thread-search','show-context'].map(id => document.getElementById(id).getBoundingClientRect());
- if (headerActions.some((box, index) => box.left < 0 || box.right > innerWidth + 1 || (index && box.left < headerActions[index-1].right - 1))) errors.push('chat header actions overlap or clip');
+ if (toolbar.contains(title) || toolbar.contains(document.getElementById('show-context')) || toolbar.contains(document.getElementById('thread-search'))) errors.push('redundant conversation controls remain in header');
+ const headerActions = ['back-sessions','thread-state','edit-review'].map(id => document.getElementById(id).getBoundingClientRect());
+ if (headerActions.some((box, index) => box.width < 44 || box.height < 44 || box.left < 0 || box.right > innerWidth + 1 || (index && box.left < headerActions[index-1].right - 1))) errors.push('chat navigation or activity controls overlap, clip or lose touch targets');
+ if (toolbar.getBoundingClientRect().height > 52 + expectedTop) errors.push('chat header wastes vertical space');
  if (toolbar.getBoundingClientRect().top < 0) errors.push('header outside viewport');
  if (getComputedStyle(toolbar).flexShrink !== '0') errors.push('header can shrink');
  if (parseFloat(getComputedStyle(toolbar).paddingTop) !== 8 + expectedTop) errors.push('wrong chat header clearance');
 
  if (document.querySelector('.workspace').getBoundingClientRect().bottom > allocatedHeight + 1) errors.push('chat exceeds viewport');
+ const composer = document.getElementById('composer-form');
+ const field = document.getElementById('prompt').getBoundingClientRect();
+ const send = document.getElementById('send').getBoundingClientRect();
+ if (composer.clientHeight > 125 || field.width < 200 || field.bottom > send.top + 1 || send.height < 44) errors.push('two-row composer clips the draft or send control');
+ const beforeMenu = composer.getBoundingClientRect().top;
+ const menu = document.getElementById('action-menu');
+ menu.classList.remove('hidden'); positionComposerActions();
+ const menuBox = menu.getBoundingClientRect();
+ if (!(menuBox.width > 0 && menuBox.left >= 0 && menuBox.right <= innerWidth + 1 &&
+       menuBox.top >= 0 && menuBox.bottom <= beforeMenu + 1)) errors.push('composer tools outside viewport');
+ if (Math.abs(composer.getBoundingClientRect().top - beforeMenu) > 1) errors.push('tools moved the composer');
+ menu.classList.add('hidden');
+ const reader = document.getElementById('code-review');
+ document.getElementById('code-review-title').textContent = 'Long TypeScript conversation snippet';
+ document.getElementById('code-review-count').textContent = '24 matches';
+ document.getElementById('review-match-nav').classList.remove('hidden');
+ reader.classList.remove('hidden');
+ reader.showModal();
+ const nextMatch = document.getElementById('review-next').getBoundingClientRect();
+ if (reader.scrollWidth > innerWidth + 1 || nextMatch.right > innerWidth + 1 || nextMatch.width < 44) errors.push('expanded code search clips touch controls');
+ reader.close();
+ reader.classList.add('hidden');
  const keyboardHeight = appViewportHeight({height:350, offsetTop:0}, true, true, innerHeight);
  if (keyboardHeight !== Math.min(350,innerHeight)) errors.push('keyboard viewport');
  document.body.className = 'pairing';
@@ -119,7 +156,7 @@ with tempfile.TemporaryDirectory(prefix='zedlink-mobile-layout-') as directory:
     root = Path(directory)
     css = (ROOT / 'gateway/web/style.css').read_text().replace('env(safe-area-inset-top)', 'var(--test-top, 0px)').replace('env(safe-area-inset-bottom)', 'var(--test-bottom, 0px)')
     (root / 'style.css').write_text(css)
-    (root / 'fixture.html').write_text(html.replace('</body>', '<script>'+fixture_script+viewport+verify+'</script></body>'))
+    (root / 'fixture.html').write_text(html.replace('</body>', '<script>'+fixture_script+viewport+menu_position+verify+'</script></body>'))
     frames = ''.join(f'<iframe width="{width}" height="{height}" src="/fixture.html?top={top}&bottom={bottom}&font={font}"></iframe>'
                      for width,height,top,bottom,font in [(393,760,59,34,16),(393,760,59,34,20),(320,568,20,20,16),(700,360,0,21,16)])
     # Actual supplied iPhone report: 393x793 web viewport, zero safe-area insets.

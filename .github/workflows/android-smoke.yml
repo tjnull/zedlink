@@ -48,13 +48,7 @@ jobs:
           emulator-boot-timeout: 180
           emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim -camera-back none
           disable-animations: true
-          script: |
-            adb shell settings put secure show_ime_with_hard_keyboard 1
-            mkdir -p android/app/build/reports/emulator-screenshots
-            test_result=0
-            gradle -p android --no-daemon connectedDebugAndroidTest || test_result=$?
-            adb pull /sdcard/Android/data/dev.zedlink.app/files/terminal-keyboard-fixture.png android/app/build/reports/emulator-screenshots/ || true
-            exit "$test_result"
+          script: bash tools/test_android_emulator.sh
       - uses: actions/upload-artifact@v4
         if: always()
         with:

@@ -16,6 +16,8 @@ The [UI assessment below](#ui-assessment-of-zed-mobile) compares ZedLink with an
 
 There is no documented stable App Store or Play Store release. Treat native packages as development builds.
 
+The current iOS and Android source can display fenced Mermaid charts and layouts from an Agent reply through a bounded, paired-gateway PNG render request. Both keep the Mermaid source available to copy. This has passed a local gateway renderer test; the apps and an actual ACP conversation have not yet been checked on a phone with this change.
+
 ## Build iOS
 
 You need macOS, Xcode, XcodeGen, a signing team, and a simulator or physical device. From the repository root:
@@ -58,7 +60,23 @@ adb install -r android/app/build/outputs/apk/debug/app-debug.apk
 
 Android rejects an update signed by a different key. Uninstalling clears app data and requires pairing again.
 
-Every Android UI change must increment version/build metadata. When reporting a problem, copy **Settings → Help & about → Version, build, and interface revision**. The current source declares version **0.2.16 (18)** and interface revision **2026.10.30.2**; that identifies source metadata, not a verified installed APK.
+Every Android UI change must increment version/build metadata. When reporting a problem, copy **Settings → Help & about → Version, build, and interface revision**. The current source declares version **0.2.19 (21)** and interface revision **2026.11.30.2**. Local compilation and installation of this revision are pending.
+
+## Finding a session and copying a reply
+
+In Sessions, use **Show all sessions** to clear a search and its activity filter together. The pin beside a recently opened session works the same way as the pin in the main list. To search the loaded messages on either phone, open **Session actions → Find in conversation**. After an assistant answer, **Copy reply** copies its Markdown to the phone clipboard and briefly shows **Copied**. Thinking stays in its own disclosure.
+
+The November 30 test build passed 26 Android unit tests and 17 tests on an Android 16 emulator. The debug APK is version 0.2.18 (20), interface 2026.11.30.1. [Download the APK archive](https://github.com/tjnull/zedlink/actions/runs/46543950198/artifacts/15438063037) or [view the Android run](https://github.com/tjnull/zedlink/actions/runs/46543950198).
+
+On an iPhone 16 Pro simulator running iOS 18.5, 40 unit tests and the Sessions UI test passed. The preview archive contains the light and dark screenshots and the Xcode result bundle. Physical iPhone installation requires a signed build. [iOS simulator run](https://github.com/tjnull/zedlink/actions/runs/46541898408) · [Download the previews](https://github.com/tjnull/zedlink/actions/runs/46541898408/artifacts/15436734521)
+
+## Following an ACP turn
+
+Both native clients have compact tool rows. Tap a row to read its output. The working indicator pulses during confirmed activity and becomes a static **Waiting for you** when Zed requests input or permission. Scroll back to read earlier messages, then tap **Review pending action** to return to the request. The pending card keeps the options supplied by desktop Zed.
+
+For native Agent threads with pending edits, **Review edits** shows the file count and added and removed lines. With Git changes access enabled, it opens Changes, where the diff covers the working tree and may include other edits. **Keep all** and **Reject all** apply to the pending Agent edits. With Git changes access disabled, those decisions remain available in chat when the desktop permits them. External ACP agents manage their own configuration and can report tools and request permission through their exposed thread.
+
+These are source changes for the next test build. The paired gateway and real Zed passed the scripted external ACP permission scenario locally. Compilation, reduced-motion behavior, scroll position, and physical-device approval of this revision still need native validation.
 
 ## Pairing
 
@@ -89,7 +107,7 @@ Image paste and selection open an annotation review with freehand drawing, Undo,
 
 ## Notifications and Apple Watch
 
-iOS and Android local Agent alerts can cover approvals, request failures, observed native turn completion or cancellation, pending input, and context compaction while each app receives updates. Android source 0.2.16 (18) retains adaptive Material 3 navigation and a compact composer; the preceding update added loaded-conversation search and an unread count when following is paused. Apple Watch can mirror eligible iPhone notifications through the operating system.
+iOS and Android local Agent alerts can cover approvals, request failures, observed native turn completion or cancellation, pending input, and context compaction while each app receives updates. Android source 0.2.17 (19) adds Mermaid diagram rendering for Agent Markdown, alongside adaptive Material 3 navigation, loaded-conversation search, and an unread count when following is paused. The installed apps require a new build to receive this update; device validation is pending. Apple Watch can mirror eligible iPhone notifications through the operating system.
 
 To check mirroring:
 
@@ -133,7 +151,7 @@ Keep ZedLink's platform-native tabs/rail and its light/dark themes. The referenc
 
 Both source clients now place root approvals and input requests beside their matching native transcript entries when the patched bridge supplies IDs. Older or paged-out entries use a review section. A pending-action jump control, recent exposed sessions, a labeled New Agent session action, direct Changes access, a file list, and an agent/model label are in source. iOS uses its existing diff file navigation; Android can select a file from the Changes list and shows additions/removals in the loaded diff. Counts describe only the loaded diff, which may be truncated. The session list still shows the selected gateway and target in its header; a per-row project label is not yet supported by the thread summary. A source audit restored the iOS Recently opened row's accessible thread identifier and added opt-in disposable-thread navigation checks for direct Changes and the recent row.
 
-This source has not been compiled or exercised on a physical phone in the current environment. Permission races, replay, paged history, long streaming, accessibility, and home Wi-Fi routing remain to be validated under [TEST_PLAN.md](../docs/TEST_PLAN.md). Android source metadata is 0.2.16 (18), UI revision 2026.10.30.2. No hosted Actions were dispatched.
+This source has not been compiled or exercised on a physical phone in the current environment. Permission races, replay, paged history, long streaming, accessibility, and home Wi-Fi routing remain to be validated under [TEST_PLAN.md](../docs/TEST_PLAN.md). Android source metadata is 0.2.17 (19), UI revision 2026.11.07.1. No hosted Actions were dispatched.
 
 For the reported route failure with Tailscale connected, the owner initially observed browser/app failure on home Wi-Fi with earlier cellular success. Safari briefly said **“Server cannot be found”** for the same saved `/v1/gateway` URL on both home Wi-Fi and cellular. The saved hostname matches the workstation's current pairing address, and the workstation appears online in the iPhone Tailscale app. **Use Tailscale DNS settings** is enabled; home Wi-Fi DNS is Automatic, no separate DNS app/profile is reported, and iCloud Private Relay is off. Safari reached a certificate warning at the workstation's Tailscale IP and HTTPS port; the owner did not bypass it. That demonstrates private-route and TLS-port reachability for that test. The workstation reports MagicDNS enabled, and its Tailscale hostname matches the enabled route. After refreshing the iPhone's Tailscale DNS preference and tunnel, the normal hostname returned gateway JSON on cellular but still failed on home Wi-Fi. The later home Wi-Fi test below established a timeout by hostname and raw Tailscale IP. [Tailscale says MagicDNS resolves inside the client and bypasses router DNS rebinding filters](https://tailscale.com/docs/reference/faq/dns-rebinding). Do not save the raw IP as a profile or bypass its certificate warning.
 

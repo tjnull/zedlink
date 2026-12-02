@@ -1,7 +1,7 @@
 import XCTest
 
 /// Opt-in against an already paired, explicitly exposed disposable test thread.
-/// No test selects a user's project implicitly or performs approval/tool mutations.
+/// The opt-in ACP review scenario denies one request in a dedicated scripted fixture.
 final class SessionWorkspaceUITests: XCTestCase {
     private func transcriptText(in app: XCUIApplication, containing phrase: String) -> XCUIElement {
         app.descendants(matching: .any)
@@ -118,6 +118,54 @@ final class SessionWorkspaceUITests: XCTestCase {
         XCTAssertFalse(app.navigationBars["Message text"].exists, "Selection should stay in the conversation.")
         XCTAssertTrue(app.menuItems["Copy"].waitForExistence(timeout: 3) || app.buttons["Copy"].exists,
                       "Long-pressing message text should expose the native Copy action.")
+    }
+
+    func testAgentEditSummaryOpensWorkingTree() throws {
+        guard ProcessInfo.processInfo.environment["ZEDLINK_E2E_EDIT_REVIEW"] == "1" else {
+            throw XCTSkip("Use a disposable native Agent thread with pending edits and Git changes enabled.")
+        }
+        let app = try openDisposableSession()
+        let review = app.buttons["review-agent-edits"]
+        XCTAssertTrue(review.waitForExistence(timeout: 20))
+        review.tap()
+        XCTAssertTrue(app.buttons["workspace-changes"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["Keep all"].exists)
+        XCTAssertTrue(app.buttons["Reject all"].exists)
+        XCTAssertTrue(transcriptText(in: app, containing: "Working tree ·").exists)
+        app.buttons["close-workspace"].tap()
+        XCTAssertTrue(review.waitForExistence(timeout: 5))
+    }
+
+    func testScriptedACPReviewRoundTrip() throws {
+        guard ProcessInfo.processInfo.environment["ZEDLINK_E2E_ACP_REVIEW"] == "1" else {
+            throw XCTSkip("Pair to a disposable thread running test_acp_chat_review.py --scripted-agent.")
+        }
+        let app = try openDisposableSession()
+        let nonce = UUID().uuidString
+        let composer = app.descendants(matching: .any).matching(identifier: "composer").firstMatch
+        composer.tap()
+        composer.typeText("Check review " + nonce)
+        app.buttons["send-prompt"].tap()
+        let phase = app.descendants(matching: .any).matching(identifier: "agent-working-indicator").firstMatch
+        func awaitPhase(_ value: String) -> Bool {
+            let expectation = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label CONTAINS %@", value), object: phase)
+            return XCTWaiter.wait(for: [expectation], timeout: 20) == .completed
+        }
+        XCTAssertTrue(awaitPhase("Working"))
+        let transcript = app.scrollViews["chat-transcript"]
+        transcript.swipeDown()
+        XCTAssertTrue(awaitPhase("Waiting for you"))
+        let jump = app.buttons["review-pending-action"]
+        if !jump.exists { transcript.swipeDown() }
+        XCTAssertTrue(jump.waitForExistence(timeout: 5))
+        jump.tap()
+        let deny = app.buttons["Deny once"]
+        XCTAssertTrue(deny.waitForExistence(timeout: 5))
+        deny.tap()
+        let latest = app.buttons["jump-to-latest"]
+        if latest.exists { latest.tap() }
+        XCTAssertTrue(transcriptText(in: app, containing: "Fixture decision received " + nonce).waitForExistence(timeout: 30))
+        XCTAssertFalse(deny.exists)
     }
 
     func testNativePromptRoundTrip() throws {

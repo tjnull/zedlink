@@ -4,7 +4,7 @@ set -euo pipefail
 project_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 source_root="$project_root/zed-source"
 patch="$project_root/patches/zed-native-agent-remote-control.patch"
-pinned_revision="544780422affd11699fb531c49af5cc6e82a3fd7"
+pinned_revision="d62d34e7670e83f6972ce583a54530bab66e8d9e"
 zed_upstream="https://github.com/zed-industries/zed.git"
 
 if [[ ! -d "$source_root/.git" ]]; then
@@ -34,6 +34,19 @@ else
   exit 1
 fi
 
-RUSTUP_TOOLCHAIN=stable cargo build --manifest-path "$source_root/Cargo.toml" -p zed
+zed_toolchain="$(sed -n 's/^channel = "\([^"]*\)"/\1/p' "$source_root/rust-toolchain.toml")"
+if [[ -z "$zed_toolchain" ]] || ! rustup run "$zed_toolchain" rustc --version >/dev/null 2>&1; then
+  printf 'Missing required Zed Rust toolchain: %s. Install it outside this repository before building; no toolchain was downloaded.\n' "$zed_toolchain" >&2
+  exit 1
+fi
+
+if [[ -z "${LK_CUSTOM_WEBRTC:-}" ]]; then
+  webrtc_cache="${XDG_CACHE_HOME:-$HOME/.cache}/zedlink-webrtc/linux-x64-release"
+  if [[ -f "$webrtc_cache/webrtc.ninja" && -d "$webrtc_cache/include" && -d "$webrtc_cache/lib" ]]; then
+    export LK_CUSTOM_WEBRTC="$webrtc_cache"
+  fi
+fi
+
+CARGO_BUILD_JOBS=1 CARGO_INCREMENTAL=0 RUSTUP_TOOLCHAIN="$zed_toolchain" cargo build --manifest-path "$source_root/Cargo.toml" -p zed --locked -j 1
 RUSTUP_TOOLCHAIN=stable cargo build --manifest-path "$project_root/gateway/Cargo.toml"
 printf 'Built patched Zed and ZedLink gateway. Open ZedLink: Configure in Zed.\n'

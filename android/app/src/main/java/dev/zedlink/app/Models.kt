@@ -18,6 +18,7 @@ data class NativeThread(
     val currentTurnId: Int?,
     val agentName: String = "Zed Agent", val retrying: Boolean = false, val failed: Boolean = false,
     val approvalCount: Int? = null, val inputCount: Int? = null,
+    val isExternalAcp: Boolean = false,
 )
 
 enum class SessionActivity(val label: String) {
@@ -82,7 +83,14 @@ data class NativeElicitation(
     val id: String, val message: String, val url: String?, val fields: List<NativeElicitationField>,
 )
 data class NativeQueueEntry(val id: Int, val preview: String, val steer: Boolean)
-data class NativeEditReview(val changedFiles: Int, val linesAdded: Int, val linesRemoved: Int)
+data class NativeEditReview(
+    val changedFiles: Int, val linesAdded: Int, val linesRemoved: Int,
+    val threadId: String, val instanceId: String, val epoch: String, val sequence: Int,
+) {
+    fun matches(snapshot: ThreadSnapshot?) = snapshot != null && snapshot.threadId == threadId &&
+        snapshot.instanceId == instanceId && snapshot.epoch == epoch && snapshot.lastSequence == sequence
+    val summary get() = "$changedFiles ${if (changedFiles == 1) "file" else "files"} · +$linesAdded −$linesRemoved"
+}
 data class NativeModelOption(val id: String, val modelId: String, val providerId: String, val name: String)
 data class NativeAgentProfile(val id: String, val name: String)
 data class NativeThreadSettings(
@@ -147,7 +155,12 @@ data class ThreadSnapshot(
     val subagents: List<NativeSubagent>,
     val agentError: NativeAgentError? = null,
     val entryMeta: List<NativeEntryMeta?> = emptyList(),
-) { val isBusy: Boolean get() = status == "Generating" || currentTurnId != null }
+    val activityPhase: String? = null,
+) {
+    val isBusy: Boolean get() = status == "Generating" || currentTurnId != null
+    fun waitingForUser(inputs: List<NativeElicitation>) =
+        approvals.isNotEmpty() || inputs.isNotEmpty() || activityPhase == "waiting_for_approval"
+}
 
 enum class EntryKind { USER, ASSISTANT, TOOL, PLAN, APPROVAL, CONTEXT, OTHER }
 
@@ -202,7 +215,7 @@ data class NativeEntry(
             if (cleaned.startsWith("**Tool Call: ")) {
                 val first = cleaned.lineSequence().firstOrNull().orEmpty()
                 val name = first.removePrefix("**Tool Call: ").removeSuffix("**")
-                val status = cleaned.lineSequence().firstOrNull { it.startsWith("Status: ") }?.removePrefix("Status: ")
+                val status = cleaned.lineSequence().drop(1).firstOrNull()?.takeIf { it.startsWith("Status: ") }?.removePrefix("Status: ")
                 return NativeEntry(EntryKind.TOOL, "Zed tool", cleaned, reasoning, name, status)
             }
             return NativeEntry(EntryKind.OTHER, "Native entry", cleaned, reasoning)

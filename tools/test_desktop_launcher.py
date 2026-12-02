@@ -2,9 +2,12 @@
 """Verify the generated Linux application launcher without touching the user profile."""
 
 from pathlib import Path
+import signal
 import subprocess
+import sys
 import tempfile
 
+import launch_patched_zed as launcher
 import zedlink_manager as manager
 
 
@@ -83,7 +86,19 @@ def main() -> None:
         else:
             raise AssertionError("unmanaged zed command was overwritten")
 
-    print("PASS: launcher validation, idempotent install/remove, and overwrite protection")
+        log = root / "state" / "patched-zed-launcher.log"
+        log.parent.mkdir(mode=0o700)
+        for command, expected_status, expected_entry in (
+            ([sys.executable, "-c", "pass"], 0, "status 0"),
+            ([sys.executable, "-c", "raise SystemExit(7)"], 7, "status 7"),
+            ([sys.executable, "-c", "import os, signal; os.kill(os.getpid(), signal.SIGTERM)"],
+             128 + signal.SIGTERM, "signal SIGTERM (15)"),
+        ):
+            assert launcher.monitor(log, command) == expected_status
+            assert expected_entry in log.read_text(encoding="utf-8")
+        assert log.stat().st_mode & 0o777 == 0o600
+
+    print("PASS: launcher validation, overwrite protection, and process exit records")
 
 
 if __name__ == "__main__":

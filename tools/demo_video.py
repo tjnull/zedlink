@@ -1,10 +1,9 @@
-"""Capture an isolated kiosk continuously, with readable chapters outside the UI."""
+"""Capture an isolated kiosk continuously."""
 import json
 import os
 import subprocess
 import time
 import imageio_ffmpeg
-from PIL import Image, ImageDraw, ImageFont
 
 
 class DemoVideo:
@@ -15,7 +14,6 @@ class DemoVideo:
         self.directory = directory
         self.ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
         self.chapters = []
-        self.width = width
         self.started = time.monotonic()
         self.log = (directory / 'encoding.log').open('w')
         self.raw = directory / '.capture.mp4'
@@ -77,19 +75,5 @@ class DemoVideo:
         self.log.close()
         if self.encoder.returncode:
             raise RuntimeError('Capture failed; inspect encoding.log')
-        filters=['[0:v]pad=iw:ih+68:0:68:color=0x101216[base0]']
-        files=[]
-        inputs=[]
-        for index, chapter in enumerate(self.chapters):
-            text=self.directory/f'.chapter-{index}.png'
-            image=Image.new('RGB',(self.width,68),'#101216')
-            draw=ImageDraw.Draw(image)
-            draw.text((24,18),f'{index+1:02d}   {chapter["title"]}',font=ImageFont.truetype('/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf',24),fill='white')
-            image.save(text); files.append(text); inputs.extend(['-loop','1','-framerate','1','-i',str(text)])
-            start=0 if index==0 else chapter['at']; end=self.chapters[index+1]['at'] if index+1<len(self.chapters) else duration
-            filters.append(f"[base{index}][{index+1}:v]overlay=0:0:shortest=1:enable='between(t,{start},{end})'[base{index+1}]")
-        subprocess.run([self.ffmpeg,'-y','-loglevel','error','-i',str(self.raw),*inputs,'-filter_complex_threads','2','-filter_complex',';'.join(filters),'-map',f'[base{len(self.chapters)}]','-an','-c:v','libx264','-preset','fast','-crf','18','-threads','4','-pix_fmt','yuv420p','-movflags','+faststart','-metadata','title=ZedLink',str(self.directory/'zedlink-in-action.mp4')],check=True)
-        (self.directory/'chapters.json').write_text(json.dumps(self.chapters,indent=2)+'\n')
-        for path in files: path.unlink()
-        self.raw.unlink()
+        self.raw.replace(self.directory / 'zedlink-in-action.mp4')
         return duration

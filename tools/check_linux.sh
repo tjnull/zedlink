@@ -2,7 +2,7 @@
 set -euo pipefail
 
 project_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-pinned_zed_revision="544780422affd11699fb531c49af5cc6e82a3fd7"
+pinned_zed_revision="d62d34e7670e83f6972ce583a54530bab66e8d9e"
 
 actual_revision="$(git -C "$project_root/zed-source" rev-parse HEAD)"
 if [[ "$actual_revision" != "$pinned_zed_revision" ]] &&
@@ -12,10 +12,16 @@ if [[ "$actual_revision" != "$pinned_zed_revision" ]] &&
   exit 1
 fi
 
-RUSTUP_TOOLCHAIN=stable cargo fmt --manifest-path "$project_root/zed-source/Cargo.toml" \
+zed_toolchain="$(sed -n 's/^channel = "\([^"]*\)"/\1/p' "$project_root/zed-source/rust-toolchain.toml")"
+if [[ -z "$zed_toolchain" ]] || ! rustup run "$zed_toolchain" rustc --version >/dev/null 2>&1; then
+  printf 'Missing required Zed Rust toolchain: %s. Install it outside this repository before checking; no toolchain was downloaded.\n' "$zed_toolchain" >&2
+  exit 1
+fi
+
+RUSTUP_TOOLCHAIN="$zed_toolchain" cargo fmt --manifest-path "$project_root/zed-source/Cargo.toml" \
   --package acp_thread --package agent --package agent_ui --package settings \
   --package settings_content --package settings_ui -- --check
-CARGO_INCREMENTAL=0 RUSTUP_TOOLCHAIN=stable cargo check --manifest-path "$project_root/zed-source/Cargo.toml" \
+CARGO_INCREMENTAL=0 RUSTUP_TOOLCHAIN="$zed_toolchain" cargo check --manifest-path "$project_root/zed-source/Cargo.toml" \
   -p agent_ui -p settings_ui --offline
 git -C "$project_root/zed-source" apply --reverse --check \
   "$project_root/patches/zed-native-agent-remote-control.patch"

@@ -12,9 +12,9 @@ android {
         applicationId = "dev.zedlink.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 18
-        versionName = "0.2.16"
-        buildConfigField("String", "UI_REVISION", "\"2026.10.30.2\"")
+        versionCode = 21
+        versionName = "0.2.19"
+        buildConfigField("String", "UI_REVISION", "\"2026.11.30.2\"")
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
     buildTypes {

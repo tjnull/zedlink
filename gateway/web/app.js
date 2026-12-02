@@ -1,8 +1,7 @@
 "use strict";
 
 const $ = (id) => document.getElementById(id);
-const UI_BUILD = "2026.10.25.2";
-const DELEGATE_TASK_TEMPLATE = "Use the native spawn_agent tool to delegate the following task to a child Zed Agent. Keep the child scoped to this project and return its result in this conversation:\n\nTask: ";
+const UI_BUILD = "2026.12.02.6";
 const state = {
   gatewayId: null,
   token: null,
@@ -69,6 +68,8 @@ const state = {
   fileListLimit: 250,
   directoryRequest: 0,
   projectDirectory: "",
+  projectLabel: "",
+  workspaceGeneration: 0,
   previewRequest: 0,
   projectFiles: [],
   projectFilesTruncated: false,
@@ -103,7 +104,14 @@ const state = {
   queue: null,
   rewindPoints: [],
 };
+let quoteRange = null;
 function resetTranscriptObservation() {
+  $("thread-details").open = false;
+  $("context-budget-panel").classList.add("hidden");
+  $("history-loading").classList.add("hidden");
+  closeCodeReview();
+  quoteRange = null;
+  $("quote-selection").classList.add("hidden");
   state.threadActivity = null;
   state.transcriptObservedAt = 0;
   state.lastTranscriptChangeAt = 0;
@@ -229,11 +237,13 @@ function showCreateAvailability() {
   $("empty-create").disabled = !available;
   $("empty-create").classList.toggle("hidden", !state.capabilities.includes("thread.create"));
   $("new-session").title = available
-    ? "Create a native Zed Agent session"
+    ? "Choose an agent and start a new chat"
     : "Start patched Zed to create a session";
+  if (!$("agent-picker").classList.contains("hidden")) renderAgentPicker();
 }
 
 function renderEmptyWorkspace() {
+  renderWorkspaceIdentity();
   const noSession = !state.threadId;
   document.body.classList.toggle("no-session", noSession && !!state.token);
   $("empty-state").classList.toggle("hidden", !noSession);
@@ -242,7 +252,7 @@ function renderEmptyWorkspace() {
   $("empty-description").textContent = connected
     ? state.threads.length
       ? "Choose an exposed session from the sidebar to continue its conversation."
-      : "Desktop Zed is connected, but no agent thread is currently exposed. Start a Zed Agent session here or expose an existing Zed or ACP conversation."
+      : "Desktop Zed is connected, but no agent thread is currently exposed. Start a chat here or expose an existing Zed or ACP conversation."
     : "Start the patched Zed Dev window, then refresh this page when the desktop bridge is online.";
   $("thread-title").textContent = state.threads.length ? "Choose a session" : "No remote sessions";
   $("thread-meta").textContent = connected
@@ -254,7 +264,8 @@ function renderEmptyWorkspace() {
   showCreateAvailability();
 }
 function notice(message) {
-  for (const id of ["notice", "pair-notice"]) {
+  if (document.body.classList.contains("context-open")) workspaceNotice(message);
+  for (const id of ["notice", "pair-notice", "settings-notice"]) {
     $(id).textContent = message;
     $(id).classList.toggle("hidden", !message);
   }
@@ -284,6 +295,28 @@ function normalizeAgent(agent) {
   };
 }
 
+function agentImage(agent) {
+  if (agent.kind === "zed") return window.ZedLinkSessions.agentImage("zed-agent");
+  const id = agent.id.toLowerCase();
+  const hermes = id === "hermes agent" || id === "hermes agent (glm 5.3)";
+  return window.ZedLinkSessions.agentImage(hermes ? "hermes-agent" : id);
+}
+
+function updateAgentImage(image, url) {
+  image.classList.toggle("hidden", !url);
+  if (url && image.getAttribute("src") !== url) image.src = url;
+  if (!url) image.removeAttribute("src");
+}
+
+function agentImageElement(agent) {
+  const image = document.createElement("img");
+  image.className = "agent-artwork";
+  image.alt = "";
+  image.decoding = "async";
+  updateAgentImage(image, agentImage(agent));
+  return image;
+}
+
 function selectedAgent() {
   const thread = state.threads.find((item) => item.thread_id === state.threadId);
   return normalizeAgent(state.threadSettings?.agent || thread?.agent);
@@ -291,18 +324,38 @@ function selectedAgent() {
 
 function renderSelectedAgent() {
   const agent = selectedAgent();
+  const artwork = agentImage(agent);
+  updateAgentImage($("composer-agent-artwork"), artwork);
+  updateAgentImage($("welcome-agent-artwork"), artwork);
+  const transcript = $("transcript-entries");
+  const identity = JSON.stringify([state.threadId, agent.name, artwork]);
+  if (state.threadId && state.renderedThreadId === state.threadId && transcript.dataset.agentIdentity !== identity) {
+    transcript.dataset.agentIdentity = identity;
+    for (const label of transcript.querySelectorAll(".assistant > .message-heading > .message-label")) {
+      updateAgentImage(label.querySelector(".agent-artwork"), artwork);
+      label.querySelector(".message-agent-name").textContent = agent.name;
+    }
+  }
+  renderWorkspaceIdentity();
   const selected = state.threads.find((item) => item.thread_id === state.threadId);
   const external = agent.kind === "external_acp";
   const canManageSession = !!state.threadId
     && (state.capabilities.includes("thread.rename") || state.capabilities.includes("thread.unexpose"));
   $("session-management").classList.toggle("hidden", !canManageSession);
-  if (selected && document.activeElement !== $("session-title-input")) {
-    $("session-title-input").value = selected.title || "";
+  const titleInput = $("session-title-input");
+  const titleScope = JSON.stringify([targetScope(), state.instanceId, state.epoch, state.threadId]);
+  if (selected && (titleInput.dataset.scope !== titleScope || titleInput.value === titleInput.dataset.sourceTitle || titleInput.value === selected.title)) {
+    // Background refreshes must not discard an edit when focus moves to another category.
+    titleInput.value = selected.title || "";
+    titleInput.dataset.sourceTitle = titleInput.value;
   }
+  titleInput.dataset.scope = selected ? titleScope : "";
   $("rename-session").disabled = !state.capabilities.includes("thread.rename") || !state.threadId;
   $("unexpose-session").disabled = !state.capabilities.includes("thread.unexpose") || !state.threadId;
   $("thread-agent-kind").textContent = external ? "EXTERNAL ACP AGENT" : "NATIVE ZED AGENT";
   $("settings-agent-kind").textContent = external ? "EXTERNAL ACP AGENT" : "NATIVE ZED AGENT";
+  $("composer-model").textContent = agent.name;
+  $("composer-settings").setAttribute("aria-label", `Choose agent. Current agent: ${agent.name}`);
   $("prompt").placeholder = `Message ${agent.name}…`;
   $("prompt-label").textContent = `Message ${agent.name}`;
   return agent;
@@ -344,6 +397,8 @@ async function unexposeSelectedSession() {
   resetTargetSession();
   state.targetId = retainedTarget;
   await connect();
+  settingsReturnToChat = false;
+  $("settings-back").click();
   notice("Remote exposure stopped. The Agent thread remains in desktop Zed.");
 }
 
@@ -383,6 +438,11 @@ function renderHeaderModel() {
   } else {
     setHeaderRuntime("header-model", "Model unavailable", "error", "Desktop Zed did not return model identity for this session.");
   }
+  $("composer-model").textContent = agent.name;
+  $("composer-settings").setAttribute("aria-label", `Choose agent. Current agent: ${agent.name}`);
+  $("composer-settings").title = `Agent: ${agent.name}${agent.kind === "zed" && state.threadSettings?.model?.name ? ` · ${state.threadSettings.model.name}` : ""}`;
+  $("composer-settings").disabled = !state.threadId;
+  if (!$("action-menu").classList.contains("hidden")) renderComposerActions();
   renderMobileSessionMeta();
 }
 
@@ -392,6 +452,7 @@ function renderMobileSessionMeta() {
   const model = agent.kind === "external_acp"
     ? agent.name
     : state.threadSettings?.model?.name || "Local model";
+  $("first-message-title").textContent = state.threadSettings?.model?.name && agent.kind !== "external_acp" ? state.threadSettings.model.name : agent.name;
   const activity = state.retryStatus ? "Retrying"
     : state.threadError ? "Request failed"
       : state.threadStatus && state.threadStatus !== "Idle"
@@ -619,6 +680,12 @@ function updateSidebarToggle() {
   const collapsed = document.body.classList.contains("sidebar-collapsed");
   const mobileOpen = document.body.classList.contains("mobile-sessions");
   const button = $("show-sessions");
+  if (document.body.classList.contains("mobile-settings") || !$("settings-panel").classList.contains("hidden")) {
+    button.setAttribute("aria-label", "Return to sessions");
+    button.title = "Return to sessions";
+    button.setAttribute("aria-expanded", "true");
+    return;
+  }
   const sessionsVisible = mobile ? mobileOpen || !state.threadId : !collapsed;
   const label = sessionsVisible && mobile && state.threadId ? "Return to conversation"
     : sessionsVisible ? "Hide sessions" : "Show sessions";
@@ -696,7 +763,7 @@ function renderTurnProgress() {
   status.disabled = !busy;
   if (!busy) {
     status.removeAttribute("title");
-    status.setAttribute("aria-label", state.threadId ? "Agent is idle" : "No selected agent session");
+    status.setAttribute("aria-label", state.threadId ? (state.threadStatus || status.textContent) : "No selected agent session");
     renderMobileSessionMeta();
     return;
   }
@@ -706,13 +773,21 @@ function renderTurnProgress() {
   status.setAttribute("aria-label", `${selectedAgent().name} is working. ${detail}. View live activity.`);
   renderMobileSessionMeta();
 }
+function updatePromptStarters() {
+  const ready = state.threadId && state.threadId === state.renderedThreadId && state.totalEntries === 0
+    && state.threadStatus === "Idle" && state.live && !state.pending && !state.threadError && !state.retryStatus
+    && !state.threads.find(thread => thread.thread_id === state.threadId)?.had_error;
+  workspace.classList.toggle("first-turn", !!ready);
+  $("first-message").classList.toggle("hidden", !ready);
+  $("prompt-starters").classList.toggle("hidden", !ready || !!$("prompt").value);
+}
 function updateComposerAction() {
+  updatePromptStarters();
   const button = $("send");
   const stopping = canStopTurn();
   const agent = selectedAgent();
   button.dataset.mode = stopping ? "stop" : "send";
   button.classList.toggle("stop-mode", stopping);
-  button.textContent = stopping ? "■" : "↑";
   button.setAttribute("aria-label", stopping ? `Stop current ${agent.name} turn` : "Send message");
   button.title = stopping ? `Stop current ${agent.name} turn` : "Send message";
   button.disabled = stopping
@@ -720,6 +795,7 @@ function updateComposerAction() {
     : !state.threadId || !!state.pending || !state.token || !state.live
       || navigator.onLine === false || state.gatewayReachable === false;
   $("show-actions").disabled = !state.threadId || !state.token || !state.live;
+  if ($("show-actions").disabled) closeComposerTools();
   renderTurnProgress();
   renderContextBudget();
 }
@@ -834,7 +910,13 @@ async function rpc(method, params = {}, requestId = crypto.randomUUID()) {
     document.body.classList.remove("thread-open", "mobile-sessions", "mobile-connections", "mobile-settings");
     $("pair-panel").classList.remove("hidden");
     $("sessions-panel").classList.add("hidden");
+    $("settings-panel").classList.add("hidden");
     document.body.classList.add("pairing");
+    $("show-sessions").inert = true;
+    closeAgentPicker();
+    $("conversation-search").close();
+    closeClipboard();
+    $("subagent-archive")?.close();
     document.querySelector(".sidebar").scrollTop = 0;
     connection(pairingStatus(), "offline");
   }
@@ -978,6 +1060,13 @@ function startEventStream() {
 }
 
 async function loadGateway() {
+  const retry = $("retry-gateway");
+  const retryHadFocus = document.activeElement === retry;
+  retry.disabled = true;
+  $("verify-gateway").disabled = true;
+  state.gatewayVerified = false;
+  $("pair-button").disabled = true;
+  let discovered = false;
   const pairingLink = new URLSearchParams(location.hash.slice(1));
   const oneScanCode = pairingLink.get("pair");
   const expectedFromLink = pairingLink.get("gateway");
@@ -987,11 +1076,11 @@ async function loadGateway() {
   try {
     const response = await fetch("/v1/gateway", { cache: "no-store", redirect: "error", signal: controller.signal });
     const result = await response.json();
-    state.gatewayReachable = true;
-    renderConnectionHealth();
     if (!response.ok || result.version !== 1 || typeof result.gateway_id !== "string") {
       throw new Error("Unsupported gateway identity response.");
     }
+    discovered = true;
+    state.gatewayReachable = true;
     state.gatewayId = result.gateway_id;
     $("gateway-id").textContent = result.gateway_id;
     $("mobile-gateway-id").textContent = result.gateway_id;
@@ -1020,6 +1109,12 @@ async function loadGateway() {
       }
       acceptLinkedGateway();
     }
+    retry.classList.add("hidden");
+    $("verify-gateway").disabled = false;
+    if (retryHadFocus && [retry, document.body].includes(document.activeElement)) {
+      $("verify-gateway").focus({ preventScroll: true });
+    }
+    notice("");
     const token = safeStore.read(tokenKey());
     if (token) {
       state.token = token;
@@ -1040,14 +1135,18 @@ async function loadGateway() {
       connection(pairingStatus());
     }
   } catch (error) {
-    state.gatewayReachable = false;
-    renderConnectionHealth();
+    state.gatewayReachable = discovered;
+    retry.classList.toggle("hidden", discovered);
     connection(error.message.includes("gateway identity differs") ? "Gateway identity mismatch"
       : error.message.includes("pairing link") ? "Pairing link invalid" : "Gateway unavailable", "offline");
     notice(error?.name === "AbortError"
       ? "Gateway discovery timed out. Check this device's private route and retry."
-      : error.message);
-  } finally { clearTimeout(timeout); }
+      : error instanceof TypeError ? "Could not reach the gateway. Check your private connection, then retry."
+        : error.message);
+  } finally {
+    clearTimeout(timeout);
+    retry.disabled = false;
+  }
 }
 
 async function pairBrowser(code, deviceName) {
@@ -1103,6 +1202,7 @@ function renderTargets() {
 }
 
 function resetTargetSession() {
+  saveWorkspaceView();
   closeEventStream();
   state.instanceId = null;
   state.epoch = null;
@@ -1110,6 +1210,8 @@ function resetTargetSession() {
   state.commands = [];
   state.threads = [];
   state.threadId = null;
+  state.projectLabel = "";
+  resetConversationWorkspace();
   state.turnId = null;
   state.threadStatus = null;
   resetTranscriptObservation();
@@ -1118,6 +1220,8 @@ function resetTargetSession() {
   state.threadSettings = null;
   state.lastSettingsAt = 0;
   state.createOptions = null;
+  agentOptionsRequest += 1;
+  closeAgentPicker();
   state.pending = null;
   state.sequence = 0;
   state.renderedEntries = [];
@@ -1152,8 +1256,9 @@ async function connect() {
   if (!state.token) return;
   connection("Connecting…");
   document.body.classList.remove("pairing");
+  $("show-sessions").inert = false;
   $("pair-panel").classList.add("hidden");
-  $("sessions-panel").classList.remove("hidden");
+  $("sessions-panel").classList.toggle("hidden", !$("settings-panel").classList.contains("hidden"));
   refreshNotifications().catch(() => renderNotificationState("unavailable"));
   try {
     const registry = await rpc("instance.list");
@@ -1183,6 +1288,7 @@ async function connect() {
     if (changed) {
       closeEventStream();
       state.threadId = null;
+      resetConversationWorkspace();
       state.commands = [];
       renderCommands();
       state.turnId = null;
@@ -1201,8 +1307,8 @@ async function connect() {
       notice("Desktop Zed restarted. Select an exposed thread again; uncertain sends were not repeated.");
     }
     $("host-label").textContent = `${info.project ? `Project · ${info.project} · ` : ""}Zed instance ${info.instance_id.slice(0, 8)}…`;
-    $("context-project").textContent = info.project ? String(info.project).split(/[\\/]/).filter(Boolean).pop() : "Selected Zed project";
-    $("context-project").title = info.project || "";
+    state.projectLabel = info.project ? String(info.project).split(/[\\/]/).filter(Boolean).pop() : "Approved project";
+    renderWorkspaceIdentity();
     const prior = safeStore.read(pendingKey());
     if (prior && !state.pending) {
       try { state.pending = { ...JSON.parse(prior), text: null }; } catch { safeStore.remove(pendingKey()); }
@@ -1280,6 +1386,7 @@ async function loadThreads() {
   if (state.threadId && !state.threads.some((thread) => thread.thread_id === state.threadId)) {
     closeEventStream();
     state.threadId = null;
+    resetConversationWorkspace();
     safeStore.remove(selectedThreadKey());
     state.commands = [];
     renderCommands();
@@ -1322,69 +1429,212 @@ async function loadThreads() {
   }
 }
 
-async function createSession(event) {
-  event.preventDefault();
+const pendingCreations = new Map();
+function pendingCreation() {
+  try {
+    const key = `zedlink.pendingCreation.${targetScope()}`;
+    const saved = pendingCreations.get(key) || JSON.parse(safeStore.read(key));
+    return saved?.scope === agentPickerScope() && typeof saved.requestId === "string"
+      && typeof saved.params?.agent_id === "string" ? saved : null;
+  } catch { return null; }
+}
+async function createSession(agentId) {
   if (state.creatingThread || !state.capabilities.includes("thread.create")) return;
-  const requestId = crypto.randomUUID();
-  const title = $("new-session-title").value.trim();
-  const agentId = $("new-session-agent").value || null;
+  const pending = pendingCreation();
+  const requestId = pending?.requestId || crypto.randomUUID();
+  const scope = agentPickerScope();
+  if (!state.live || (!pending && (state.createOptions?.scope !== scope || !state.createOptions.agents.some(agent => agent.id === agentId)))) return;
+  const params = pending?.params || { instance_id: state.instanceId, epoch: state.epoch, title: null, agent_id: agentId };
+  const agentName = pending?.agentName || state.createOptions.agents.find(agent => agent.id === agentId).name;
+  const creationKey = `zedlink.pendingCreation.${targetScope()}`;
+  const creation = { scope, requestId, params, agentName };
+  pendingCreations.set(creationKey, creation);
+  safeStore.write(creationKey, JSON.stringify(creation));
   state.creatingThread = true;
   $("create-session").disabled = true;
   showCreateAvailability();
-  notice("Creating a native Zed Agent session…");
+  renderAgentPicker();
+  $("new-session-help").textContent = `Starting ${agentName} in Zed…`;
   try {
-    for (let attempt = 0; attempt < 40; attempt += 1) {
-      const result = await rpc("thread.create", {
-        instance_id: state.instanceId,
-        epoch: state.epoch,
-        title: title || null,
-        agent_id: agentId,
-      }, requestId);
+    for (let attempt = 0; attempt < 120; attempt += 1) {
+      if (scope !== agentPickerScope()) return;
+      const result = await rpc("thread.create", params, requestId);
+      if (scope !== agentPickerScope()) return;
       if (result.outcome === "ready" && typeof result.thread_id === "string") {
-        $("new-session-title").value = "";
-        $("new-session-form").classList.add("hidden");
+        pendingCreations.delete(creationKey);
+        safeStore.remove(creationKey);
+        closeAgentPicker();
         await loadThreads();
+        if (scope !== agentPickerScope()) return;
         await selectThread(result.thread_id);
         notice("");
         return;
       }
       if (result.outcome !== "creating") throw new Error("Zed returned an invalid creation state.");
-      await new Promise((resolve) => setTimeout(resolve, 250));
+      await new Promise((resolve) => setTimeout(resolve, 500));
     }
-    throw new Error("Zed is still connecting the new session. Refresh Sessions to check its status.");
+    throw new Error("Zed is still connecting. Retry to check the same chat without starting another.");
   } catch (error) {
-    notice(`Could not create the session: ${error.message}`);
+    if (["INVALID_REQUEST", "UNSUPPORTED_CAPABILITY", "INSTANCE_UNAVAILABLE", "RATE_LIMITED", "REQUEST_CONFLICT"].includes(error.code)) {
+      pendingCreations.delete(creationKey);
+      safeStore.remove(creationKey);
+    }
+    if (scope === agentPickerScope()) $("new-session-help").textContent = `Could not confirm the chat: ${error.message}`;
   } finally {
     state.creatingThread = false;
-    $("create-session").disabled = false;
+    renderAgentPicker();
     showCreateAvailability();
   }
 }
 
-async function loadCreateOptions() {
-  const row = $("new-session-agent-row");
-  const select = $("new-session-agent");
-  state.createOptions = null;
-  select.replaceChildren();
-  row.classList.add("hidden");
-  if (!state.capabilities.includes("thread.create.options")) return;
-  const result = await rpc("thread.create.options", {
-    instance_id: state.instanceId,
-    epoch: state.epoch,
-  });
-  identity(result);
-  if (!Array.isArray(result.agents) || !result.agents.length) return;
-  state.createOptions = result;
-  for (const agent of result.agents) {
-    if (typeof agent.id !== "string" || typeof agent.name !== "string") continue;
-    const option = document.createElement("option");
-    option.value = agent.id;
-    option.textContent = `${agent.name}${agent.kind === "external_acp" ? " · ACP" : ""}`;
-    select.append(option);
-  }
-  row.classList.toggle("hidden", select.options.length < 2);
-  $("new-session-help").textContent = `Project ${result.project || "approved in Zed"} · configuration remains in the selected agent.`;
+function agentPickerScope() {
+  return JSON.stringify([state.gatewayId, state.targetId, state.instanceId, state.epoch]);
 }
+let agentOptionsRequest = 0;
+let agentPickerAnchor = null;
+let agentPickerMode = "switch";
+function agentDestination(agentId) {
+  if (state.threadId && selectedAgent().id === agentId) return state.threadId;
+  const seen = sessionSeen();
+  return state.threads.filter(thread => normalizeAgent(thread.agent).id === agentId)
+    .sort((a, b) => (Number(seen[b.thread_id]) || 0) - (Number(seen[a.thread_id]) || 0))[0]?.thread_id || null;
+}
+function renderAgentPicker() {
+  const pending = pendingCreation();
+  const available = state.createOptions?.scope === agentPickerScope();
+  const agents = available ? state.createOptions.agents : [];
+  const list = $("agent-picker-options");
+  $("agent-picker-title").textContent = agentPickerMode === "new" ? "New chat with" : "Switch agent";
+  $("create-session").classList.toggle("hidden", !pending);
+  $("create-session").disabled = !pending || state.creatingThread || !state.live || !state.capabilities.includes("thread.create");
+  $("create-session").textContent = state.creatingThread ? "Starting…" : "Check / retry creation";
+  $("agent-picker-refresh").disabled = state.creatingThread || !!pending;
+  $("agent-picker-settings").disabled = !state.threadId || state.creatingThread;
+  const signature = JSON.stringify([agentPickerScope(), agents, state.threadId, selectedAgent(), agentPickerMode,
+    state.live, state.creatingThread, pending, state.capabilities.includes("thread.create"),
+    sessionSeen(), state.threads.map(t => [t.thread_id, t.title, t.agent])]);
+  if (list.dataset.signature !== signature) {
+    list.dataset.signature = signature;
+    list.replaceChildren();
+    for (const [kind, label] of [["zed", "Built in"], ["external_acp", "External agents"]]) {
+      const matches = agents.filter(agent => agent.kind === kind);
+      if (!matches.length) continue;
+      const group = document.createElement("div"); group.setAttribute("role", "group"); group.setAttribute("aria-label", label);
+      const heading = document.createElement("div"); heading.className = "agent-picker-group"; heading.textContent = label; group.append(heading);
+      for (const agent of matches) {
+        const destination = agentPickerMode === "switch" ? agentDestination(agent.id) : null;
+        const current = destination === state.threadId && !!state.threadId;
+        const button = document.createElement("button"); button.type = "button"; button.dataset.agentId = agent.id;
+        button.setAttribute("role", "menuitem");
+        if (current) button.setAttribute("aria-current", "true");
+        button.disabled = state.creatingThread || !state.live || (!destination && (!!pending || !state.capabilities.includes("thread.create")));
+        const name = document.createElement("strong"); name.textContent = agent.name;
+        const detail = document.createElement("small"); detail.textContent = current ? "Current conversation"
+          : destination ? `Continue · ${state.threads.find(t => t.thread_id === destination)?.title || "Untitled chat"}` : "Start a new conversation";
+        const copy = document.createElement("span");
+        copy.className = "agent-picker-copy";
+        copy.append(name, detail);
+        button.append(agentImageElement(agent), copy);
+        button.addEventListener("click", () => {
+          if (button.disabled || signature !== list.dataset.signature) return;
+          if (destination) { closeAgentPicker(); openSessionFromHistory(destination); }
+          else createSession(agent.id);
+        });
+        group.append(button);
+      }
+      list.append(group);
+    }
+  }
+  positionAgentPicker();
+}
+async function loadCreateOptions() {
+  const request = ++agentOptionsRequest;
+  const scope = agentPickerScope();
+  state.createOptions = null;
+  $("new-session-help").textContent = "Loading agents from Zed…";
+  renderAgentPicker();
+  try {
+    if (!state.live) throw new Error("Reconnect to Zed to discover its agents.");
+    if (!state.capabilities.includes("thread.create.options")) throw new Error("Update patched Zed to discover agents. Existing chats remain in History.");
+    const result = await rpc("thread.create.options", { instance_id: state.instanceId, epoch: state.epoch });
+    if (request !== agentOptionsRequest || scope !== agentPickerScope()) return;
+    identity(result);
+    if (!Array.isArray(result.agents)) throw new Error("Zed did not return its configured agents.");
+    const seen = new Set();
+    const agents = result.agents.filter(agent => {
+      if (!agent || typeof agent.id !== "string" || !agent.id || typeof agent.name !== "string" || !agent.name || !["zed", "external_acp"].includes(agent.kind) || seen.has(agent.id)) return false;
+      seen.add(agent.id); return true;
+    }).sort((a, b) => a.name.localeCompare(b.name));
+    if (!agents.length) throw new Error("No agents were reported by Zed.");
+    state.createOptions = { ...result, agents, scope };
+    $("new-session-help").textContent = state.capabilities.includes("thread.create")
+      ? "Each agent keeps its own conversations."
+      : "Enable session creation in Zed to start new chats.";
+  } catch (error) {
+    if (request !== agentOptionsRequest || scope !== agentPickerScope()) return;
+    $("new-session-help").textContent = error.message;
+  }
+  if (request === agentOptionsRequest && scope === agentPickerScope()) {
+    renderAgentPicker();
+    if (!$("agent-picker").classList.contains("hidden") && [agentPickerAnchor, $("agent-picker")].includes(document.activeElement)) $("agent-picker").querySelector("button:not(:disabled):not(.hidden)")?.focus({ preventScroll: true });
+  }
+}
+function closeAgentPicker(restoreFocus = false) {
+  $("agent-picker").classList.add("hidden");
+  agentPickerAnchor?.setAttribute("aria-expanded", "false");
+  if (restoreFocus && agentPickerAnchor?.isConnected) agentPickerAnchor.focus({ preventScroll: true });
+}
+function positionAgentPicker() {
+  const menu = $("agent-picker");
+  if (menu.classList.contains("hidden") || !agentPickerAnchor) return;
+  const anchor = agentPickerAnchor.getBoundingClientRect();
+  const top = window.visualViewport?.offsetTop || 0;
+  const bottom = top + (window.visualViewport?.height || innerHeight);
+  const above = Math.max(0, anchor.top - top - 16), below = Math.max(0, bottom - anchor.bottom - 16);
+  const width = Math.min(320, innerWidth - 24);
+  menu.style.width = `${width}px`;
+  menu.style.maxHeight = `${Math.min(440, Math.max(above, below))}px`;
+  menu.style.left = `${Math.max(12, Math.min(anchor.right - width, innerWidth - width - 12))}px`;
+  menu.style.top = below >= above ? `${anchor.bottom + 8}px` : `${Math.max(top + 8, anchor.top - menu.getBoundingClientRect().height - 8)}px`;
+}
+function openAgentPicker(event) {
+  const source = event?.currentTarget;
+  const anchor = source && ["new-session", "empty-create", "composer-settings"].includes(source.id) ? source : $("composer-settings");
+  if (!$("agent-picker").classList.contains("hidden") && anchor === agentPickerAnchor) { closeAgentPicker(true); return; }
+  closeAgentPicker();
+  agentPickerAnchor = anchor;
+  agentPickerMode = ["new-session", "empty-create"].includes(anchor.id) ? "new" : "switch";
+  $("thread-details").open = false;
+  closeComposerTools();
+  $("agent-picker").classList.remove("hidden");
+  anchor.setAttribute("aria-expanded", "true");
+  $("agent-picker").focus({ preventScroll: true });
+  const pending = pendingCreation();
+  if (pending) {
+    $("new-session-help").textContent = `Awaiting ${pending.agentName}. Retry checks the same chat without creating another.`;
+    renderAgentPicker();
+  } else if (state.creatingThread) renderAgentPicker();
+  else loadCreateOptions();
+  positionAgentPicker();
+}
+$("agent-picker").addEventListener("keydown", event => {
+  if (event.key === "Escape") { event.preventDefault(); closeAgentPicker(true); return; }
+  if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) return;
+  event.preventDefault();
+  const buttons = [...$("agent-picker").querySelectorAll("button:not(:disabled)")].filter(b => !b.classList.contains("hidden"));
+  const index = buttons.indexOf(document.activeElement);
+  const next = event.key === "Home" ? 0 : event.key === "End" ? buttons.length - 1
+    : index < 0 ? 0 : (index + (event.key === "ArrowUp" ? -1 : 1) + buttons.length) % buttons.length;
+  buttons[next]?.focus();
+});
+$("agent-picker").addEventListener("focusout", event => {
+  if (event.relatedTarget && !$("agent-picker").contains(event.relatedTarget) && event.relatedTarget !== agentPickerAnchor) closeAgentPicker();
+});
+document.addEventListener("pointerdown", event => {
+  if (!$("agent-picker").contains(event.target) && !agentPickerAnchor?.contains(event.target)) closeAgentPicker();
+});
+window.addEventListener("resize", positionAgentPicker);
+window.visualViewport?.addEventListener("resize", positionAgentPicker);
 
 function validAgentError(error) {
   if (!error || typeof error !== "object") return null;
@@ -1526,11 +1776,38 @@ function setSessionFilter(filter) {
   renderThreads();
 }
 function clearSessionSearch() {
+  $("session-tag-filter").value = "";
   $("session-search").value = "";
   setSessionFilter("All");
   $("session-search").focus();
 }
+function openSessionFromHistory(id) {
+  const thread = state.threads.find((item) => item.thread_id === id);
+  if (!thread) return;
+  document.querySelector(".history-options").open = false;
+  sessionUpdated.delete(sessionKey(thread));
+  // Returning from History is navigation, not a new attachment to this live thread.
+  if (state.live && state.threadId === id && state.renderedThreadId === id
+      && $("history-loading").classList.contains("hidden")) {
+    closeComposerTools();
+    document.activeElement?.blur();
+    document.body.classList.remove("mobile-sessions", "mobile-settings");
+    document.body.classList.add("thread-open");
+    updateSidebarToggle();
+    renderThreads();
+    return;
+  }
+  selectThread(id);
+}
+function toggleSessionPin(id) {
+  const saved = sessionPins();
+  if (saved.has(id)) saved.delete(id); else saved.add(id);
+  safeStore.write(`zedlink.sessionPins.${targetScope()}`, JSON.stringify([...saved]));
+  renderThreads();
+}
+
 function renderThreads() {
+  if ($("conversation-search").open && $("conversation-search").dataset.scope !== searchIdentity()) $("conversation-search").close();
   const signature = JSON.stringify([state.threads.map((thread) => [thread.thread_id, thread.title, thread.agent, thread.status, thread.current_turn_id, thread.had_error, thread.agent_error, thread.retry_status, thread.approval_count, thread.input_count]), state.threadId, state.live, sessionFilter, $("session-search").value, $("session-tag-filter").value, [...sessionPins()], sessionTags(), sessionSeen(), [...sessionUpdated]]);
   if (signature === threadsRenderSignature) return;
   threadsRenderSignature = signature;
@@ -1574,25 +1851,33 @@ function renderThreads() {
       sessionFilter === "Running" && activity.running || sessionFilter === "Pinned" && pins.has(thread.thread_id);
   }).sort((a, b) => Number(pins.has(b.thread_id)) - Number(pins.has(a.thread_id)) || (Number(seen[b.thread_id]) || 0) - (Number(seen[a.thread_id]) || 0) || (a.title || "").localeCompare(b.title || ""));
   $("thread-count").textContent = String(visible.length);
-  const groups = ["Needs attention", "Running", "Ready & other"].map((group) => ({
-    label: group,
-    sessions: visible.filter((thread) => { const activity = sessionActivity(thread); return (activity.attention ? "Needs attention" : activity.running ? "Running" : "Ready & other") === group; }).map((thread) => {
-      const activity = sessionActivity(thread);
-      return { id: thread.thread_id, title: thread.title || "Untitled Agent thread", agent: normalizeAgent(thread.agent).name.toLocaleUpperCase(),
-        status: `${state.live ? "" : "Last known: "}${activity.label}`, running: !!(activity.running && state.live), attention: !!activity.attention,
-        active: thread.thread_id === state.threadId, pinned: pins.has(thread.thread_id), updated: sessionUpdated.has(sessionKey(thread)) };
-    }),
-  })).filter((group) => group.sessions.length);
-  for (const group of groups) for (const session of group.sessions) {
-    session.tag = tags[session.id] || "";
-    session.seenAt = Number(seen[session.id]) || 0;
+  const groups = ["Needs attention", "Running", "Pinned", "Recently opened", "Other sessions"]
+    .map(label => ({ label, sessions: [] }));
+  for (const thread of visible) {
+    const activity = sessionActivity(thread);
+    const id = thread.thread_id;
+    const pinned = pins.has(id);
+    const seenAt = Number(seen[id]) || 0;
+    const group = activity.attention ? 0 : activity.running ? 1 : pinned ? 2 : seenAt ? 3 : 4;
+    const agent = normalizeAgent(thread.agent);
+    groups[group].sessions.push({
+      id, title: thread.title || "Untitled Agent thread", agent: agent.name, agentImage: agentImage(agent),
+      status: `${state.live ? "" : "Last known: "}${activity.label}`,
+      running: !!(activity.running && state.live), attention: !!activity.attention,
+      active: id === state.threadId, pinned, updated: sessionUpdated.has(sessionKey(thread)),
+      tag: tags[id] || "", seenAt,
+    });
   }
+  const filtered = !!tagSelect.value || sessionFilter !== "All";
+  const filterLabel = $("history-filter-label");
+  filterLabel.closest("summary").classList.toggle("has-filter", filtered);
+  filterLabel.textContent = filtered ? "(filters active)" : "";
   window.ZedLinkSessions.render({
-    groups,
-    emptyMessage: state.threads.length ? "No sessions match this search or filter." : state.live ? "No exposed sessions. Choose /remote-control in desktop Zed or create a session using +." : "Sessions unavailable. Reconnect to refresh the list.",
-    canClear: !!(query || sessionFilter !== "All"),
-    onSelect: (id) => { const thread = state.threads.find((item) => item.thread_id === id); if (thread) sessionUpdated.delete(sessionKey(thread)); selectThread(id); },
-    onPin: (id) => { const saved = sessionPins(); if (saved.has(id)) saved.delete(id); else saved.add(id); safeStore.write(`zedlink.sessionPins.${targetScope()}`, JSON.stringify([...saved])); renderThreads(); },
+    groups: groups.filter(group => group.sessions.length),
+    emptyMessage: state.threads.length ? "No sessions match this search or filter." : state.live ? "No exposed sessions. Choose /remote-control in desktop Zed or choose New chat." : "Sessions unavailable. Reconnect to refresh the list.",
+    canClear: !!(query || tagSelect.value || sessionFilter !== "All"),
+    onSelect: openSessionFromHistory,
+    onPin: toggleSessionPin,
     onClear: clearSessionSearch,
   });
   list.scrollTop = scrollTop;
@@ -1602,6 +1887,17 @@ function renderThreads() {
 $("session-filters").addEventListener("click", (event) => {
   const button = event.target.closest("button[data-filter]"); if (!button) return;
   setSessionFilter(button.dataset.filter);
+  closeHistoryOptions();
+});
+document.addEventListener("pointerdown", (event) => {
+  const filters = document.querySelector(".history-options");
+  if (filters.open && !filters.contains(event.target)) filters.open = false;
+});
+document.addEventListener("keydown", (event) => {
+  const filters = document.querySelector(".history-options");
+  if (event.key === "Escape" && filters.open && filters.contains(document.activeElement)) {
+    closeHistoryOptions();
+  }
 });
 $("desktop-session-filter").addEventListener("change", (event) => setSessionFilter(event.target.value));
 $("session-tag-filter").addEventListener("change", renderThreads);
@@ -1627,11 +1923,14 @@ $("clear-session-tag").addEventListener("click", () => {
   $("session-tag-form").requestSubmit();
 });
 async function selectThread(threadId) {
+  saveWorkspaceView();
+  closeComposerTools();
   stopDictation();
   if ($("clipboard-dialog").open) closeClipboard();
   closeEventStream("connecting");
   state.errorSignature = null;
   state.threadId = threadId;
+  resetConversationWorkspace();
   const seen = sessionSeen();
   seen[threadId] = Date.now();
   for (const id of Object.keys(seen)) if (!state.threads.some((thread) => thread.thread_id === id)) delete seen[id];
@@ -1655,7 +1954,7 @@ async function selectThread(threadId) {
   state.lastSettingsAt = 0;
   state.projectFolderEntries = null;
   state.directoryRequest += 1;
-  state.projectDirectory = "";
+
   state.previewRequest += 1;
   $("context-files").classList.remove("file-reading");
   state.projectFiles = [];
@@ -1668,7 +1967,6 @@ async function selectThread(threadId) {
   state.contextPaths = [];
   state.uploads = [];
   renderAttachmentStrip();
-  closeCodeReview();
   closeContextPanel();
   updateComposerAction();
   renderThreadSettings();
@@ -1680,6 +1978,17 @@ async function selectThread(threadId) {
   state.renderedThreadId = null;
   state.renderedEntryStart = 0;
   state.totalEntries = 0;
+  state.transcriptWindowStart = null;
+  state.lastAuxiliaryScope = null;
+  renderTranscript();
+  renderApprovals([]);
+  renderElicitations([]);
+  renderEditReview(null);
+  renderQueue(null);
+  $("history-loading").classList.remove("hidden");
+  $("thread-state").textContent = "Loading";
+  $("thread-state").classList.remove("online", "offline", "working");
+  $("thread-meta").textContent = "";
   state.activitySignature = null;
   state.activityCollapsed = true;
   state.activityBusy = false;
@@ -1695,15 +2004,24 @@ async function selectThread(threadId) {
   renderSelectedAgent();
   $("prompt").value = safeStore.read(promptDraftKey()) || "";
   $("prompt").dispatchEvent(new Event("input", { bubbles: true }));
-  await loadThreads();
+  const scope = searchIdentity();
   try {
+    await loadThreads();
+    if (scope !== searchIdentity()) return;
     await refreshSnapshot();
+    if (scope !== searchIdentity()) return;
     await loadCommands();
     await loadThreadSettings();
-    await Promise.all([loadProjectFiles(), loadChanges()]);
+    if (scope !== searchIdentity()) return;
     startEventStream();
     notice("");
-  } catch (error) { notice(error.message); }
+  } catch (error) {
+    if (scope === searchIdentity()) {
+      $("history-loading").classList.add("hidden");
+      if (state.renderedThreadId !== threadId) $("thread-state").textContent = "Unavailable";
+      notice(error.message);
+    }
+  }
 }
 
 async function loadCommands() {
@@ -1774,17 +2092,18 @@ function languageFromPath(path) {
   const name = String(path || "").toLocaleLowerCase();
   if (name.endsWith(".diff") || name.endsWith(".patch")) return "diff";
   const extension = name.includes(".") ? name.split(".").pop() : "";
-  return ({
+  const extensions = {
     rs: "rust", js: "javascript", mjs: "javascript", cjs: "javascript", jsx: "javascript",
     ts: "typescript", tsx: "typescript", py: "python", sh: "shell", bash: "shell", zsh: "shell",
     json: "json", toml: "toml", yaml: "yaml", yml: "yaml", html: "html", htm: "html",
     xml: "html", css: "css", scss: "css", c: "c", h: "c", cc: "c", cpp: "c", hpp: "c",
     java: "java", go: "go", swift: "swift", kt: "java", kts: "java", md: "markdown",
-  })[extension] || "text";
+  };
+  return Object.hasOwn(extensions, extension) ? extensions[extension] : "text";
 }
 
 function appendSyntaxLine(target, line, language) {
-  if (language === "diff") {
+  if (language === "diff" || language === "text") {
     target.textContent = line;
     return;
   }
@@ -1858,20 +2177,28 @@ function setWrap(pre, button, wrapped) {
 function openCodeReview(title, source, language, focusLine = null) {
   state.reviewSource = source;
   state.reviewLanguage = language;
-  state.previewFocusLine = focusLine;
+  state.reviewFocusLine = focusLine;
+  $("copy-review-source").textContent = "Copy";
+  $("review-match-nav").classList.add("hidden");
   $("code-review-title").textContent = title;
   $("code-review-query").value = "";
   $("code-review-count").textContent = "";
   const panel = $("code-review");
   panel.classList.remove("hidden");
+  if (!panel.open) panel.showModal();
   document.body.classList.add("review-open");
   setWrap(panel.querySelector(".review-code"), $("code-review-wrap"), true);
   renderReviewCode($("code-review-content"), source, language, focusLine);
-  $("code-review-query").focus();
+  const focusTarget = matchMedia("(max-width: 760px)").matches ? $("code-review-title") : $("code-review-query");
+  focusTarget.focus();
 }
 
 function closeCodeReview() {
-  $("code-review").classList.add("hidden");
+  const panel = $("code-review");
+  if (!panel.open) return;
+  panel.close();
+  panel.classList.add("hidden");
+  $("code-review-content").replaceChildren();
   document.body.classList.remove("review-open");
   state.reviewSource = "";
   $("code-review-query").value = "";
@@ -1890,9 +2217,9 @@ async function loadProjectFiles() {
     renderProjectFiles();
     return;
   }
-  const threadId = state.threadId;
+  const scope = workspaceScope();
   const result = await rpc("project.files", baseThreadParams());
-  if (state.threadId !== threadId || !Array.isArray(result.entries)) return;
+  if (scope !== workspaceScope() || !Array.isArray(result.entries)) return;
   state.projectFiles = result.entries.filter((entry) => typeof entry.path === "string");
   state.projectFilesTruncated = result.truncated === true;
   await navigateProjectDirectory(state.projectDirectory);
@@ -1900,22 +2227,23 @@ async function loadProjectFiles() {
 
 async function navigateProjectDirectory(path) {
   state.projectDirectory = path;
+  saveWorkspaceView();
   state.fileListLimit = 250;
   $("file-search").value = "";
   const request = ++state.directoryRequest;
-  const scope = JSON.stringify(baseThreadParams());
+  const scope = workspaceScope();
   state.projectFolderEntries = null;
   renderProjectFiles();
   if (!state.capabilities.includes("project.directory")) return;
   try {
     const result = await rpc("project.directory", { ...baseThreadParams(), path });
-    if (request !== state.directoryRequest || scope !== JSON.stringify(baseThreadParams())) return;
+    if (request !== state.directoryRequest || scope !== workspaceScope()) return;
     if (result.directory !== path || !Array.isArray(result.entries)) throw new Error("Invalid directory listing.");
     state.projectFolderEntries = result.entries.filter((entry) => typeof entry.path === "string");
     state.projectFolderTruncated = result.truncated === true;
     renderProjectFiles();
   } catch (error) {
-    if (request === state.directoryRequest && scope === JSON.stringify(baseThreadParams())) notice(error.message);
+    if (request === state.directoryRequest && scope === workspaceScope()) workspaceNotice(error.message);
   }
 }
 
@@ -1998,7 +2326,7 @@ async function previewProjectFile(path, focusLine = null) {
   $("file-search").blur();
   $("project-search").blur();
   const request = ++state.previewRequest;
-  const scope = JSON.stringify(baseThreadParams());
+  const scope = workspaceScope();
   $("file-preview-name").textContent = path;
   $("file-preview-content").textContent = "Loading file…";
   $("file-preview-note").textContent = "";
@@ -2008,7 +2336,7 @@ async function previewProjectFile(path, focusLine = null) {
   $("context-files").classList.add("file-reading");
   try {
     const result = await rpc("project.file", { ...baseThreadParams(), path });
-    if (request !== state.previewRequest || scope !== JSON.stringify(baseThreadParams())) return;
+    if (request !== state.previewRequest || scope !== workspaceScope()) return;
     if (result.path !== path || typeof result.content !== "string") throw new Error("Zed returned an invalid file preview.");
     $("expand-file").disabled = false;
     state.previewPath = path;
@@ -2025,7 +2353,7 @@ async function previewProjectFile(path, focusLine = null) {
     $("attach-preview").disabled = result.truncated === true || state.contextPaths.includes(path);
     $("file-preview").classList.remove("hidden");
   } catch (error) {
-    if (request !== state.previewRequest || scope !== JSON.stringify(baseThreadParams())) return;
+    if (request !== state.previewRequest || scope !== workspaceScope()) return;
     $("file-preview-content").textContent = "File unavailable.";
     $("file-preview-note").textContent = error.message;
   }
@@ -2057,6 +2385,8 @@ function renderProjectSearchResults() {
 
 async function searchProject(event) {
   event.preventDefault();
+  const scope = workspaceScope();
+  const threadParams = baseThreadParams();
   const query = $("project-search").value.trim();
   const status = $("project-search-status");
   state.projectSearchMatches = [];
@@ -2073,7 +2403,7 @@ async function searchProject(event) {
     status.classList.remove("hidden");
     return;
   }
-  const threadId = state.threadId;
+
   const button = $("project-search-form").querySelector("button");
   button.disabled = true;
   button.textContent = "Searching…";
@@ -2081,8 +2411,10 @@ async function searchProject(event) {
   status.classList.remove("hidden");
   try {
     for (let attempt = 0; attempt < 40; attempt += 1) {
-      const result = await rpc("project.search", { ...baseThreadParams(), query, case_sensitive: false });
-      if (state.threadId !== threadId) return;
+      if (scope !== workspaceScope()) return;
+      const result = await rpc("project.search", { ...threadParams, query, case_sensitive: false });
+      if (scope !== workspaceScope()) return;
+      if (scope !== workspaceScope()) return;
       if (result.outcome === "ready") {
         if (!Array.isArray(result.matches)) throw new Error("Zed returned invalid search results.");
         state.projectSearchMatches = result.matches.filter((match) =>
@@ -2096,9 +2428,11 @@ async function searchProject(event) {
     }
     throw new Error("Project search timed out. Try again.");
   } catch (error) {
+    if (scope !== workspaceScope()) return;
     status.textContent = error.message;
     status.classList.remove("hidden");
   } finally {
+    if (scope !== workspaceScope()) return;
     button.disabled = false;
     button.textContent = "Search";
   }
@@ -2123,9 +2457,9 @@ async function loadChanges() {
     renderChanges();
     return;
   }
-  const threadId = state.threadId;
+  const scope = workspaceScope();
   const result = await rpc("changes.snapshot", baseThreadParams());
-  if (state.threadId !== threadId || !Array.isArray(result.entries)) return;
+  if (scope !== workspaceScope() || !Array.isArray(result.entries)) return;
   state.changes = result;
   renderChanges();
 }
@@ -2191,6 +2525,8 @@ function renderChanges() {
 }
 
 async function mutateChanges(path, method, button) {
+  const scope = workspaceScope();
+  const threadParams = baseThreadParams();
   const revision = state.changes?.repository?.revision;
   if (!revision) return;
   const requestId = crypto.randomUUID();
@@ -2199,7 +2535,9 @@ async function mutateChanges(path, method, button) {
   button.textContent = `${original}…`;
   try {
     for (let attempt = 0; attempt < 40; attempt += 1) {
-      const result = await rpc(method, { ...baseThreadParams(), revision, paths: [path] }, requestId);
+      if (scope !== workspaceScope()) return;
+      const result = await rpc(method, { ...threadParams, revision, paths: [path] }, requestId);
+      if (scope !== workspaceScope()) return;
       if (result.outcome === "succeeded") {
         notice(`${original}d ${path} in desktop Zed.`);
         await loadChanges();
@@ -2208,7 +2546,7 @@ async function mutateChanges(path, method, button) {
       await new Promise((resolve) => setTimeout(resolve, 250));
     }
     throw new Error(`Zed did not finish ${original.toLocaleLowerCase()}ing ${path}.`);
-  } catch (error) { notice(error.message); }
+  } catch (error) { if (scope === workspaceScope()) workspaceNotice(error.message); }
   finally {
     button.textContent = original;
     button.disabled = false;
@@ -2216,6 +2554,8 @@ async function mutateChanges(path, method, button) {
 }
 
 async function loadGitDiff() {
+  const scope = workspaceScope();
+  const threadParams = baseThreadParams();
   const revision = state.changes?.repository?.revision;
   if (!revision || !state.capabilities.includes("changes.diff")) return;
   const button = $("load-diff");
@@ -2223,7 +2563,9 @@ async function loadGitDiff() {
   button.textContent = "Loading diff…";
   try {
     for (let attempt = 0; attempt < 40; attempt += 1) {
-      const result = await rpc("changes.diff", { ...baseThreadParams(), revision });
+      if (scope !== workspaceScope()) return;
+      const result = await rpc("changes.diff", { ...threadParams, revision });
+      if (scope !== workspaceScope()) return;
       if (result.revision !== revision) throw new Error("Zed returned a diff for another repository revision.");
       if (result.outcome === "ready") {
         state.diffContent = result.diff || "No textual diff.";
@@ -2243,16 +2585,22 @@ async function loadGitDiff() {
     }
     throw new Error("The native Git diff timed out. Try again.");
   } catch (error) {
-    notice(error.message);
+    if (scope !== workspaceScope()) return;
+    workspaceNotice(error.message);
     button.textContent = "View unified diff";
   } finally {
+    if (scope !== workspaceScope()) return;
     button.disabled = false;
   }
 }
 
 async function loadTerminals() {
+  if (!state.threadId) return;
+  const scope = workspaceScope();
   await refreshCapabilities();
+  if (scope !== workspaceScope()) return;
   await loadTaskCatalog();
+  if (scope !== workspaceScope()) return;
   if (!state.capabilities.includes("terminal.list")) {
     state.terminals = [];
     state.selectedTerminalId = null;
@@ -2261,6 +2609,7 @@ async function loadTerminals() {
     return;
   }
   const result = await rpc("terminal.list", baseInstanceParams());
+  if (scope !== workspaceScope()) return;
   state.terminals = Array.isArray(result.terminals) ? result.terminals : [];
   if (!state.terminals.some((terminal) => terminal.terminal_id === state.selectedTerminalId)) {
     const remembered = safeStore.read(terminalRecoveryKey());
@@ -2270,16 +2619,20 @@ async function loadTerminals() {
   if (state.selectedTerminalId) {
     safeStore.write(terminalRecoveryKey(), state.selectedTerminalId);
     await loadTerminalSnapshot();
+    if (scope !== workspaceScope()) return;
   }
 }
 
 async function loadTaskCatalog() {
+  if (!state.threadId) return;
+  const scope = workspaceScope();
   if (!state.capabilities.includes("task.catalog")) {
     state.taskCatalog = [];
     renderTaskCatalog();
     return;
   }
   const result = await rpc("task.catalog", baseInstanceParams());
+  if (scope !== workspaceScope()) return;
   state.taskCatalog = Array.isArray(result.tasks) ? result.tasks : [];
   renderTaskCatalog();
 }
@@ -2312,22 +2665,29 @@ function renderTaskCatalog() {
 }
 
 async function runConfiguredTask(event) {
+  const scope = workspaceScope();
   event.preventDefault();
   const taskId = $("task-select").value;
   if (!taskId || !state.capabilities.includes("task.run")) return;
   $("run-task").disabled = true;
   try {
     await rpc("task.run", { ...baseInstanceParams(), task_id: taskId }, crypto.randomUUID());
+    if (scope !== workspaceScope()) return;
     notice("Zed started the configured task.");
     await new Promise((resolve) => setTimeout(resolve, 250));
+    if (scope !== workspaceScope()) return;
     await loadTerminals();
-  } catch (error) { notice(error.message); }
-  finally { $("run-task").disabled = false; }
+    if (scope !== workspaceScope()) return;
+  } catch (error) { if (scope === workspaceScope()) workspaceNotice(error.message); }
+  finally { if (scope === workspaceScope()) $("run-task").disabled = false; }
 }
 
 async function loadDebugger() {
+  if (!state.threadId) return;
+  const scope = workspaceScope();
   if (state.capabilities.includes("debugger.catalog")) {
     const catalog = await rpc("debugger.catalog", baseInstanceParams());
+    if (scope !== workspaceScope()) return;
     state.debuggerCatalog = Array.isArray(catalog.scenarios) ? catalog.scenarios : [];
   } else {
     state.debuggerCatalog = [];
@@ -2338,6 +2698,7 @@ async function loadDebugger() {
     return;
   }
   const result = await rpc("debugger.snapshot", baseInstanceParams());
+  if (scope !== workspaceScope()) return;
   state.debuggerSessions = Array.isArray(result.sessions) ? result.sessions : [];
   state.lastDebuggerSnapshotAt = Date.now();
   renderDebugger();
@@ -2435,33 +2796,44 @@ function renderDebugger() {
 }
 
 async function launchConfiguredDebugger(event) {
+  const scope = workspaceScope();
   event.preventDefault();
   const scenarioId = $("debugger-select").value;
   if (!scenarioId || !state.capabilities.includes("debugger.launch")) return;
   $("launch-debugger").disabled = true;
   try {
     await rpc("debugger.launch", { ...baseInstanceParams(), scenario_id: scenarioId }, crypto.randomUUID());
+    if (scope !== workspaceScope()) return;
     notice("Zed started the configured debugger.");
     await new Promise((resolve) => setTimeout(resolve, 350));
+    if (scope !== workspaceScope()) return;
     await loadDebugger();
-  } catch (error) { notice(error.message); }
-  finally { $("launch-debugger").disabled = false; }
+    if (scope !== workspaceScope()) return;
+  } catch (error) { if (scope === workspaceScope()) workspaceNotice(error.message); }
+  finally { if (scope === workspaceScope()) $("launch-debugger").disabled = false; }
 }
 
 async function controlDebugger(sessionId, action, threadId) {
+  const scope = workspaceScope();
   const params = { ...baseInstanceParams(), session_id: sessionId, action };
   if (threadId !== undefined && threadId !== null) params.thread_id = threadId;
   try {
     await rpc("debugger.control", params, crypto.randomUUID());
+    if (scope !== workspaceScope()) return;
     await new Promise((resolve) => setTimeout(resolve, 180));
+    if (scope !== workspaceScope()) return;
     await loadDebugger();
-  } catch (error) { notice(error.message); }
+    if (scope !== workspaceScope()) return;
+  } catch (error) { if (scope === workspaceScope()) workspaceNotice(error.message); }
 }
 
 async function loadTerminalSnapshot() {
+  if (!state.threadId) return;
+  const scope = workspaceScope();
   if (!state.selectedTerminalId || !state.capabilities.includes("terminal.snapshot")) return;
   const terminalId = state.selectedTerminalId;
   const result = await rpc("terminal.snapshot", { ...baseInstanceParams(), terminal_id: terminalId });
+  if (scope !== workspaceScope()) return;
   if (state.selectedTerminalId !== terminalId) return;
   state.terminalSnapshot = result;
   state.lastTerminalSnapshotAt = Date.now();
@@ -2616,12 +2988,16 @@ function terminalTypedInput(event) {
 }
 
 async function stopSelectedTask() {
+  const scope = workspaceScope();
   if (!state.selectedTerminalId || !state.capabilities.includes("task.stop")) return;
   try {
     await rpc("task.stop", { ...baseInstanceParams(), terminal_id: state.selectedTerminalId }, crypto.randomUUID());
+    if (scope !== workspaceScope()) return;
     await new Promise((resolve) => setTimeout(resolve, 150));
+    if (scope !== workspaceScope()) return;
     await loadTerminals();
-  } catch (error) { notice(error.message); }
+    if (scope !== workspaceScope()) return;
+  } catch (error) { if (scope === workspaceScope()) workspaceNotice(error.message); }
 }
 
 function renderActivityIndex() {
@@ -2654,9 +3030,72 @@ function renderActivityIndex() {
   }
 }
 
+const workspaceTabs = ["files", "changes", "terminal", "debug", "activity"];
+function workspaceViewKey() {
+  return `zedlink.workspace.${targetScope()}.${state.instanceId}.${state.epoch}.${state.threadId}`;
+}
+function workspaceScope() { return `${workspaceViewKey()}.${state.workspaceGeneration}`; }
+function savedWorkspaceView() {
+  try { return JSON.parse(safeStore.read(workspaceViewKey()) || "{}") || {}; }
+  catch { return {}; }
+}
+function saveWorkspaceView() {
+  if (!state.threadId) return;
+  safeStore.write(workspaceViewKey(), JSON.stringify({
+    tab: $("context-mobile-view").value || "files", directory: state.projectDirectory,
+  }));
+}
+function renderWorkspaceIdentity() {
+  const thread = state.threads.find(item => item.thread_id === state.threadId);
+  $("show-context").classList.toggle("hidden", !thread);
+  $("show-context").disabled = !thread;
+  $("context-project").textContent = state.projectLabel || "Approved project";
+  $("context-project").title = "Files and tools belong to this approved project and are shared by its conversations.";
+  $("context-conversation").textContent = thread ? `${thread.title || "Untitled chat"} · ${normalizeAgent(thread.agent).name}` : "";
+  $("context-panel").dataset.threadId = state.threadId || "";
+}
+function workspaceNotice(message) {
+  $("workspace-notice").textContent = message;
+  $("workspace-notice").classList.toggle("hidden", !message);
+}
+function resetConversationWorkspace() {
+  state.workspaceGeneration += 1;
+  closeContextPanel();
+  document.body.classList.remove("context-wide", "context-floating");
+  $("expand-workspace").setAttribute("aria-pressed", "false");
+  $("float-workspace").setAttribute("aria-pressed", "false");
+  $("float-workspace").setAttribute("aria-label", "Float workspace");
+  state.terminals = []; state.selectedTerminalId = null; state.terminalSnapshot = null;
+  state.taskCatalog = []; state.debuggerCatalog = []; state.debuggerSessions = [];
+  state.projectFiles = []; state.projectFolderEntries = null; state.projectSearchMatches = [];
+  state.fileRenderSignature = null;
+  state.projectSearchTruncated = false; state.projectFilesTruncated = false;
+  state.directoryRequest += 1; state.previewRequest += 1;
+  state.changes = null; state.previewPath = null; state.previewContent = "";
+  $("context-files").classList.remove("file-reading");
+  $("file-preview").classList.add("hidden");
+  for (const id of ["file-list", "file-preview-content", "file-preview-name", "file-preview-note", "project-search-results", "terminal-output", "terminal-title"]) $(id).replaceChildren();
+  for (const id of ["file-search", "project-search", "terminal-input"]) $(id).value = "";
+  delete $("terminal-input").dataset.draftKey;
+  setTerminalInputMode(false);
+  $("project-search-status").classList.add("hidden");
+  $("project-search-results").classList.add("hidden");
+  const search = $("project-search-form").querySelector("button"); search.disabled = false; search.textContent = "Search";
+  renderTerminals(); renderTaskCatalog(); renderDebugger(); renderChanges();
+  workspaceNotice("");
+  const view = savedWorkspaceView();
+  state.projectDirectory = typeof view.directory === "string" ? view.directory : "";
+  $("context-mobile-view").value = workspaceTabs.includes(view.tab) ? view.tab : "files";
+  renderWorkspaceIdentity();
+}
+
 $("context-mobile-view").addEventListener("change", (event) => switchContextTab(event.target.value));
 
 function switchContextTab(tab) {
+  if (!state.threadId || !workspaceTabs.includes(tab)) return;
+  const scope = workspaceScope();
+  const failed = error => { if (scope === workspaceScope()) workspaceNotice(error.message); };
+  workspaceNotice("");
   if (tab === "terminal" && safeStore.read("zedlink.terminalWrap") === null) {
     terminalWrap = matchMedia("(max-width: 760px)").matches;
     renderTerminalWrap();
@@ -2667,24 +3106,31 @@ function switchContextTab(tab) {
   $("context-panel").classList.toggle("files-context", tab === "files");
   for (const name of ["files", "changes", "terminal", "debug", "activity"]) {
     $(`context-${name}-tab`).setAttribute("aria-selected", String(name === tab));
+    $(`context-${name}-tab`).tabIndex = name === tab ? 0 : -1;
     $(name === "activity" ? "context-activity-view" : `context-${name}`).classList.toggle("hidden", name !== tab);
   }
-  if (tab === "files") loadProjectFiles().catch((error) => notice(error.message));
-  if (tab === "changes") loadChanges().catch((error) => notice(error.message));
-  if (tab === "terminal") loadTerminals().catch((error) => notice(error.message));
-  if (tab === "debug") loadDebugger().catch((error) => notice(error.message));
+  if (tab === "files") loadProjectFiles().catch(failed);
+  if (tab === "changes") loadChanges().catch(failed);
+  if (tab === "terminal") loadTerminals().catch(failed);
+  if (tab === "debug") loadDebugger().catch(failed);
   if (tab === "activity") renderActivityIndex();
+  saveWorkspaceView();
 }
 
-function openContextPanel(tab = "files") {
-  if (!state.threadId) return;
+function openContextPanel(tab = null) {
+  if (!state.threadId || !state.threads.some(thread => thread.thread_id === state.threadId)) return;
+  const remembered = savedWorkspaceView().tab;
+  tab = tab || (workspaceTabs.includes(remembered) ? remembered : "files");
+  renderWorkspaceIdentity();
   document.body.classList.add("context-open");
   $("context-panel").classList.remove("hidden");
+  syncWorkspaceInteractivity();
   if (matchMedia("(min-width: 1300px)").matches) setWorkspaceWidth(workspaceWidth ?? Math.min(480, Math.max(360, workspace.getBoundingClientRect().width * .28)));
   $("show-context").setAttribute("aria-expanded", "true");
   $("show-context").setAttribute("aria-label", "Close workspace");
   $("show-context").title = "Close workspace";
   switchContextTab(tab);
+  $("close-context").focus({ preventScroll: true });
 }
 
 function closeContextPanel() {
@@ -2692,6 +3138,7 @@ function closeContextPanel() {
   terminalInputGeneration += 1;
   document.body.classList.remove("context-open");
   $("context-panel").classList.add("hidden");
+  syncWorkspaceInteractivity();
   $("show-context").setAttribute("aria-expanded", "false");
   $("show-context").setAttribute("aria-label", "Open workspace");
   $("show-context").title = "Open workspace";
@@ -2700,32 +3147,45 @@ function closeContextPanel() {
 function readingPreferences() {
   let saved = {};
   try { saved = JSON.parse(safeStore.read("zedlink.readingPreferences") || "{}"); } catch { /* use defaults */ }
+  if (!saved || typeof saved !== "object") saved = {};
   const choice = (key, values, fallback) => values.includes(saved[key]) ? saved[key] : fallback;
   return {
+    theme: choice("theme", ["oled", "graphite", "slate", "paper"], "oled"),
     width: choice("width", ["comfortable", "wide", "focused"], "comfortable"),
     size: choice("size", ["default", "large"], "default"),
     density: choice("density", ["comfortable", "compact"], "comfortable"),
     codeWrap: saved.codeWrap === true,
+    sendShortcut: choice("sendShortcut", ["enter", "modified"], "enter"),
   };
 }
 function applyReadingPreferences(preferences) {
+  document.body.dataset.readingTheme = preferences.theme;
+  document.querySelector('meta[name="theme-color"]').content = getComputedStyle(document.body).getPropertyValue("--page").trim();
+  $("reading-theme").value = preferences.theme;
   document.body.dataset.readingWidth = preferences.width;
   document.body.dataset.readingSize = preferences.size;
   document.body.dataset.readingDensity = preferences.density;
   document.body.dataset.readingCodeWrap = String(preferences.codeWrap);
+  $("send-shortcut").value = preferences.sendShortcut;
+  const hint = preferences.sendShortcut === "modified"
+    ? "Ctrl or ⌘ + Enter to send, Enter for a new line"
+    : "Enter to send, Shift Enter for a new line";
+  $("composer-hint").textContent = hint + ". Type slash to browse commands. The Send button becomes Stop while Zed is running.";
   $("reading-width").value = preferences.width;
   $("reading-size").value = preferences.size;
   $("reading-density").value = preferences.density;
   $("reading-code-wrap").checked = preferences.codeWrap;
 }
 applyReadingPreferences(readingPreferences());
-for (const id of ["reading-width", "reading-size", "reading-density", "reading-code-wrap"]) {
+for (const id of ["reading-theme", "reading-width", "reading-size", "reading-density", "reading-code-wrap", "send-shortcut"]) {
   $(id).addEventListener("change", () => {
     const preferences = {
+      theme: $("reading-theme").value,
       width: $("reading-width").value,
       size: $("reading-size").value,
       density: $("reading-density").value,
       codeWrap: $("reading-code-wrap").checked,
+      sendShortcut: $("send-shortcut").value,
     };
     safeStore.write("zedlink.readingPreferences", JSON.stringify(preferences));
     applyReadingPreferences(preferences);
@@ -3351,6 +3811,7 @@ function resolveSlashCommand(commands, text) {
 }
 
 function renderCommands() {
+  renderComposerActions();
   const menu = $("command-menu");
   const query = $("prompt").value.trimStart();
   const searching = query.startsWith("/") && !query.slice(1).includes(" ") && !query.includes("\n");
@@ -3369,11 +3830,7 @@ function renderCommands() {
     const category = document.createElement("small");
     category.textContent = ({ native: "Zed", mcp: "MCP", skill: "Skill", local: "Action" })[command.category] || "Agent";
     button.append(name, description, category);
-    button.addEventListener("click", () => {
-      $("prompt").value = `/${command.name}${command.requires_argument ? " " : ""}`;
-      menu.classList.add("hidden");
-      $("prompt").focus();
-    });
+    button.addEventListener("click", () => stageAgentCommand(command));
     menu.append(button);
   }
   if (searching && !visible.length) {
@@ -3408,7 +3865,7 @@ function entryPresentation(markdown, index) {
 }
 
 function appendInline(target, value) {
-  const pattern = /(!?\[[^\]\n]+\]\([^\s)]+\)|`[^`\n]+`|\*\*[^*\n]+\*\*)/g;
+  const pattern = /(!?\[[^\]\n]+\]\([^\s)]+\)|`[^`\n]+`|\*\*[^*\n]+\*\*|~~[^~\n]+~~)/g;
   let cursor = 0;
   for (const match of value.matchAll(pattern)) {
     if (match.index > cursor) target.append(document.createTextNode(value.slice(cursor, match.index)));
@@ -3416,10 +3873,10 @@ function appendInline(target, value) {
       const code = document.createElement("code");
       code.textContent = match[0].slice(1, -1);
       target.append(code);
-    } else if (match[0].startsWith("**")) {
-      const strong = document.createElement("strong");
-      strong.textContent = match[0].slice(2, -2);
-      target.append(strong);
+    } else if (match[0].startsWith("**") || match[0].startsWith("~~")) {
+      const formatted = document.createElement(match[0].startsWith("**") ? "strong" : "del");
+      formatted.textContent = match[0].slice(2, -2);
+      target.append(formatted);
     } else {
       const parsed = match[0].match(/^(!?)\[([^\]]+)\]\(([^)]+)\)$/);
       const url = parsed?.[3];
@@ -3445,27 +3902,55 @@ function appendInline(target, value) {
 }
 
 function appendCodeBlock(target, value, language = "") {
+  const lines = value.split("\n");
+  const folded = lines.length > 40;
+  const shown = folded ? lines.slice(0, 24) : lines;
+  const name = language.toLowerCase();
+  const syntax = Object.hasOwn(LANGUAGE_KEYWORDS, name) || name === "diff" ? name : languageFromPath("." + name);
   const wrapper = document.createElement("section");
   wrapper.className = "code-block";
   const heading = document.createElement("div");
   heading.className = "code-block-head";
   const label = document.createElement("span");
+  label.className = "code-language";
   label.textContent = language || "Code";
   const copy = document.createElement("button");
   copy.type = "button";
   copy.className = "message-copy";
   copy.textContent = "Copy code";
   copy.addEventListener("click", async () => {
-    try { await navigator.clipboard.writeText(value); copy.textContent = "Copied"; }
-    catch { notice("Clipboard access is unavailable in this browser."); }
+    try {
+      await navigator.clipboard.writeText(value);
+      copy.textContent = "Copied";
+      clearTimeout(copy.feedbackTimer);
+      copy.feedbackTimer = setTimeout(() => { copy.textContent = "Copy code"; }, 1800);
+    } catch { notice("Clipboard access is unavailable in this browser."); }
   });
-  heading.append(label, copy);
+  const review = document.createElement("button");
+  review.type = "button";
+  review.className = folded ? "read-full-code" : "message-copy";
+  review.textContent = folded ? `Read all ${lines.length} lines` : "Expand";
+  review.setAttribute("aria-label", `Read ${language || "code"} snippet, ${lines.length} lines`);
+  review.addEventListener("click", () => openCodeReview(language ? `${language} snippet` : "Code snippet", value, syntax));
+  heading.append(label);
+  if (!folded) heading.append(review);
+  heading.append(copy);
   const pre = document.createElement("pre");
   const code = document.createElement("code");
   if (language) code.className = `language-${language.replace(/[^a-z0-9_-]/gi, "")}`;
-  code.textContent = value;
+  for (const [index, line] of shown.entries()) {
+    if (index) code.append("\n");
+    // Keep unusually long generated lines cheap during streaming updates.
+    if (line.length > 2000 || syntax === "text" || syntax === "diff") code.append(line);
+    else {
+      const span = document.createElement("span");
+      appendSyntaxLine(span, line, syntax);
+      code.append(span);
+    }
+  }
   pre.append(code);
   wrapper.append(heading, pre);
+  if (folded) wrapper.append(review);
   target.append(wrapper);
 }
 
@@ -3473,7 +3958,7 @@ function tableCells(line) {
   return line.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map((cell) => cell.trim());
 }
 
-function renderBody(target, source) {
+function renderBody(target, source, thinkingRanges) {
   const lines = source.trim().split(/\r?\n/);
   for (let i = 0; i < lines.length;) {
     const line = lines[i];
@@ -3488,14 +3973,17 @@ function renderBody(target, source) {
       continue;
     }
     if (line === "<thinking>") {
+      const start = i;
       const block = [];
       i += 1;
       while (i < lines.length && lines[i] !== "</thinking>") block.push(lines[i++]);
       if (i < lines.length) i += 1;
+      thinkingRanges?.push([start, i]);
       const details = document.createElement("details");
       details.className = "thinking-block";
       const summary = document.createElement("summary");
       summary.textContent = "Thinking";
+      summary.addEventListener("click", () => { details.dataset.userToggled = "true"; });
       const content = document.createElement("div");
       renderBody(content, block.join("\n"));
       details.append(summary, content);
@@ -3533,10 +4021,10 @@ function renderBody(target, source) {
       target.append(wrapper);
       continue;
     }
-    const heading = line.match(/^#{1,4} (.+)$/);
+    const heading = line.match(/^(#{1,6}) (.+)$/);
     if (heading) {
-      const element = document.createElement("h3");
-      appendInline(element, heading[1]);
+      const element = document.createElement(`h${Math.min(6, heading[1].length + 2)}`);
+      appendInline(element, heading[2]);
       target.append(element);
       i += 1;
       continue;
@@ -3547,7 +4035,18 @@ function renderBody(target, source) {
       const list = document.createElement(ordered ? "ol" : "ul");
       while (i < lines.length && (ordered ? /^\d+\. / : /^[-*] /).test(lines[i])) {
         const item = document.createElement("li");
-        appendInline(item, lines[i].replace(ordered ? /^\d+\. / : /^[-*] /, ""));
+        const text = lines[i].replace(ordered ? /^\d+\. / : /^[-*] /, "");
+        const task = text.match(/^\[([ xX])\] (.*)$/);
+        if (task) {
+          item.className = "markdown-task";
+          const check = document.createElement("input");
+          check.type = "checkbox";
+          check.checked = task[1] !== " ";
+          check.disabled = true;
+          check.setAttribute("aria-label", task[2]);
+          item.append(check);
+        }
+        appendInline(item, task ? task[2] : text);
         list.append(item);
         i += 1;
       }
@@ -3565,7 +4064,7 @@ function renderBody(target, source) {
       continue;
     }
     const paragraph = document.createElement("p");
-    while (i < lines.length && lines[i].trim() && !/^(?:```|#{1,4} |[-*] |\d+\. |> |<thinking>)/.test(lines[i])) {
+    while (i < lines.length && lines[i].trim() && !/^(?:```|#{1,6} |[-*] |\d+\. |> |<thinking>)/.test(lines[i])) {
       if (paragraph.childNodes.length) paragraph.append(document.createElement("br"));
       appendInline(paragraph, lines[i]);
       i += 1;
@@ -3573,13 +4072,6 @@ function renderBody(target, source) {
     if (paragraph.childNodes.length) target.append(paragraph);
     else i += 1;
   }
-}
-
-function toolPreview(body, status) {
-  const line = body.split(/\r?\n/).map((value) => value.trim())
-    .find((value) => value && !value.startsWith("```") && value !== "Terminal:" && !value.startsWith("Diff: "));
-  if (line) return line.slice(0, 240);
-  return /Pending|InProgress|Waiting/i.test(status) ? "Waiting for tool output…" : "No text output shared by Zed.";
 }
 
 function renderToolBody(target, body) {
@@ -3628,6 +4120,7 @@ function renderToolBody(target, body) {
 
 function makeEntry(markdown, index) {
   const presentation = entryPresentation(markdown, index);
+  let copyText = presentation.body;
   const article = document.createElement("article");
   article.className = `message ${presentation.kind}`;
   article.dataset.entryIndex = String(index);
@@ -3636,31 +4129,41 @@ function makeEntry(markdown, index) {
   const label = document.createElement("div");
   label.className = "message-label";
   label.textContent = presentation.kind === "tool" ? "Zed tool" : presentation.label;
+  if (presentation.kind === "assistant") {
+    const name = document.createElement("span");
+    name.className = "message-agent-name";
+    name.textContent = presentation.label;
+    label.replaceChildren(agentImageElement(selectedAgent()), name);
+  }
   const copy = document.createElement("button");
   copy.type = "button";
   copy.className = "message-copy";
   copy.textContent = "Copy";
   copy.setAttribute("aria-label", `Copy ${presentation.label} content`);
   copy.addEventListener("click", async () => {
-    try { await navigator.clipboard.writeText(presentation.body); copy.textContent = "Copied"; }
+    const previous = copy.dataset.label || copy.textContent;
+    copy.dataset.label = previous;
+    try {
+      await navigator.clipboard.writeText(copyText);
+      copy.textContent = "Copied";
+      clearTimeout(copy.feedbackTimer);
+      copy.feedbackTimer = setTimeout(() => { copy.textContent = previous; }, 1800);
+    }
     catch { notice("Clipboard access is unavailable in this browser."); }
   });
   if (presentation.kind === "user") {
     article.setAttribute("aria-label", "Your message");
-    copy.classList.add("message-copy-compact");
-    copy.textContent = "⧉";
-    heading.append(copy);
-  } else heading.append(label, copy);
+    copy.classList.add("prompt-copy");
+    copy.setAttribute("aria-label", "Copy your message");
+  } else if (presentation.kind === "assistant") heading.append(label);
+  else if (presentation.kind !== "tool") heading.append(label, copy);
   if (presentation.kind === "tool") {
-    const title = document.createElement("div");
+    const title = document.createElement("span");
     title.className = "tool-title";
     title.textContent = presentation.label;
     const status = document.createElement("span");
     status.className = `tool-state ${/Failed|Rejected|Canceled/i.test(presentation.status) ? "failed" : /Pending|InProgress|Waiting/i.test(presentation.status) ? "working" : ""}`;
     status.textContent = presentation.status;
-    const preview = document.createElement("p");
-    preview.className = "tool-preview";
-    preview.textContent = toolPreview(presentation.body, presentation.status);
     const details = document.createElement("details");
     details.className = "tool-details";
     const active = /Pending|InProgress|In Progress|Waiting/i.test(presentation.status);
@@ -3668,23 +4171,35 @@ function makeEntry(markdown, index) {
     details.dataset.autoOpen = String(active);
     details.dataset.userToggled = "false";
     const summary = document.createElement("summary");
-    summary.textContent = active ? "Hide live tool output" : "Read tool output";
+    summary.append(title);
+    if (presentation.status) summary.append(status);
     summary.addEventListener("click", () => { details.dataset.userToggled = "true"; });
-    details.addEventListener("toggle", () => {
-      summary.textContent = details.open
-        ? active ? "Hide live tool output" : "Hide tool output"
-        : active ? "Show live tool output" : "Read tool output";
-    });
     const content = document.createElement("div");
     content.className = "tool-content";
+    content.append(copy);
     renderToolBody(content, presentation.body);
     details.append(summary, content);
-    article.append(heading, title, status, preview, details);
+    article.append(details);
   } else {
     const content = document.createElement("div");
     content.className = "message-body";
-    renderBody(content, presentation.body);
-    article.append(heading, content);
+    const thinkingRanges = [];
+    renderBody(content, presentation.body, thinkingRanges);
+    if (presentation.kind === "user") article.append(content, copy);
+    else article.append(heading, content);
+    if (presentation.kind === "assistant") {
+      if (thinkingRanges.length) {
+        const lines = presentation.body.trim().split(/\r?\n/);
+        for (const [start, end] of thinkingRanges) lines.fill(null, start, end);
+        copyText = lines.filter((line) => line !== null).join("\n").trim();
+      }
+      if (copyText.trim()) {
+        copy.textContent = "Copy reply";
+        copy.setAttribute("aria-label", "Copy reply");
+        copy.classList.add("reply-copy");
+        article.append(copy);
+      }
+    }
   }
   return article;
 }
@@ -3803,11 +4318,15 @@ function renderTranscript() {
     }
     article._zedlinkMarkdown = markdown;
     if (previous) {
-      const oldDetails = previous.querySelector("details");
-      const newDetails = article.querySelector("details");
-      if (oldDetails && newDetails && oldDetails.dataset.userToggled === "true") {
-        newDetails.open = oldDetails.open;
-        newDetails.dataset.userToggled = "true";
+      if (previous.dataset.entryIndex === String(absoluteIndex)) {
+        const oldBlocks = previous.querySelectorAll("details");
+        article.querySelectorAll("details").forEach((block, index) => {
+          const old = oldBlocks[index];
+          if (old?.dataset.userToggled === "true" && block.className === old.className) {
+            block.open = old.open;
+            block.dataset.userToggled = "true";
+          }
+        });
       }
       previous.replaceWith(article);
     } else container.append(article);
@@ -3841,30 +4360,71 @@ function showNewerConversation() {
 }
 
 let messageSearchGeneration = 0;
+function searchIdentity() {
+  return JSON.stringify([state.gatewayId, state.targetId, state.instanceId, state.epoch, state.threadId]);
+}
 function openMessageSearch(scope = "current") {
   if (!state.token) return;
+  const dialog = $("conversation-search");
+  dialog.dataset.scope = searchIdentity();
   $("message-search-scope").value = scope;
-  if (!$("conversation-search").open) $("conversation-search").showModal();
+  $("message-search-query").value = "";
+  resetMessageSearch();
+  if (!dialog.open) dialog.showModal();
   $("message-search-query").focus();
 }
-function appendMessageSearchResult(thread, entryIndex, markdown, query) {
+function searchResultButton(thread, entryIndex) {
+  const scope = searchIdentity();
+  const row = document.createElement("button");
+  row.type = "button";
+  row.className = "message-search-result";
+  row.addEventListener("click", () => {
+    if (scope === searchIdentity() && state.threads.some((t) => t.thread_id === thread.thread_id)) {
+      jumpToSearchEntry(thread.thread_id, entryIndex).catch((error) => notice(error.message));
+    }
+  });
+  return row;
+}
+function resetMessageSearch() {
+  messageSearchGeneration++;
+  const list = $("message-search-results");
+  list.replaceChildren();
+  $("message-search-form").querySelector("button[type=submit]").disabled = false;
+  const status = $("message-search-status");
+  status.textContent = "Enter two or more characters to search exposed messages.";
+  if ($("message-search-scope").value !== "current" || $("message-search-query").value.trim()) return;
+  const thread = state.threads.find((t) => t.thread_id === state.threadId);
+  if (!thread || state.renderedThreadId !== state.threadId) return;
+  for (let i = state.renderedEntries.length - 1; i >= 0 && list.childElementCount < 8; i--) {
+    const entry = entryPresentation(state.renderedEntries[i], state.renderedEntryStart + i);
+    if (entry.kind !== "user" || !entry.body.trim()) continue;
+    const row = searchResultButton(thread, state.renderedEntryStart + i);
+    row.classList.add("prompt-jump");
+    row.textContent = entry.body.trim().slice(0, 160);
+    list.append(row);
+  }
+  if (list.childElementCount) status.textContent = "Jump to a recent prompt in the loaded conversation";
+}
+function appendMessageSearchResult(thread, entryIndex, markdown, pattern) {
   const list = $("message-search-results");
   if (list.children.length >= 100) return;
-  const position = markdown.toLocaleLowerCase().indexOf(query);
-  if (position < 0) return;
-  const row = document.createElement("button"); row.type = "button"; row.className = "message-search-result";
+  const match = pattern.exec(markdown);
+  if (!match) return;
+  const row = searchResultButton(thread, entryIndex);
   const title = document.createElement("strong"); title.textContent = thread.title || "Untitled Agent thread";
   const kind = document.createElement("small"); kind.textContent = `Entry ${entryIndex + 1} · ${normalizeAgent(thread.agent).name}`;
   const excerpt = document.createElement("span");
-  excerpt.textContent = markdown.slice(Math.max(0, position - 60), position + query.length + 100).replace(/\s+/g, " ").trim();
+  const mark = document.createElement("mark"); mark.textContent = match[0];
+  excerpt.append(markdown.slice(Math.max(0, match.index - 45), match.index), mark,
+    markdown.slice(match.index + match[0].length, match.index + match[0].length + 90));
   row.append(title, kind, excerpt);
-  row.addEventListener("click", () => jumpToSearchEntry(thread.thread_id, entryIndex).catch((error) => notice(error.message)));
   list.append(row);
 }
 async function runMessageSearch(event) {
   event.preventDefault();
-  const query = $("message-search-query").value.trim().toLocaleLowerCase();
+  const query = $("message-search-query").value.trim();
   if (query.length < 2) return;
+  const pattern = new RegExp(query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "iu");
   const generation = ++messageSearchGeneration;
   const scope = JSON.stringify([state.gatewayId, state.targetId, state.instanceId, state.epoch]);
   const threads = $("message-search-scope").value === "all" ? [...state.threads]
@@ -3886,7 +4446,7 @@ async function runMessageSearch(event) {
         if (page.thread_id !== thread.thread_id || !Number.isInteger(page.entry_start_index)
             || !Array.isArray(page.entries_markdown) || !page.entries_markdown.every((entry) => typeof entry === "string"))
           throw new Error("Desktop Zed returned an invalid search page.");
-        page.entries_markdown.forEach((entry, offset) => appendMessageSearchResult(thread, page.entry_start_index + offset, entry, query));
+        page.entries_markdown.forEach((entry, offset) => appendMessageSearchResult(thread, page.entry_start_index + offset, entry, pattern));
         if (list.children.length >= 100) { capped = true; break; }
         const before = page.entry_start_index;
         if (before <= 0) break;
@@ -3899,7 +4459,7 @@ async function runMessageSearch(event) {
     }
     status.textContent = `${list.children.length}${capped ? "+" : ""} match${list.children.length === 1 ? "" : "es"} in exposed sessions${capped ? " · Narrow your search for more" : recentOnly ? " · Recent entries only; this Zed build has no history access" : ""}.`;
   } catch (error) {
-    status.textContent = `Search stopped: ${error.message}`;
+    if (generation === messageSearchGeneration) status.textContent = `Search stopped: ${error.message}`;
   } finally { if (generation === messageSearchGeneration) submit.disabled = false; }
 }
 async function jumpToSearchEntry(threadId, entryIndex) {
@@ -3907,9 +4467,16 @@ async function jumpToSearchEntry(threadId, entryIndex) {
   $("conversation-search").close();
   if (state.threadId !== threadId) await selectThread(threadId);
   if (state.threadId !== threadId) return;
+  if (document.body.classList.contains("mobile-sessions")) {
+    document.body.classList.remove("mobile-sessions");
+    document.body.classList.add("thread-open");
+    updateSidebarToggle();
+  }
+  const scope = searchIdentity();
   while (state.renderedEntryStart > entryIndex && state.capabilities.includes("thread.history")) {
     const before = state.renderedEntryStart;
     await loadEarlierConversation();
+    if (scope !== searchIdentity()) return;
     if (state.renderedEntryStart >= before) break;
   }
   const loadedEnd = state.renderedEntryStart + state.renderedEntries.length;
@@ -3921,6 +4488,7 @@ async function jumpToSearchEntry(threadId, entryIndex) {
   state.transcriptWindowStart = Math.max(state.renderedEntryStart, Math.min(entryIndex - 24, loadedEnd - TRANSCRIPT_WINDOW_SIZE));
   renderTranscript();
   const row = $("transcript-entries").querySelector(`[data-entry-index="${entryIndex}"]`);
+  if (row) { row.tabIndex = -1; row.focus({ preventScroll: true }); }
   row?.scrollIntoView({ block: "center" });
   row?.classList.add("search-target");
   setTimeout(() => row?.classList.remove("search-target"), 3200);
@@ -3978,7 +4546,9 @@ async function snapshot() {
   state.lastSnapshotAt = Date.now();
   const scroller = $("messages");
   const container = $("transcript-entries");
-  const follow = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 90;
+  const follow = state.renderedThreadId !== result.thread_id ||
+    (atLatestWindow() && nearTranscriptEnd(scroller));
+  if (!follow) state.followTranscript = false;
   const pageStart = Number.isInteger(result.entry_start_index) ? result.entry_start_index : 0;
   const pageEnd = Number.isInteger(result.entry_end_index)
     ? result.entry_end_index : pageStart + result.entries_markdown.length;
@@ -4021,6 +4591,7 @@ async function snapshot() {
     state.followTranscript = true;
   }
   state.totalEntries = totalEntries;
+  $("history-loading").classList.add("hidden");
   renderTranscript();
   const busy = result.status !== "Idle";
   state.threadStatus = result.status;
@@ -4033,10 +4604,9 @@ async function snapshot() {
   state.retryStatus = validRetryStatus(result.retry_status);
   state.imageRecovery = validImageRecovery(result.image_recovery);
   renderAgentHealth();
-  for (const details of container.querySelectorAll("details.thinking-block")) details.open = false;
-  if (busy) {
-    const assistants = container.querySelectorAll(".message.assistant");
-    assistants[assistants.length - 1]?.querySelectorAll("details.thinking-block").forEach((details) => { details.open = true; });
+  const lastAssistant = container.querySelector(".message.assistant:last-child");
+  for (const block of container.querySelectorAll("details.thinking-block")) {
+    if (!block.dataset.userToggled) block.open = busy && !!lastAssistant?.contains(block);
   }
   const title = selectedThreadTitle(result.thread_id,
     typeof result.title === "string" && result.title.trim() ? result.title : $("thread-title").textContent);
@@ -4044,7 +4614,7 @@ async function snapshot() {
   if ($("thread-title").title !== title) $("thread-title").title = title;
   $("thread-meta").textContent = state.renderedEntryStart > 0
     ? `Showing ${state.renderedEntries.length} of ${state.totalEntries} entries · Earlier history available`
-    : `${state.totalEntries} conversation entries · Thread ${result.thread_id.slice(0, 12)}…`;
+    : `${state.totalEntries} conversation ${state.totalEntries === 1 ? "entry" : "entries"}`;
   const failed = !busy && !state.retryStatus && (result.had_error === true || !!state.threadError);
   $("thread-state").textContent = state.retryStatus ? "Retrying" : failed ? "Request failed" : result.status;
   $("thread-state").classList.toggle("online", result.status === "Idle" && !failed);
@@ -4066,12 +4636,8 @@ async function snapshot() {
     });
   }
   if (document.body.classList.contains("context-open")) renderActivityIndex();
-  if (follow) {
-    scroller.scrollTop = scroller.scrollHeight;
-    $("jump-latest").classList.add("hidden");
-  } else if (state.renderedEntries.length) {
-    $("jump-latest").classList.remove("hidden");
-  }
+  if (follow) scroller.scrollTop = scroller.scrollHeight;
+  updateLatestAction();
   state.turnId = Number.isInteger(result.current_turn_id) ? result.current_turn_id : null;
   if (summary && (summary.status !== result.status || summary.current_turn_id !== state.turnId
       || summary.had_error !== result.had_error || summary.agent_error !== result.agent_error
@@ -4317,6 +4883,7 @@ async function cancelCurrentTurn() {
   }
 }
 
+$("retry-gateway").addEventListener("click", loadGateway);
 $("pair-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   if (!state.gatewayId) return;
@@ -4340,7 +4907,15 @@ $("verify-gateway").addEventListener("change", () => {
   state.gatewayVerified = $("verify-gateway").checked;
   $("pair-button").disabled = !state.gatewayVerified;
 });
-$("refresh").addEventListener("click", () => connect());
+function closeHistoryOptions() {
+  const options = document.querySelector(".history-options");
+  options.open = false;
+  options.querySelector("summary").focus({ preventScroll: true });
+}
+$("refresh").addEventListener("click", () => {
+  closeHistoryOptions();
+  connect();
+});
 $("target-select").addEventListener("change", () => {
   const targetId = $("target-select").value;
   if (!targetId || targetId === state.targetId) return;
@@ -4351,32 +4926,29 @@ $("target-select").addEventListener("change", () => {
   connect();
 });
 $("empty-refresh").addEventListener("click", () => connect());
-$("empty-create").addEventListener("click", () => {
-  if ($("new-session").disabled) return;
-  if (matchMedia("(max-width: 760px)").matches) showMobileView("sessions");
-  $("new-session-form").classList.remove("hidden");
-  loadCreateOptions().catch((error) => notice(error.message));
-  $("new-session-title").focus();
-});
-$("new-session").addEventListener("click", () => {
-  const form = $("new-session-form");
-  form.classList.toggle("hidden");
-  if (!form.classList.contains("hidden")) {
-    loadCreateOptions().catch((error) => notice(error.message));
-    $("new-session-title").focus();
-  }
-});
-$("new-session-form").addEventListener("submit", createSession);
+$("empty-create").addEventListener("click", openAgentPicker);
+$("new-session").addEventListener("click", openAgentPicker);
+$("agent-picker-refresh").addEventListener("click", loadCreateOptions);
+$("create-session").addEventListener("click", () => createSession());
 $("session-search").addEventListener("input", renderThreads);
 $("session-search").addEventListener("keydown", (event) => {
-  if (event.key === "ArrowDown") {
+  if (event.isComposing) return;
+  if (event.key === "ArrowDown" || event.key === "Enter") {
     const first = $("thread-list").querySelector(".thread-item");
-    if (first) { event.preventDefault(); first.focus(); }
+    if (first) { event.preventDefault(); if (event.key === "Enter") first.click(); else first.focus(); }
   } else if (event.key === "Escape") {
     event.preventDefault();
     if ($("session-search").value) { $("session-search").value = ""; renderThreads(); }
     else $("session-search").blur();
   }
+});
+$("thread-list").addEventListener("keydown", (event) => {
+  if (!["ArrowUp", "ArrowDown", "Escape"].includes(event.key) || !event.target.matches(".thread-item")) return;
+  event.preventDefault();
+  const rows = [...$("thread-list").querySelectorAll(".thread-item")];
+  const index = rows.indexOf(event.target);
+  if (event.key === "Escape" || (event.key === "ArrowUp" && index === 0)) $("session-search").focus();
+  else rows[Math.min(index + (event.key === "ArrowUp" ? -1 : 1), rows.length - 1)].focus();
 });
 document.addEventListener("keydown", (event) => {
   if (event.key.toLowerCase() !== "k" || !(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey ||
@@ -4385,8 +4957,9 @@ document.addEventListener("keydown", (event) => {
   if (event.target instanceof Element && event.target.matches("input, textarea, select, [contenteditable='true']") &&
       event.target !== $("session-search")) return;
   event.preventDefault();
-  if (matchMedia("(max-width: 760px)").matches) showMobileView("sessions");
-  else if (document.body.classList.contains("sidebar-collapsed")) {
+  const mobile = matchMedia("(max-width: 760px)").matches;
+  if (mobile || !$("settings-panel").classList.contains("hidden")) showMobileView("sessions");
+  if (!mobile && document.body.classList.contains("sidebar-collapsed")) {
     document.body.classList.remove("sidebar-collapsed");
     safeStore.write(sidebarKey(), "false");
     updateSidebarToggle();
@@ -4396,17 +4969,89 @@ document.addEventListener("keydown", (event) => {
 });
 $("session-search").closest(".session-search-field").querySelector("kbd").textContent =
   /Mac|iPhone|iPad/.test(navigator.platform) ? "⌘ K" : "Ctrl K";
-$("open-message-search").addEventListener("click", () => openMessageSearch("all"));
-$("thread-search").addEventListener("click", () => openMessageSearch("current"));
-$("close-message-search").addEventListener("click", () => $("conversation-search").close());
-$("conversation-search").addEventListener("close", () => { messageSearchGeneration++; $("message-search-form").querySelector("button[type=submit]").disabled = false; });
-$("message-search-form").addEventListener("submit", runMessageSearch);
-$("messages").addEventListener("scroll", () => {
-  const container = $("messages");
-  if (container.scrollHeight - container.scrollTop - container.clientHeight < 90) {
-    $("jump-latest").classList.add("hidden");
-  }
+$("open-message-search").addEventListener("click", () => {
+  closeHistoryOptions();
+  openMessageSearch("all");
 });
+$("thread-search").addEventListener("click", () => {
+  closeComposerTools();
+  $("show-actions").focus();
+  openMessageSearch("current");
+});
+$("close-message-search").addEventListener("click", () => $("conversation-search").close());
+$("conversation-search").addEventListener("close", () => {
+  if ($("conversation-search").open) return;
+  messageSearchGeneration++;
+  $("message-search-results").replaceChildren();
+  $("message-search-query").value = "";
+});
+$("message-search-form").addEventListener("submit", runMessageSearch);
+$("message-search-query").addEventListener("input", resetMessageSearch);
+$("message-search-scope").addEventListener("change", resetMessageSearch);
+function atLatestWindow() {
+  return state.transcriptWindowStart === null ||
+    state.transcriptWindowStart + TRANSCRIPT_WINDOW_SIZE >= state.renderedEntryStart + state.renderedEntries.length;
+}
+
+function nearTranscriptEnd(container) {
+  return container.scrollHeight - container.scrollTop - container.clientHeight < 48;
+}
+
+// Keep the range in the rendered reply so switching threads or replacing a
+// streaming entry invalidates it before any text can reach the composer.
+function selectedReplyRange() {
+  if (!state.threadId || state.threadId !== state.renderedThreadId || $("prompt").disabled) return null;
+  const selection = document.getSelection();
+  if (!selection?.rangeCount || selection.isCollapsed) return null;
+  const range = selection.getRangeAt(0);
+  const node = range.commonAncestorContainer;
+  const element = node.nodeType === Node.ELEMENT_NODE ? node : node.parentElement;
+  const body = element?.closest("#transcript-entries > .assistant > .message-body");
+  if (!body || element.closest("details, button, .code-block-head")) return null;
+  for (const excluded of body.querySelectorAll("details, button, .code-block-head")) {
+    if (range.intersectsNode(excluded)) return null;
+  }
+  const text = selection.toString().trim();
+  return text ? { range: range.cloneRange(), body, text, scope: searchIdentity() } : null;
+}
+
+document.addEventListener("selectionchange", () => {
+  const button = $("quote-selection");
+  if (button === document.activeElement && quoteRange) return;
+  quoteRange = selectedReplyRange();
+  button.classList.toggle("hidden", !quoteRange);
+});
+$("quote-selection").addEventListener("pointerdown", (event) => event.preventDefault());
+$("quote-selection").addEventListener("click", () => {
+  const quote = quoteRange;
+  const prompt = $("prompt");
+  if (!quote || quote.scope !== searchIdentity() || !quote.body?.isConnected ||
+      !quote.body.contains(quote.range.commonAncestorContainer) || prompt.disabled) {
+    $("quote-selection").classList.add("hidden");
+    quoteRange = null;
+    return;
+  }
+  const addition = (prompt.value ? "\n\n" : "") + quote.text.split(/\r?\n/).map(line => "> " + line).join("\n") + "\n\n";
+  if (prompt.value.length + addition.length > prompt.maxLength) {
+    notice("That passage exceeds the draft limit. Select a shorter passage to quote.");
+    return;
+  }
+  prompt.setRangeText(addition, prompt.value.length, prompt.value.length, "end");
+  document.getSelection().removeAllRanges();
+  quoteRange = null;
+  $("quote-selection").classList.add("hidden");
+  prompt.focus();
+  prompt.dispatchEvent(new Event("input", { bubbles: true }));
+});
+
+function updateLatestAction() {
+  if (!$("messages").clientHeight) return;
+  const latest = atLatestWindow() && nearTranscriptEnd($("messages"));
+  $("jump-latest").classList.toggle("hidden", !state.renderedEntries.length || latest);
+  state.followTranscript = latest;
+}
+
+$("messages").addEventListener("scroll", updateLatestAction, { passive: true });
 $("jump-latest").addEventListener("click", () => {
   state.followTranscript = true;
   renderTranscript();
@@ -4421,60 +5066,208 @@ $("send").addEventListener("click", () => {
   else $("composer-form").requestSubmit();
 });
 $("show-sessions").addEventListener("click", () => {
+  document.querySelector(".history-options").open = false;
+  if (document.body.classList.contains("mobile-settings") || !$("settings-panel").classList.contains("hidden")) {
+    $("settings-back").click();
+    return;
+  }
   if (matchMedia("(max-width: 760px)").matches) {
     document.body.classList.remove("mobile-connections", "mobile-settings");
-    if (state.threadId) document.body.classList.toggle("mobile-sessions");
-    else document.body.classList.add("mobile-sessions");
+    if (state.threadId) {
+      const historyOpen = document.body.classList.toggle("mobile-sessions");
+      if (!historyOpen) $("back-sessions").focus({ preventScroll: true });
+    } else document.body.classList.add("mobile-sessions");
   } else {
     document.body.classList.toggle("sidebar-collapsed");
     safeStore.write(sidebarKey(), String(document.body.classList.contains("sidebar-collapsed")));
   }
   updateSidebarToggle();
 });
-$("prompt").addEventListener("input", () => {
-  if (state.threadId) safeStore.write(promptDraftKey(), $("prompt").value);
+$("prompt-starters").addEventListener("click", event => {
+  const starter = event.target.closest("button[data-prompt]");
+  const prompt = $("prompt");
+  if (!starter || $("first-message").classList.contains("hidden") || prompt.value || prompt.disabled) return;
+  prompt.value = starter.dataset.prompt;
+  prompt.focus();
+  prompt.dispatchEvent(new Event("input", { bubbles: true }));
+});
+function resizePrompt() {
   const prompt = $("prompt");
   prompt.style.height = "auto";
   prompt.style.height = `${Math.min(prompt.scrollHeight, 132)}px`;
-  $("action-menu").classList.add("hidden");
-  $("show-actions").setAttribute("aria-expanded", "false");
+}
+window.addEventListener("resize", resizePrompt);
+$("prompt").addEventListener("input", () => {
+  updatePromptStarters();
+  if (state.threadId) safeStore.write(promptDraftKey(), $("prompt").value);
+  resizePrompt();
+  closeComposerTools();
   renderCommands();
 });
-$("show-actions").addEventListener("click", () => {
-  if (!state.threadId) return;
+function stageAgentCommand(command) {
+  const prompt = $("prompt");
+  let draft = prompt.value;
+  const prior = draft.trimStart().startsWith("/") ? resolveSlashCommand(state.commands, draft) : null;
+  if (prior) {
+    draft = draft.trimStart();
+    const name = draft.slice(1).startsWith(prior.name) ? prior.name : prior.bare_name;
+    draft = draft.slice(name.length + 1).trimStart();
+  }
+  if (command.execution === "local" && draft.trim()) {
+    $("action-menu-status").textContent = "This action does not take a message. Save or clear your draft first.";
+    if ($("action-menu").classList.contains("hidden")) notice("Save or clear your draft before selecting this action.");
+    return;
+  }
+  if (command.execution === "local") draft = "";
+  const next = `/${command.name}${draft || command.requires_argument ? " " : ""}${draft}`;
+  if (next.length > prompt.maxLength) {
+    notice("Shorten the draft before adding this command.");
+    return;
+  }
+  prompt.value = next;
+  prompt.dispatchEvent(new Event("input", { bubbles: true }));
+  closeComposerTools();
+  $("command-menu").classList.add("hidden");
+  prompt.focus();
+  prompt.setSelectionRange(next.length, next.length);
+}
+function composerActionButtons() {
+  return [...$("action-menu").querySelectorAll("button:not(:disabled)")].filter(button => !button.closest(".hidden"));
+}
+function filterComposerActions() {
+  const query = $("action-search").value.trim().toLocaleLowerCase();
+  for (const button of $("action-menu").querySelectorAll("button")) {
+    button.classList.toggle("hidden", button.dataset.available === "false" || !button.textContent.toLocaleLowerCase().includes(query));
+  }
+  for (const group of $("action-menu").querySelectorAll(".action-group")) {
+    group.classList.toggle("hidden", !group.querySelector("button:not(.hidden)"));
+  }
+  $("action-menu-status").textContent = !composerActionButtons().length ? "No matching actions for this agent."
+    : !state.capabilities.includes("thread.commands") ? "This Zed bridge does not advertise agent commands."
+      : "Commands fill your draft. Review it, then send.";
+}
+function renderComposerActions() {
+  const agent = selectedAgent();
+  const cap = name => state.capabilities.includes(name);
+  $("action-menu-agent").textContent = `Add to ${agent.name}`;
+  const available = {
+    file: cap("project.files") && cap("project.file"), upload: cap("thread.attachments"),
+    clipboard: cap("clipboard.read") || cap("clipboard.write"), changes: cap("changes.snapshot"),
+    terminal: cap("terminal.list"), settings: !!state.threadId, agent: !!state.threadId,
+    commands: cap("thread.commands"), "agent-history": agent.kind === "zed" && state.subagents.length > 0,
+    recover: !!state.threadId,
+  };
+  for (const id of ["show-context", "thread-search"]) $(id).dataset.available = String(!!state.threadId);
+  for (const [id, enabled] of Object.entries(available)) $("action-" + id).dataset.available = String(enabled);
+  $("action-settings").querySelector("strong").textContent = agent.kind === "zed" ? "Model & agent profile" : "Agent information";
+  $("action-settings").querySelector("small").textContent = agent.kind === "zed"
+    ? "Configured model, profile and thinking controls" : `${agent.name} manages its configuration in Zed`;
+  const textTypes = "text/*,application/json,application/xml";
+  $("upload-file").accept = state.threadSettings?.supports_images === false ? textTypes : `${textTypes},image/png,image/jpeg,image/webp`;
+  $("action-upload").querySelector("small").textContent = state.threadSettings?.supports_images === false
+    ? "Text files · up to 1 MiB each" : "Files and agent-supported images · up to 1 MiB each";
+  const list = $("action-runtime-commands");
+  const catalog = cap("thread.commands") ? state.commands : [];
+  const signature = JSON.stringify([targetScope(), state.instanceId, state.epoch, state.threadId, catalog]);
+  if (list.dataset.signature !== signature) {
+    list.dataset.signature = signature;
+    list.replaceChildren();
+    const categories = [["native", "Zed commands"], ["agent", "Agent commands"], ["skill", "Skills"], ["mcp", "MCP prompts"], ["local", "Session actions"]];
+    for (const [category, label] of categories) {
+      const commands = catalog.filter(command => (categories.some(([known]) => known === command.category) ? command.category : "agent") === category);
+      if (!commands.length) continue;
+      const section = document.createElement("section"); section.className = "action-group";
+      const heading = document.createElement("h3"); heading.textContent = label; section.append(heading);
+      for (const command of commands) {
+        const button = document.createElement("button"); button.type = "button"; button.dataset.command = command.name;
+        const icon = document.createElement("span"); icon.className = "action-command-icon"; icon.textContent = category === "skill" ? "✧" : "/"; icon.setAttribute("aria-hidden", "true");
+        const copy = document.createElement("span");
+        const title = document.createElement("strong"); title.textContent = `/${command.name}`;
+        const description = document.createElement("small"); description.textContent = [command.description, command.input_hint, command.warning, command.confirmation].filter(Boolean).join(" · ");
+        copy.append(title, description); button.append(icon, copy);
+        button.addEventListener("click", () => {
+          if (signature !== list.dataset.signature || !state.commands.some(item => item.name === command.name)) return;
+          stageAgentCommand(command);
+        });
+        section.append(button);
+      }
+      list.append(section);
+    }
+  }
+  filterComposerActions();
+  positionComposerActions();
+}
+function positionComposerActions() {
+  if ($("action-menu").classList.contains("hidden")) return;
+  const anchor = $("composer-form").getBoundingClientRect();
+  const top = window.visualViewport?.offsetTop || 0;
+  const bottom = top + (window.visualViewport?.height || innerHeight);
+  const above = Math.max(0, anchor.top - top - 16), below = Math.max(0, bottom - anchor.bottom - 16);
+  const height = Math.min(460, Math.max(above, below));
+  const width = Math.min(480, innerWidth - 24);
   const menu = $("action-menu");
-  menu.classList.toggle("hidden");
-  $("show-actions").setAttribute("aria-expanded", String(!menu.classList.contains("hidden")));
-});
-$("action-commands").addEventListener("click", () => {
-  if (!state.threadId) return;
+  menu.style.width = `${width}px`; menu.style.maxHeight = `${height}px`;
+  menu.style.left = `${Math.max(12, Math.min(anchor.left, innerWidth - width - 12))}px`;
+  menu.style.top = above >= below ? `${Math.max(top + 8, anchor.top - menu.getBoundingClientRect().height - 8)}px` : `${anchor.bottom + 8}px`;
+}
+
+function closeComposerTools() {
+  if ($("action-menu").classList.contains("hidden")) return;
   $("action-menu").classList.add("hidden");
   $("show-actions").setAttribute("aria-expanded", "false");
-  $("prompt").value = "/";
-  $("prompt").focus();
-  renderCommands();
+}
+$("show-actions").addEventListener("click", () => {
+  if (!$("action-menu").classList.contains("hidden")) { closeComposerTools(); return; }
+  if ($("show-actions").disabled) return;
+  $("action-search").value = "";
+  renderComposerActions();
+  $("command-menu").classList.add("hidden");
+  $("action-menu").classList.remove("hidden");
+  positionComposerActions();
+  $("show-actions").setAttribute("aria-expanded", "true");
+  composerActionButtons()[0]?.focus();
   const scope = [targetScope(), state.instanceId, state.epoch, state.threadId].join("|");
-  loadCommands().catch((error) => {
-    if (scope === [targetScope(), state.instanceId, state.epoch, state.threadId].join("|")) notice(error.message);
+  loadCommands().catch(() => {
+    if (scope === [targetScope(), state.instanceId, state.epoch, state.threadId].join("|") && !$("action-menu").classList.contains("hidden"))
+      $("action-menu-status").textContent = "Could not refresh commands. Close and reopen to retry.";
   });
 });
-$("action-delegate").addEventListener("click", () => {
-  if (!state.threadId) return;
-  $("action-menu").classList.add("hidden");
-  $("show-actions").setAttribute("aria-expanded", "false");
-  $("prompt").value = DELEGATE_TASK_TEMPLATE;
-  $("prompt").dispatchEvent(new Event("input", { bubbles: true }));
-  $("prompt").focus();
-  $("prompt").setSelectionRange($("prompt").value.length, $("prompt").value.length);
+document.addEventListener("pointerdown", (event) => {
+  if (!event.target.closest("#action-menu, #show-actions")) closeComposerTools();
 });
+$("action-menu").addEventListener("focusout", (event) => {
+  if (event.relatedTarget && !event.relatedTarget.closest("#action-menu, #show-actions")) closeComposerTools();
+});
+$("action-search").addEventListener("input", () => { filterComposerActions(); positionComposerActions(); });
+$("action-menu").addEventListener("keydown", event => {
+  const buttons = composerActionButtons();
+  if (event.key === "Escape") {
+    event.preventDefault(); event.stopPropagation(); closeComposerTools(); $("show-actions").focus();
+  } else if (event.target === $("action-search") && event.key === "Enter") {
+    event.preventDefault(); buttons[0]?.click();
+  } else if (["ArrowDown", "ArrowUp"].includes(event.key) || (event.target !== $("action-search") && ["Home", "End"].includes(event.key))) {
+    event.preventDefault();
+    const index = buttons.indexOf(document.activeElement);
+    const next = event.key === "Home" ? 0 : event.key === "End" ? buttons.length - 1
+      : index < 0 ? 0 : (index + (event.key === "ArrowUp" ? -1 : 1) + buttons.length) % buttons.length;
+    buttons[next]?.focus();
+  }
+});
+window.addEventListener("resize", positionComposerActions);
+window.visualViewport?.addEventListener("resize", positionComposerActions);
+$("action-commands").addEventListener("click", () => {
+  $("action-search").value = "/"; filterComposerActions(); $("action-search").focus(); positionComposerActions();
+});
+$("action-changes").addEventListener("click", () => { closeComposerTools(); openContextPanel("changes"); });
+$("action-terminal").addEventListener("click", () => { closeComposerTools(); openContextPanel("terminal"); });
+$("action-settings").addEventListener("click", () => { closeComposerTools(); $("agent-picker-settings").click(); });
+$("action-agent").addEventListener("click", () => { closeComposerTools(); openAgentPicker(); });
 $("action-file").addEventListener("click", () => {
-  $("action-menu").classList.add("hidden");
-  $("show-actions").setAttribute("aria-expanded", "false");
+  closeComposerTools();
   openContextPanel("files");
 });
 $("action-upload").addEventListener("click", () => {
-  $("action-menu").classList.add("hidden");
-  $("show-actions").setAttribute("aria-expanded", "false");
+  closeComposerTools();
   if (!state.capabilities.includes("thread.attachments")) {
     notice("Restart the updated patched Zed build to upload prompt attachments.");
     return;
@@ -4482,7 +5275,24 @@ $("action-upload").addEventListener("click", () => {
   $("upload-file").click();
 });
 $("upload-file").addEventListener("change", (event) => addUploads(event.target.files).catch((error) => notice(error.message)));
-$("show-context").addEventListener("click", () => document.body.classList.contains("context-open") ? closeContextPanel() : openContextPanel("files"));
+$("show-context").addEventListener("click", () => {
+  closeComposerTools();
+  document.body.classList.contains("context-open") ? closeContextPanel() : openContextPanel();
+});
+const threadDetails = $("thread-details");
+document.addEventListener("pointerdown", event => {
+  if (threadDetails.open && !threadDetails.contains(event.target)) threadDetails.open = false;
+});
+threadDetails.addEventListener("focusout", event => {
+  if (event.relatedTarget && !threadDetails.contains(event.relatedTarget)) threadDetails.open = false;
+});
+threadDetails.addEventListener("keydown", event => {
+  if (event.key === "Escape" && threadDetails.open) {
+    event.preventDefault();
+    threadDetails.open = false;
+    threadDetails.querySelector("summary").focus();
+  }
+});
 $("context-budget").addEventListener("click", () => $("context-budget-panel").classList.toggle("hidden"));
 $("compact-native").addEventListener("click", () => {
   if ($("compact-native").disabled) return;
@@ -4498,6 +5308,15 @@ $("expand-workspace").addEventListener("click", () => {
   $("expand-workspace").title = expanded ? "Use compact workspace" : "Expand workspace";
 });
 const workspace = document.querySelector(".workspace");
+const mobileWorkspaceViewport = matchMedia("(max-width: 760px)");
+function syncWorkspaceInteractivity() {
+  const covered = mobileWorkspaceViewport.matches && document.body.classList.contains("context-open");
+  // Keep the transcript's layout and scroll position while the phone panel covers it.
+  for (const content of workspace.querySelectorAll(":scope > :not(#context-panel, #code-review)")) {
+    content.inert = covered;
+  }
+}
+mobileWorkspaceViewport.addEventListener("change", syncWorkspaceInteractivity);
 const workspacePanel = $("context-panel");
 const workspaceResize = $("workspace-resize");
 const workspaceMove = $("move-workspace");
@@ -4586,8 +5405,27 @@ window.addEventListener("resize", () => {
   if (workspaceWidth !== null) setWorkspaceWidth(workspaceWidth);
   if (floatingPosition) positionFloatingWorkspace(floatingPosition.left, floatingPosition.top);
 });
-$("back-sessions").addEventListener("click", () => showMobileView("sessions"));
-$("close-context").addEventListener("click", closeContextPanel);
+$("back-sessions").addEventListener("click", () => {
+  showMobileView("sessions");
+  const current = $("thread-list").querySelector('[aria-current="page"]');
+  (current || $("session-search")).focus({ preventScroll: true });
+  current?.scrollIntoView({ block: "nearest" });
+});
+$("close-context").addEventListener("click", () => { closeContextPanel(); $("show-actions").focus({ preventScroll: true }); });
+document.querySelector(".context-tabs").addEventListener("keydown", event => {
+  const index = workspaceTabs.findIndex(tab => event.target.id === `context-${tab}-tab`);
+  if (index < 0 || !["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
+  event.preventDefault();
+  const next = event.key === "Home" ? 0 : event.key === "End" ? workspaceTabs.length - 1
+    : (index + (event.key === "ArrowLeft" ? -1 : 1) + workspaceTabs.length) % workspaceTabs.length;
+  switchContextTab(workspaceTabs[next]);
+  $(`context-${workspaceTabs[next]}-tab`).focus();
+});
+$("context-panel").addEventListener("keydown", event => {
+  if (event.key === "Escape" && !event.target.closest("input,textarea,select")) {
+    event.preventDefault(); $("close-context").click();
+  }
+});
 $("context-files-tab").addEventListener("click", () => switchContextTab("files"));
 $("context-changes-tab").addEventListener("click", () => switchContextTab("changes"));
 $("context-terminal-tab").addEventListener("click", () => switchContextTab("terminal"));
@@ -4681,14 +5519,44 @@ $("expand-diff").addEventListener("click", () => {
   if (state.diffContent) openCodeReview("Working tree diff", state.diffContent, "diff");
 });
 $("close-code-review").addEventListener("click", closeCodeReview);
+$("copy-review-source").addEventListener("click", async () => {
+  const source = state.reviewSource;
+  try {
+    await navigator.clipboard.writeText(source);
+    if ($("code-review").open && state.reviewSource === source) $("copy-review-source").textContent = "Copied";
+  } catch { $("copy-review-source").textContent = "Copy failed"; }
+});
 $("code-review-wrap").addEventListener("click", () => {
   const pre = $("code-review").querySelector(".review-code");
   setWrap(pre, $("code-review-wrap"), !pre.classList.contains("wrap"));
 });
 $("code-review-query").addEventListener("input", () => {
   const query = $("code-review-query").value;
-  const hits = renderReviewCode($("code-review-content"), state.reviewSource, state.reviewLanguage, state.previewFocusLine, query);
+  const hits = renderReviewCode($("code-review-content"), state.reviewSource, state.reviewLanguage, query ? null : state.reviewFocusLine, query);
+  $("review-match-nav").classList.toggle("hidden", hits === 0);
+  if (hits) moveReviewMatch(1);
   $("code-review-count").textContent = query ? `${hits} match${hits === 1 ? "" : "es"}` : "";
+});
+function moveReviewMatch(step) {
+  const rows = Array.from($("code-review-content").querySelectorAll(".search-hit"));
+  if (!rows.length) return;
+  const current = rows.findIndex(row => row.classList.contains("current-match"));
+  const index = current < 0 ? 0 : (current + step + rows.length) % rows.length;
+  if (current >= 0) rows[current].classList.remove("current-match");
+  rows[index].classList.add("current-match");
+  rows[index].scrollIntoView({ block: "nearest" });
+}
+$("review-prev").addEventListener("click", () => moveReviewMatch(-1));
+$("review-next").addEventListener("click", () => moveReviewMatch(1));
+$("code-review-query").addEventListener("keydown", event => {
+  if (event.key === "Enter" && !event.isComposing) {
+    event.preventDefault();
+    moveReviewMatch(event.shiftKey ? -1 : 1);
+  }
+});
+$("code-review").addEventListener("cancel", event => {
+  event.preventDefault();
+  closeCodeReview();
 });
 $("prompt").addEventListener("keydown", (event) => {
   if (event.key === "Escape") {
@@ -4700,7 +5568,8 @@ $("prompt").addEventListener("keydown", (event) => {
     const first = $("command-menu").querySelector(".command-option");
     if (first) { event.preventDefault(); first.focus(); }
   }
-  if (event.key === "Enter" && !event.shiftKey && !event.isComposing && event.keyCode !== 229) {
+  if (event.key === "Enter" && !event.shiftKey && !event.altKey && !event.isComposing && event.keyCode !== 229
+      && ($("send-shortcut").value === "enter" || event.ctrlKey || event.metaKey)) {
     event.preventDefault();
     $("composer-form").requestSubmit();
   }
@@ -4742,6 +5611,8 @@ async function signOut() {
   requireManualGatewayVerification();
   document.body.classList.remove("thread-open", "mobile-sessions", "mobile-connections", "mobile-settings", "no-session");
   document.body.classList.add("pairing");
+  $("show-sessions").inert = true;
+  closeAgentPicker();
   $("pair-panel").classList.remove("hidden");
   $("sessions-panel").classList.add("hidden");
   $("settings-panel").classList.add("hidden");
@@ -4760,33 +5631,54 @@ $("test-notifications").addEventListener("click", testNotifications);
 $("native-settings-form").addEventListener("submit", saveThreadSettings);
 $("rename-session").addEventListener("click", () => renameSelectedSession().catch((error) => notice(error.message)));
 $("unexpose-session").addEventListener("click", () => unexposeSelectedSession().catch((error) => notice(error.message)));
+function selectSettingsCategory(name, focus = false) {
+  for (const tab of document.querySelectorAll("[data-settings-tab]")) {
+    const active = tab.dataset.settingsTab === name;
+    tab.setAttribute("aria-selected", String(active));
+    tab.tabIndex = active ? 0 : -1;
+    $(tab.getAttribute("aria-controls")).classList.toggle("hidden", !active);
+    if (active && focus) tab.focus();
+  }
+  document.querySelector(".settings-content").scrollTop = 0;
+}
+const settingsNavigation = document.querySelector(".settings-navigation");
+settingsNavigation.addEventListener("click", event => {
+  const tab = event.target.closest("[data-settings-tab]");
+  if (tab) selectSettingsCategory(tab.dataset.settingsTab);
+});
+settingsNavigation.addEventListener("keydown", event => {
+  const keys = ["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End"];
+  if (!keys.includes(event.key)) return;
+  const tabs = [...settingsNavigation.querySelectorAll("[data-settings-tab]")];
+  const index = tabs.indexOf(document.activeElement);
+  if (index < 0) return;
+  event.preventDefault();
+  const step = event.key === "ArrowLeft" || event.key === "ArrowUp" ? -1 : 1;
+  const next = event.key === "Home" ? 0 : event.key === "End" ? tabs.length - 1 : (index + step + tabs.length) % tabs.length;
+  selectSettingsCategory(tabs[next].dataset.settingsTab, true);
+});
+let settingsReturnToChat = false;
+$("composer-settings").addEventListener("click", openAgentPicker);
+$("agent-picker-settings").addEventListener("click", () => {
+  closeAgentPicker();
+  $("open-settings").click();
+  settingsReturnToChat = true;
+});
 $("open-settings").addEventListener("click", () => {
-  if (matchMedia("(max-width: 760px)").matches) showMobileView("settings");
-  else {
-    $("sessions-panel").classList.add("hidden");
-    $("settings-panel").classList.remove("hidden");
-  }
-  loadThreadSettings().catch((error) => notice(error.message));
-});
-$("open-connection").addEventListener("click", () => {
-  if (matchMedia("(max-width: 760px)").matches) showMobileView("connections");
-  else {
-    $("sessions-panel").classList.add("hidden");
-    $("connection-panel").classList.remove("hidden");
-  }
-});
-$("connection-back").addEventListener("click", () => {
-  if (matchMedia("(max-width: 760px)").matches) showMobileView("sessions");
-  else {
-    $("connection-panel").classList.add("hidden");
-    $("sessions-panel").classList.remove("hidden");
-  }
+  showMobileView("settings");
+  $("settings-tab-session").focus({ preventScroll: true });
 });
 $("settings-back").addEventListener("click", () => {
-  if (matchMedia("(max-width: 760px)").matches) showMobileView("sessions");
-  else {
-    $("settings-panel").classList.add("hidden");
-    $("sessions-panel").classList.remove("hidden");
+  const returnToChat = settingsReturnToChat && state.threadId;
+  showMobileView("sessions");
+  if (returnToChat) {
+    document.body.classList.remove("mobile-sessions");
+    updateSidebarToggle();
+    $("composer-settings").focus({ preventScroll: true });
+  } else if (!matchMedia("(max-width: 760px)").matches) {
+    $("open-settings").focus({ preventScroll: true });
+  } else {
+    $("tab-sessions").focus({ preventScroll: true });
   }
 });
 $("composer-form").addEventListener("submit", sendPrompt);
@@ -4837,24 +5729,20 @@ window.addEventListener("offline", () => {
 });
 
 function showMobileView(view) {
-  document.body.classList.remove("mobile-connections", "mobile-settings");
+  closeContextPanel();
+  settingsReturnToChat = false;
+  const settings = view === "settings";
+  document.body.classList.remove("mobile-connections");
+  document.body.classList.toggle("mobile-settings", settings);
+  document.body.classList.toggle("mobile-sessions", !settings);
+  $("settings-panel").classList.toggle("hidden", !settings);
+  $("sessions-panel").classList.toggle("hidden", settings);
   for (const button of document.querySelectorAll("[data-mobile-view]")) {
     if (button.dataset.mobileView === view) button.setAttribute("aria-current", "page");
     else button.removeAttribute("aria-current");
   }
-  if (view === "sessions") {
-    document.body.classList.add("mobile-sessions");
-  } else if (view === "connections") {
-    document.body.classList.remove("mobile-sessions");
-    if (state.token) document.body.classList.add("mobile-connections");
-    else {
-      document.body.classList.remove("thread-open");
-      $("pair-panel").classList.remove("hidden");
-      $("sessions-panel").classList.add("hidden");
-    }
-  } else {
-    document.body.classList.remove("mobile-sessions");
-    document.body.classList.add("mobile-settings");
+  if (settings) {
+    selectSettingsCategory("session");
     loadThreadSettings().catch((error) => notice(error.message));
   }
   updateSidebarToggle();
@@ -4897,6 +5785,12 @@ if ("serviceWorker" in navigator) {
     .catch(() => { /* HTTPS app remains usable without offline shell caching. */ }));
 }
 if ("clearAppBadge" in navigator) navigator.clearAppBadge().catch(() => {});
+function linkEmblem() {
+  const emblem = $("show-sessions").querySelector("svg").cloneNode(true);
+  emblem.classList.add("turn-emblem");
+  return emblem;
+}
+document.querySelector(".empty-session .empty-icon").replaceWith(linkEmblem());
 $("ui-build").textContent = UI_BUILD;
 $("device-name").value = browserDeviceName();
 showInstallHelp();
@@ -4933,6 +5827,7 @@ function syncVisualViewport(viewport = window.visualViewport) {
   // Keep the last usable height instead of collapsing the entire mobile app.
   if (Number.isFinite(height) && height >= 100) {
     document.documentElement.style.setProperty("--app-height", `${Math.round(height)}px`);
+    document.documentElement.classList.toggle("compact-viewport", height <= 480);
   }
 }
 syncVisualViewport();
@@ -4996,7 +5891,7 @@ $("file-preview-back").addEventListener("click", () => {
   $("file-search").focus();
 });
 
-function terminalRecoveryKey() { return `zedlink.terminal.${state.gatewayId}.${state.targetId}.${state.instanceId}.${state.epoch}`; }
+function terminalRecoveryKey() { return `zedlink.terminal.${state.gatewayId}.${state.targetId}.${state.instanceId}.${state.epoch}.${state.threadId}`; }
 function promptDraftKey() { return `zedlink.draft.${state.gatewayId}.${state.targetId}.${state.threadId}`; }
 let terminalWrap = safeStore.read("zedlink.terminalWrap") === null ? matchMedia("(max-width: 760px)").matches : safeStore.read("zedlink.terminalWrap") === "true";
 function renderTerminalWrap() {
@@ -5177,15 +6072,15 @@ $("terminal-input").addEventListener("input", () => {
   if (!terminalLiveInput && input.dataset.draftKey) safeStore.write(input.dataset.draftKey, input.value);
 });
 
-$("action-recover").addEventListener("click", async () => { $("action-menu").classList.add("hidden"); await connect(); notice("Session refreshed. No commands or prompts were resent."); });
-$("action-clipboard").addEventListener("click", () => { $("action-menu").classList.add("hidden"); $("terminal-clipboard").click(); });
+$("action-recover").addEventListener("click", async () => { closeComposerTools(); await connect(); notice("Session refreshed. No commands or prompts were resent."); });
+$("action-clipboard").addEventListener("click", () => { closeComposerTools(); $("terminal-clipboard").click(); });
 
 document.addEventListener("keydown", (event) => {
   if (event.key === "Escape") document.querySelectorAll(".subagent[open]").forEach((reader) => { reader.open = false; reader.querySelector("summary").focus(); });
 });
 
 $("action-agent-history").addEventListener("click", () => {
-  $("action-menu").classList.add("hidden"); $("show-actions").setAttribute("aria-expanded", "false");
+  closeComposerTools();
   let dialog = $("subagent-archive");
   if (!dialog) { dialog = document.createElement("dialog"); dialog.id = "subagent-archive"; dialog.className = "clipboard-dialog"; document.body.append(dialog); }
   dialog.replaceChildren(); dialog.setAttribute("aria-label", "Agent history");

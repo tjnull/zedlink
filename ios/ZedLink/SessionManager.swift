@@ -82,6 +82,23 @@ import Network
     }
 
     private var client: GatewayClient?
+    func renderMermaid(_ source: String) async -> Data? {
+        guard state == .live, let client, source.utf8.count <= 8 * 1024 else { return nil }
+        let scope = operationScope
+        guard let result = try? await client.rpc("diagram.render", params: ["source": source]),
+              scope == operationScope,
+              result["mime_type"] as? String == "image/png",
+              let encoded = result["png_base64"] as? String,
+              encoded.count <= 960_000,
+              let data = Data(base64Encoded: encoded), data.count <= 700 * 1024,
+              data.count >= 24 else { return nil }
+        let header = Array(data.prefix(24))
+        guard header.prefix(8).elementsEqual([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]) else { return nil }
+        let width = (UInt32(header[16]) << 24) | (UInt32(header[17]) << 16) | (UInt32(header[18]) << 8) | UInt32(header[19])
+        let height = (UInt32(header[20]) << 24) | (UInt32(header[21]) << 16) | (UInt32(header[22]) << 8) | UInt32(header[23])
+        guard (1...1200).contains(width), (1...800).contains(height) else { return nil }
+        return data
+    }
     private var pollTask: Task<Void, Never>?
     private var eventTask: Task<Void, Never>?
     private var cacheTask: Task<Void, Never>?
@@ -675,7 +692,9 @@ import Network
                                 status: row["status"] as? String ?? "Unknown",
                                 currentTurnID: row["current_turn_id"] as? Int)
             thread.activity = NativeAgentActivity(row["activity"], status: thread.status, currentTurnID: thread.currentTurnID)
-            thread.agentName = (row["agent"] as? [String: Any])?["name"] as? String ?? "Zed Agent"
+            let agent = row["agent"] as? [String: Any]
+            thread.agentName = agent?["name"] as? String ?? "Zed Agent"
+            thread.isExternalACP = agent?["kind"] as? String == "external_acp"
             thread.retrying = row["retry_status"] is [String: Any]
             thread.failed = row["had_error"] as? Bool == true || row["agent_error"] is [String: Any]
             return thread
@@ -1066,13 +1085,16 @@ import Network
                                         steer: row["steer"] as? Bool ?? false)
             }
         } else { queuedMessages = [] }
-        if capabilities.contains("thread.edit_review") {
+        if capabilities.contains("thread.edit_review"), threads.first(where: { $0.id == id })?.isExternalACP != true {
+            let reviewedSnapshot = snapshot
             let result = try await client.rpc("thread.edit_review", params: base)
             guard scope == operationScope else { return }
-            editReview = result["pending"] as? Bool == true
-                ? NativeEditReview(changedFiles: result["changed_files"] as? Int ?? 0,
-                                   linesAdded: result["lines_added"] as? Int ?? 0,
-                                   linesRemoved: result["lines_removed"] as? Int ?? 0) : nil
+            if result["pending"] as? Bool == true, let reviewedSnapshot, reviewedSnapshot.threadID == id {
+                editReview = NativeEditReview(threadID: id, instanceID: reviewedSnapshot.instanceID,
+                    epoch: reviewedSnapshot.epoch, sequence: reviewedSnapshot.lastSequence,
+                    changedFiles: result["changed_files"] as? Int ?? 0,
+                    linesAdded: result["lines_added"] as? Int ?? 0, linesRemoved: result["lines_removed"] as? Int ?? 0)
+            } else { editReview = nil }
         } else { editReview = nil }
         if capabilities.contains("thread.settings") {
             let result = try await client.rpc("thread.settings", params: base)
@@ -1163,12 +1185,17 @@ import Network
         } catch { issue = error.localizedDescription }
     }
 
-    func resolveEditReview(_ action: String) async {
-        guard let client, let threadID = selectedThreadID else { return }
+    func resolveEditReview(_ review: NativeEditReview, action: String) async {
+        guard state == .live, let client, capabilities.contains("thread.edit_review.respond"),
+              review == editReview, selectedThreadID == review.threadID, review.matches(snapshot) else { return }
+        let scope = operationScope
         do {
-            _ = try await client.rpc("thread.edit_review.respond", params: ["instance_id": instanceID ?? "", "epoch": epoch ?? "", "thread_id": threadID, "action": action, "expected_last_sequence": snapshot?.lastSequence ?? 0])
-            try await loadAuxiliaryState(threadID)
-        } catch { issue = error.localizedDescription }
+            _ = try await client.rpc("thread.edit_review.respond", params: [
+                "instance_id": review.instanceID, "epoch": review.epoch, "thread_id": review.threadID,
+                "action": action, "expected_last_sequence": review.sequence,
+            ])
+            if scope == operationScope { try await loadAuxiliaryState(review.threadID) }
+        } catch { if scope == operationScope { issue = error.localizedDescription } }
     }
 
     func rewind(to point: NativeRewindPoint) async {
@@ -1397,10 +1424,14 @@ import Network
 
     private var requestedTerminalID: String?
     private var requestedTerminalSize: (id: String, columns: Int, rows: Int)?
+    private var terminalCreationScope: [String] {
+        [profile?.id.uuidString ?? "", targetID ?? "", instanceID ?? "", epoch ?? "", selectedThreadID ?? ""]
+    }
+
     func createTerminal() async {
         guard state == .live, !creatingTerminal, capabilities.contains("terminal.create"),
               let client, let threadID = selectedThreadID else { return }
-        let scope = [profile?.id.uuidString ?? "", targetID ?? "", instanceID ?? "", epoch ?? "", threadID]
+        let scope = terminalCreationScope
         let receiptKey = "zedlink.terminalCreate.\(scope.joined(separator: "."))"
         let requestID = UserDefaults.standard.string(forKey: receiptKey) ?? UUID().uuidString
         UserDefaults.standard.set(requestID, forKey: receiptKey)
@@ -1409,10 +1440,10 @@ import Network
         do {
             let params: [String: Any] = ["instance_id": instanceID ?? "", "epoch": epoch ?? "", "thread_id": threadID]
             for _ in 0..<10 {
-                guard scope == [profile?.id.uuidString ?? "", targetID ?? "", instanceID ?? "", epoch ?? "", selectedThreadID ?? ""],
+                guard scope == terminalCreationScope,
                       state == .live, capabilities.contains("terminal.create") else { return }
                 let result = try await client.rpc("terminal.create", params: params, requestID: requestID)
-                guard scope == [profile?.id.uuidString ?? "", targetID ?? "", instanceID ?? "", epoch ?? "", selectedThreadID ?? ""] else { return }
+                guard scope == terminalCreationScope else { return }
                 if result["outcome"] as? String == "ready" {
                     guard let row = result["terminal"] as? [String: Any], let terminal = Self.decodeTerminal(row) else { throw GatewayFailure.invalidResponse }
                     terminals.removeAll { $0.id == terminal.id }; terminals.append(terminal)
@@ -1426,7 +1457,7 @@ import Network
             issue = "Terminal is still starting. Tap New terminal again to check the same request."
         } catch is CancellationError { return }
         catch {
-            if scope == [profile?.id.uuidString ?? "", targetID ?? "", instanceID ?? "", epoch ?? "", selectedThreadID ?? ""] {
+            if scope == terminalCreationScope {
                 issue = "\(error.localizedDescription) New terminal checks the same request without creating a duplicate."
             }
         }

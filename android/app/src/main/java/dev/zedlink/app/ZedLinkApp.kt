@@ -1,5 +1,17 @@
 package dev.zedlink.app
 
+import android.animation.ValueAnimator
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.stateDescription
 import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.Bitmap
@@ -86,6 +98,10 @@ fun ZedLinkApp(model: ZedLinkViewModel) {
     LaunchedEffect(model.pairingImportRevision) { if (model.pairingImportRevision > 0) selectTab(Tab.Connections) }
     BackHandler(state.selectedThreadId == null && tab != Tab.Sessions) { selectTab(Tab.Sessions) }
     ZedLinkTheme(state.appearance) {
+        CompositionLocalProvider(
+            LocalMermaidRenderer provides { source -> model.renderMermaid(source) },
+            LocalMermaidScope provides listOf(state.profile?.gatewayId, state.targetId, state.instanceId, state.epoch, state.selectedThreadId, state.live).joinToString("|")
+        ) {
         Surface(modifier = Modifier.fillMaxSize(), color = Black) {
             BoxWithConstraints(Modifier.fillMaxSize().statusBarsPadding()) {
                 val wide = maxWidth >= 600.dp
@@ -108,6 +124,7 @@ fun ZedLinkApp(model: ZedLinkViewModel) {
                     PrimaryBar(tab, ::selectTab)
                 }
             }
+        }
         }
     }
 }
@@ -152,15 +169,15 @@ private fun SessionsScreen(state: AppState, model: ZedLinkViewModel, showConnect
     LazyColumn(Modifier.fillMaxSize()) {
         item {
             Header("Sessions", "") {
-                Row {
-                    IconButton(onClick = { showingNew = true }, enabled = state.live && "thread.create" in state.capabilities) { Icon(Icons.Default.Add, "Create Agent session", tint = Ink) }
-                    IconButton(onClick = model::refresh, enabled = state.profile != null) { Icon(Icons.Default.Refresh, "Refresh", tint = Ink) }
-                }
+                IconButton(onClick = model::refresh, enabled = state.profile != null) { Icon(Icons.Default.Refresh, "Refresh sessions") }
             }
-            if (state.profile == null) TextButton(onClick = showConnections) { Text("Choose a connection") } else ConnectionStrip(state, model)
+            if (state.profile != null) ConnectionStrip(state, model)
             if (state.issue.isNotBlank()) Notice(state.issue)
             OutlinedTextField(query, { query = it }, modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
-                placeholder = { Text("Search sessions or agents") }, leadingIcon = { Icon(Icons.Default.Search, null) },
+                label = { Text("Search sessions or agents") }, leadingIcon = { Icon(Icons.Default.Search, null) },
+                trailingIcon = {
+                    if (query.isNotEmpty()) IconButton(onClick = { query = "" }) { Icon(Icons.Default.Close, "Clear search") }
+                },
                 singleLine = true, shape = RoundedCornerShape(16.dp))
             Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -187,7 +204,21 @@ private fun SessionsScreen(state: AppState, model: ZedLinkViewModel, showConnect
         if (threads.isEmpty()) item {
             Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(if (state.profile == null) "Choose a connection" else if (state.threads.isEmpty()) { if (state.live) "No exposed sessions" else "Sessions unavailable" } else "No matching sessions", fontSize = 19.sp)
-                Text(if (state.threads.isEmpty()) "Expose a conversation with /remote-control in desktop Zed, or create a session using +." else "Try another search or filter.", color = Muted)
+                when {
+                    state.threads.isNotEmpty() -> {
+                        Text("Try another search or filter.", color = Muted)
+                        OutlinedButton(onClick = { query = ""; filter = "All"; focusManager.clearFocus() }) { Text("Show all sessions") }
+                    }
+                    state.profile == null -> {
+                        Text("Pair a private gateway in Connections.", color = Muted)
+                        Button(onClick = showConnections) { Text("Open Connections") }
+                    }
+                    state.live -> Text("Open a conversation in desktop Zed and enter /remote-control to see it here.", color = Muted)
+                    else -> {
+                        Text("Reconnect to refresh your sessions.", color = Muted)
+                        OutlinedButton(onClick = model::refresh, enabled = !state.connecting) { Text("Reconnect") }
+                    }
+                }
             }
         }
         listOf("Needs attention", "Running", "Ready & other").forEach { group ->
@@ -274,7 +305,7 @@ internal fun ThreadRow(thread: NativeThread, live: Boolean, pinned: Boolean, upd
     Row(Modifier.padding(horizontal = 16.dp, vertical = 5.dp).fillMaxWidth()
         .clip(shape).background(Surface).border(1.dp, Line, shape),
         verticalAlignment = Alignment.CenterVertically) {
-        Column(Modifier.weight(1f).clickable(onClick = open).padding(start = 16.dp, end = 4.dp, top = 14.dp, bottom = 14.dp),
+        Column(Modifier.weight(1f).testTag("thread-${thread.id}").clickable(onClick = open).padding(start = 16.dp, end = 4.dp, top = 14.dp, bottom = 14.dp),
             verticalArrangement = Arrangement.spacedBy(7.dp)) {
             val count = when {
                 activity == SessionActivity.APPROVAL && thread.approvalCount != null -> " (${thread.approvalCount})"
@@ -296,7 +327,7 @@ internal fun ThreadRow(thread: NativeThread, live: Boolean, pinned: Boolean, upd
 
 @Composable
 private fun ConversationScreen(state: AppState, model: ZedLinkViewModel) {
-    val snapshot = state.snapshot
+    val snapshot = state.snapshot?.takeIf { it.threadId == state.selectedThreadId }
     val context = LocalContext.current
     val imageScope = rememberCoroutineScope()
     var imageToReview by remember(state.selectedThreadId) { mutableStateOf<Bitmap?>(null) }
@@ -331,6 +362,7 @@ private fun ConversationScreen(state: AppState, model: ZedLinkViewModel) {
     var showClipboard by remember { mutableStateOf(false) }
     if (showClipboard) RemoteClipboardDialog(state, model, model::setDraft, { showClipboard = false }, "prompt")
     var showActions by remember { mutableStateOf(false) }
+    var searchOpen by rememberSaveable(state.selectedThreadId) { mutableStateOf(false) }
     var showRename by remember { mutableStateOf(false) }
     var showUnexpose by remember { mutableStateOf(false) }
     var showContextPage by remember { mutableStateOf<String?>(null) }
@@ -364,10 +396,7 @@ private fun ConversationScreen(state: AppState, model: ZedLinkViewModel) {
         Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
             IconButton(onClick = model::closeThread) { Icon(Icons.Default.ArrowBack, "Sessions", tint = Ink) }
             Column(Modifier.weight(1f)) {
-                val activity = state.threads.firstOrNull { it.id == state.selectedThreadId }?.let { SessionActivity.from(it) }
-                Text(if (!state.live) state.status else if (snapshot == null) "Loading conversation…" else activity?.label ?: snapshot.status,
-                    color = if (!state.live) Warning else if (snapshot?.isBusy == true) Blue else Muted,
-                    fontSize = 11.sp)
+                ConversationPhase(state, snapshot)
             }
             Row {
                 IconButton(onClick = { showContextPage = "Changes"; model.loadProjectContext() }) { Icon(Icons.Default.Edit, "Project changes", tint = Ink) }
@@ -376,12 +405,16 @@ private fun ConversationScreen(state: AppState, model: ZedLinkViewModel) {
             Box {
                 IconButton(onClick = { showActions = true }) { Icon(Icons.Default.MoreVert, "Session actions", tint = Ink) }
                 DropdownMenu(expanded = showActions, onDismissRequest = { showActions = false }) {
+                    DropdownMenuItem(text = { Text("Find in conversation") }, leadingIcon = { Icon(Icons.Default.Search, null) },
+                        enabled = snapshot != null, onClick = { showActions = false; searchOpen = true })
                     DropdownMenuItem(text = { Text("Agent history") }, onClick = { showActions = false; showAgentHistory = true })
                     DropdownMenuItem(text = { Text("Agent settings") }, onClick = { showActions = false; showAgentSettings = true })
                     if (state.delivery.startsWith("Delivery unknown") && state.live && !state.sending) {
-            TextButton(onClick = { model.retryPending() }) { Text("Retry original request") }
-        }
-        if (state.delivery.isNotBlank()) DropdownMenuItem(text = { Text(state.delivery) }, enabled = false, onClick = {})
+                        TextButton(onClick = { model.retryPending() }) { Text("Retry original request") }
+                    }
+                    if (state.delivery.isNotBlank()) {
+                        DropdownMenuItem(text = { Text(state.delivery) }, enabled = false, onClick = {})
+                    }
                     DropdownMenuItem(text = { Text("Rename session") }, leadingIcon = { Icon(Icons.Default.Edit, null) },
                         enabled = "thread.rename" in state.capabilities,
                         onClick = { proposedTitle = snapshot?.title.orEmpty(); showActions = false; showRename = true })
@@ -396,7 +429,10 @@ private fun ConversationScreen(state: AppState, model: ZedLinkViewModel) {
         Rule()
         if (state.issue.isNotBlank()) Notice(state.issue)
         if (snapshot == null) Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) { CircularProgressIndicator(color = Ink) }
-        else Messages(snapshot, model, Modifier.weight(1f))
+        else Messages(snapshot, model, searchOpen, { searchOpen = false }, {
+            showContextPage = "Changes"
+            model.loadProjectContext(openDiff = true)
+        }, Modifier.weight(1f))
         snapshot?.agentError?.let { error ->
             Column(Modifier.fillMaxWidth().background(Surface).padding(12.dp)) {
                 Text(error.title, color = Warning, fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
@@ -493,6 +529,7 @@ internal fun ProjectContextScreen(state: AppState, model: ZedLinkViewModel, init
                             TextButton(onClick = { fullFiles = true }) { Icon(Icons.Default.FolderOpen, null); Text("Browse files and folders") }
                         }
                         "Changes" -> {
+                            if (state.live) state.editReview?.let { EditReviewCard(it, model) }
                             Text("GIT CHANGES · ${state.changes.size} ${if (state.changes.size == 1) "FILE" else "FILES"}",
                                 style = monoLabel(), modifier = Modifier.padding(top = 12.dp))
                             TextButton(onClick = model::loadDiff, enabled = state.live && state.changesRevision != null && "changes.diff" in state.capabilities && !state.previewLoading) { Text("LOAD FULL DIFF") }
@@ -615,14 +652,41 @@ private fun diffSection(content: String, path: String): String? {
 }
 
 @Composable
-private fun Messages(snapshot: ThreadSnapshot, model: ZedLinkViewModel, modifier: Modifier = Modifier) {
+private fun ConversationPhase(state: AppState, snapshot: ThreadSnapshot?) {
+    val waiting = state.live && snapshot?.waitingForUser(state.elicitations) == true
+    val working = state.live && snapshot?.isBusy == true && !waiting && snapshot.activityPhase != "paused_tool"
+    val label = when {
+        !state.live -> state.status
+        snapshot == null -> "Loading conversation…"
+        waiting -> "Waiting for you"
+        snapshot.activityPhase == "paused_tool" -> "Tool paused"
+        working -> if (snapshot.activityPhase == "compacting") "Compacting context" else "Working"
+        snapshot.agentError?.retrying == true -> "Retrying"
+        snapshot.agentError != null -> "Request failed"
+        snapshot.status == "Idle" -> "Ready"
+        else -> snapshot.status
+    }
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+        if (waiting) Icon(Icons.Default.PanTool, null, Modifier.size(14.dp), tint = Warning)
+        if (working) {
+            val opacity = if (ValueAnimator.areAnimatorsEnabled()) {
+                val pulse = rememberInfiniteTransition(label = "Working")
+                pulse.animateFloat(0.4f, 1f, infiniteRepeatable(tween(900), RepeatMode.Reverse), label = "Opacity").value
+            } else 1f
+            Box(Modifier.size(8.dp).alpha(opacity).background(Blue, CircleShape))
+        }
+        Text(label, color = if (waiting || !state.live) Warning else Muted, fontSize = 11.sp)
+    }
+}
+
+@Composable
+private fun Messages(snapshot: ThreadSnapshot, model: ZedLinkViewModel, searchOpen: Boolean, closeSearch: () -> Unit, openChanges: () -> Unit, modifier: Modifier = Modifier) {
     var selectedChildId by remember(snapshot.threadId) { mutableStateOf<String?>(null) }
     val list = rememberLazyListState()
     val scrollScope = rememberCoroutineScope()
     var rewindPoint by remember { mutableStateOf<NativeRewindPoint?>(null) }
     var following by remember(snapshot.threadId) { mutableStateOf(true) }
     var lastReadTotal by remember(snapshot.threadId) { mutableIntStateOf(snapshot.totalEntries) }
-    var searchOpen by rememberSaveable(snapshot.threadId) { mutableStateOf(false) }
     var searchQuery by rememberSaveable(snapshot.threadId) { mutableStateOf("") }
     var chosenMatch by remember(snapshot.threadId) { mutableIntStateOf(-1) }
     val matches = remember(snapshot.entries, snapshot.entryStartIndex, searchQuery) {
@@ -632,29 +696,37 @@ private fun Messages(snapshot: ThreadSnapshot, model: ZedLinkViewModel, modifier
     }
     val activeChildren = snapshot.subagents.filter { child -> child.isActive || snapshot.approvals.any { it.subagentId == child.id } }
     val headerCount = (if (snapshot.hasOlderEntries) 1 else 0) + (if (activeChildren.isNotEmpty()) 1 else 0) + activeChildren.size
-    val rootApprovals = snapshot.approvals.filter { it.subagentId == null }
+    val rootApprovals = snapshot.approvals.filter { it.subagentId == null }.associateBy { it.id }
+    val activeThinking = model.state.live && snapshot.isBusy && !snapshot.waitingForUser(model.state.elicitations) &&
+        snapshot.activityPhase != "paused_tool"
+    val approvalOffsets = snapshot.entries.indices.filter { snapshot.entryMeta.getOrNull(it)?.callId?.let(rootApprovals::containsKey) == true }
+    fun entryPosition(offset: Int) = headerCount + offset + approvalOffsets.count { it < offset }
+    val fallbackStart = headerCount + snapshot.entries.size + approvalOffsets.size
     val linkedApprovalIds = snapshot.entryMeta.mapNotNull { it?.callId }.toSet()
     val linkedQuestionIds = snapshot.entryMeta.mapNotNull { it?.elicitationId }.toSet()
     val fallbackApprovals = snapshot.approvals.filter { it.subagentId != null || it.id !in linkedApprovalIds }
     val fallbackQuestions = model.state.elicitations.filter { it.id !in linkedQuestionIds }
-    val firstApproval = snapshot.approvals.firstOrNull()
-    val firstQuestion = model.state.elicitations.firstOrNull()
+    val hasEditReview = model.state.live && model.state.editReview != null
+    val bottomIndex = fallbackStart + fallbackApprovals.size + fallbackQuestions.size +
+        (if (hasEditReview) 1 else 0) + (if (model.state.queuedMessages.isNotEmpty()) 1 else 0)
+    val firstApproval = snapshot.approvals.firstOrNull()?.takeIf { model.state.live }
+    val firstQuestion = model.state.elicitations.firstOrNull()?.takeIf { model.state.live }
     val reviewTargetIndex = when {
-        firstApproval != null -> snapshot.entryMeta.indexOfFirst { it?.callId == firstApproval.id }
-            .takeIf { it >= 0 }?.let { headerCount + it }
+        firstApproval != null -> snapshot.entryMeta.indexOfFirst { firstApproval.subagentId == null && it?.callId == firstApproval.id }
+            .takeIf { it >= 0 }?.let { entryPosition(it) + 1 }
             ?: fallbackApprovals.indexOfFirst { it.id == firstApproval.id }.takeIf { it >= 0 }
-                ?.let { headerCount + snapshot.entries.size + it }
+                ?.let { fallbackStart + it }
         firstQuestion != null -> snapshot.entryMeta.indexOfFirst { it?.elicitationId == firstQuestion.id }
-            .takeIf { it >= 0 }?.let { headerCount + it }
+            .takeIf { it >= 0 }?.let { entryPosition(it) }
             ?: fallbackQuestions.indexOfFirst { it.id == firstQuestion.id }.takeIf { it >= 0 }
-                ?.let { headerCount + snapshot.entries.size + fallbackApprovals.size + it }
+                ?.let { fallbackStart + fallbackApprovals.size + it }
         else -> null
     }
     fun jumpToMatch(index: Int) {
         val absolute = matches.getOrNull(index) ?: return
         chosenMatch = absolute
         following = false
-        scrollScope.launch { list.scrollToItem(headerCount + absolute - snapshot.entryStartIndex) }
+        scrollScope.launch { list.scrollToItem(entryPosition(absolute - snapshot.entryStartIndex)) }
     }
     LaunchedEffect(list) {
         snapshotFlow { list.isScrollInProgress to list.canScrollForward }.collect { (scrolling, canScroll) ->
@@ -662,19 +734,21 @@ private fun Messages(snapshot: ThreadSnapshot, model: ZedLinkViewModel, modifier
         }
     }
     LaunchedEffect(snapshot.totalEntries, following) { if (following) lastReadTotal = snapshot.totalEntries }
-    LaunchedEffect(snapshot.entries, following) {
-        if (following && snapshot.entries.isNotEmpty()) list.scrollToItem(maxOf(0, list.layoutInfo.totalItemsCount - 1))
+    LaunchedEffect(snapshot.threadId, snapshot.entries.lastOrNull(), bottomIndex, following) {
+        if (following) list.scrollToItem(bottomIndex)
     }
     Column(modifier.fillMaxWidth()) {
-    Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-        TextButton(onClick = { searchOpen = !searchOpen; if (!searchOpen) { searchQuery = ""; chosenMatch = -1 } }) {
-            Text(if (searchOpen) "Close search" else "Search conversation")
-        }
-        if (searchOpen) Text("Loaded entries only", color = Muted, fontSize = 11.sp)
-    }
     if (searchOpen) {
-        OutlinedTextField(searchQuery, { searchQuery = it; chosenMatch = -1 }, modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp),
-            label = { Text("Find in loaded conversation") }, singleLine = true)
+        val searchFocus = remember { FocusRequester() }
+        LaunchedEffect(Unit) { searchFocus.requestFocus() }
+        OutlinedTextField(searchQuery, { searchQuery = it; chosenMatch = -1 },
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp).focusRequester(searchFocus),
+            label = { Text("Find in loaded conversation") }, singleLine = true,
+            trailingIcon = {
+                IconButton(onClick = { searchQuery = ""; chosenMatch = -1; closeSearch() }) {
+                    Icon(Icons.Default.Close, "Close search")
+                }
+            })
         if (searchQuery.isNotBlank()) Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
             val selected = matches.indexOf(chosenMatch)
             Text(if (matches.isEmpty()) "No matches in loaded entries" else "${if (selected < 0) 0 else selected + 1} of ${matches.size}",
@@ -683,7 +757,7 @@ private fun Messages(snapshot: ThreadSnapshot, model: ZedLinkViewModel, modifier
             TextButton(onClick = { jumpToMatch(if (selected < 0 || selected == matches.lastIndex) 0 else selected + 1) }, enabled = matches.isNotEmpty()) { Text("Next") }
         }
     }
-    LazyColumn(Modifier.fillMaxWidth().weight(1f), state = list, contentPadding = PaddingValues(bottom = 10.dp)) {
+    LazyColumn(Modifier.fillMaxWidth().weight(1f).testTag("chat-transcript"), state = list, contentPadding = PaddingValues(bottom = 10.dp)) {
         if (snapshot.hasOlderEntries) item {
             TextButton(onClick = model::loadEarlierHistory, shape = androidx.compose.ui.graphics.RectangleShape) {
                 Text("LOAD EARLIER CONVERSATION · ${snapshot.entryStartIndex} REMAINING", color = Muted)
@@ -705,26 +779,46 @@ private fun Messages(snapshot: ThreadSnapshot, model: ZedLinkViewModel, modifier
             }
             HorizontalDivider(color = Line)
         }
-        itemsIndexed(snapshot.entries, key = { index, _ -> snapshot.entryStartIndex + index }) { index, markdown ->
+        snapshot.entries.forEachIndexed { index, markdown ->
             val absoluteIndex = snapshot.entryStartIndex + index
             val meta = snapshot.entryMeta.getOrNull(index)
-            val question = model.state.elicitations.firstOrNull { it.id == meta?.elicitationId }
-            if (question == null) Message(NativeEntry.parse(markdown), snapshot.isBusy && index == snapshot.entries.lastIndex)
-            question?.let { ElicitationCard(it, model) }
-            rootApprovals.firstOrNull { it.id == meta?.callId }?.let { ApprovalCard(it, model::respondApproval) }
-            snapshot.rewindPoints.firstOrNull { it.entryIndex == absoluteIndex }?.let { point ->
-                if (!snapshot.isBusy && "thread.rewind" in model.state.capabilities) {
-                    TextButton(onClick = { rewindPoint = point }) { Text("REWIND CONVERSATION HERE", color = Warning) }
+            item(key = absoluteIndex) {
+                val question = model.state.elicitations.firstOrNull { it.id == meta?.elicitationId }
+                if (question != null) ElicitationCard(question, model)
+                else Message(NativeEntry.parse(markdown), activeThinking && index == snapshot.entries.lastIndex)
+                snapshot.rewindPoints.firstOrNull { it.entryIndex == absoluteIndex }?.let { point ->
+                    if (!snapshot.isBusy && "thread.rewind" in model.state.capabilities) {
+                        TextButton(onClick = { rewindPoint = point }) { Text("REWIND CONVERSATION HERE", color = Warning) }
+                    }
                 }
             }
+            meta?.callId?.let(rootApprovals::get)?.let { approval ->
+                item(key = "linked-approval:$absoluteIndex:${approval.id}") { ApprovalCard(approval, model) }
+            }
         }
-        items(fallbackApprovals, key = { "approval:${it.subagentId}:${it.turnId}:${it.id}" }) { ApprovalCard(it, model::respondApproval) }
+        items(fallbackApprovals, key = { "approval:${it.subagentId}:${it.turnId}:${it.id}" }) { ApprovalCard(it, model) }
         items(fallbackQuestions, key = { "elicitation:${it.id}" }) { ElicitationCard(it, model) }
-        model.state.editReview?.let { review -> item("edit-review") { EditReviewCard(review, model) } }
+        if (hasEditReview) model.state.editReview?.let { review ->
+            item("edit-review") {
+                if ("changes.snapshot" in model.state.capabilities) {
+                    TextButton(onClick = openChanges, modifier = Modifier.fillMaxWidth()) {
+                        Text("Review edits · ${review.summary}", modifier = Modifier.weight(1f))
+                        Icon(Icons.Default.ChevronRight, null)
+                    }
+                } else EditReviewCard(review, model)
+            }
+        }
         if (model.state.queuedMessages.isNotEmpty()) item("queue") { QueueCard(model.state.queuedMessages, model) }
+        item("transcript-bottom") { Spacer(Modifier.height(1.dp)) }
     }
-    if (reviewTargetIndex != null && list.layoutInfo.visibleItemsInfo.none { it.index == reviewTargetIndex }) {
-        TextButton(onClick = { scrollScope.launch { list.animateScrollToItem(reviewTargetIndex) } }, modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp)) {
+    AnimatedVisibility(reviewTargetIndex != null && list.layoutInfo.visibleItemsInfo.none { it.index == reviewTargetIndex },
+        enter = fadeIn(), exit = fadeOut()) {
+        TextButton(onClick = {
+            reviewTargetIndex?.let { index ->
+                following = false
+                scrollScope.launch { list.scrollToItem(index) }
+            }
+        }, modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp)) {
             Icon(Icons.Default.Warning, contentDescription = null)
             Spacer(Modifier.width(8.dp))
             Text("Review pending action")
@@ -802,12 +896,13 @@ private fun ElicitationCard(item: NativeElicitation, model: ZedLinkViewModel) {
 
 @Composable
 private fun EditReviewCard(review: NativeEditReview, model: ZedLinkViewModel) {
+    val enabled = model.state.live && review.matches(model.state.snapshot) && "thread.edit_review.respond" in model.state.capabilities
     Column(Modifier.fillMaxWidth().background(Surface).border(1.dp, Line).padding(14.dp)) {
         Text("REVIEW AGENT EDITS", style = monoLabel())
-        Text("${review.changedFiles} files · +${review.linesAdded} −${review.linesRemoved}", color = Muted)
+        Text(review.summary, color = Muted)
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-            TextButton(onClick = { model.resolveEditReview("reject_all") }) { Text("REJECT ALL") }
-            Button(onClick = { model.resolveEditReview("keep_all") }, shape = androidx.compose.ui.graphics.RectangleShape) { Text("KEEP ALL") }
+            TextButton(enabled = enabled, onClick = { model.resolveEditReview(review, "reject_all") }) { Text("REJECT ALL") }
+            Button(enabled = enabled, onClick = { model.resolveEditReview(review, "keep_all") }, shape = androidx.compose.ui.graphics.RectangleShape) { Text("KEEP ALL") }
         }
     }
 }
@@ -846,14 +941,14 @@ private fun ActivityPanel(snapshot: ThreadSnapshot) {
 }
 
 @Composable
-private fun Message(entry: NativeEntry, thinkingLive: Boolean = false) {
+internal fun Message(entry: NativeEntry, thinkingLive: Boolean = false) {
     var reasoningExpanded by remember(entry.reasoning, thinkingLive) { mutableStateOf(thinkingLive) }
     when (entry.kind) {
         EntryKind.TOOL -> ToolCard(entry)
         EntryKind.USER -> Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
             Spacer(Modifier.width(42.dp))
             Column(Modifier.weight(1f).wrapContentWidth(Alignment.End).widthIn(max = 760.dp)
-                .background(Raised).padding(horizontal = 14.dp, vertical = 11.dp)) {
+                .background(Raised, RoundedCornerShape(16.dp)).padding(horizontal = 14.dp, vertical = 11.dp)) {
                 Text(entry.label.uppercase(), color = Subtle, fontSize = 10.sp, fontFamily = FontFamily.Monospace,
                     fontWeight = FontWeight.SemiBold)
                 SelectionContainer { MarkdownLikeText(entry.body) }
@@ -871,6 +966,16 @@ private fun Message(entry: NativeEntry, thinkingLive: Boolean = false) {
                 }
             }
             SelectionContainer { MarkdownLikeText(entry.body) }
+            if (entry.kind == EntryKind.ASSISTANT && entry.body.isNotEmpty()) {
+                val clipboard = LocalClipboardManager.current
+                var copied by remember { mutableStateOf(false) }
+                LaunchedEffect(copied) { if (copied) { delay(2000); copied = false } }
+                TextButton(onClick = { clipboard.setText(AnnotatedString(entry.body)); copied = true }) {
+                    Icon(if (copied) Icons.Default.Check else Icons.Default.ContentCopy, null, Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text(if (copied) "Copied" else "Copy reply")
+                }
+            }
         }
     }
     Rule(14.dp)
@@ -878,13 +983,30 @@ private fun Message(entry: NativeEntry, thinkingLive: Boolean = false) {
 
 @Composable
 private fun ToolCard(entry: NativeEntry) {
-    var expanded by remember { mutableStateOf(false) }
-    Column(Modifier.fillMaxWidth().padding(12.dp).border(1.dp, Line).background(Surface)) {
-        Text("ZED TOOL", color = Subtle, fontSize = 10.sp, fontFamily = FontFamily.Monospace, modifier = Modifier.padding(12.dp, 10.dp, 12.dp, 0.dp))
-        Text(entry.toolName ?: "Native tool", fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp))
-        Text(entry.toolStatus ?: "Native status", color = Green, fontFamily = FontFamily.Monospace, fontSize = 11.sp, modifier = Modifier.padding(horizontal = 12.dp))
-        TextButton(onClick = { expanded = !expanded }, shape = androidx.compose.ui.graphics.RectangleShape) { Text(if (expanded) "HIDE OUTPUT" else "SHOW OUTPUT", color = Ink) }
-        if (expanded) SelectionContainer { MarkdownLikeText(entry.body, Modifier.padding(12.dp)) }
+    var expanded by rememberSaveable { mutableStateOf(false) }
+    val (icon, tint) = when (entry.toolStatus) {
+        "Completed" -> Icons.Default.CheckCircle to Green
+        "In Progress", "InProgress" -> Icons.Default.PlayArrow to Blue
+        "Pending" -> Icons.Default.Schedule to Muted
+        "Waiting for confirmation" -> Icons.Default.PanTool to Warning
+        "Paused" -> Icons.Default.Pause to Warning
+        "Failed" -> Icons.Default.ErrorOutline to MaterialTheme.colorScheme.error
+        "Rejected", "Canceled" -> Icons.Default.Block to Muted
+        else -> Icons.Default.Build to Muted
+    }
+    Column(Modifier.fillMaxWidth().padding(horizontal = 14.dp)) {
+        Row(Modifier.fillMaxWidth().heightIn(min = 48.dp)
+            .clickable(role = Role.Button, onClickLabel = if (expanded) "Hide output" else "Show output") { expanded = !expanded }
+            .semantics { stateDescription = if (expanded) "Expanded" else "Collapsed" },
+            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Icon(icon, null, Modifier.size(18.dp), tint = tint)
+            Column(Modifier.weight(1f)) {
+                Text(entry.toolName ?: "Native tool", fontWeight = FontWeight.Medium)
+                Text(entry.toolStatus ?: "Status unavailable", color = tint, fontSize = 12.sp)
+            }
+            Icon(if (expanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore, null, tint = Muted)
+        }
+        if (expanded) SelectionContainer { MarkdownLikeText(entry.body, Modifier.padding(vertical = 8.dp)) }
     }
 }
 
@@ -894,7 +1016,7 @@ private fun MarkdownLikeText(text: String, modifier: Modifier = Modifier) {
 }
 
 @Composable
-private fun ApprovalCard(approval: NativeApproval, respond: (NativeApproval, NativeApprovalDecision) -> Unit) {
+private fun ApprovalCard(approval: NativeApproval, model: ZedLinkViewModel) {
     Column(Modifier.fillMaxWidth().background(Surface).border(1.dp, Warning).padding(14.dp)) {
         Text(if (approval.authorizationKind == "action_choice") "CHOOSE AN ACTION" else "PERMISSION REQUESTED",
             color = Warning, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
@@ -905,8 +1027,9 @@ private fun ApprovalCard(approval: NativeApproval, respond: (NativeApproval, Nat
             Text("Update patched Zed to resolve this request remotely.", color = Warning, fontSize = 11.sp, modifier = Modifier.padding(top = 8.dp))
         } else approval.decisions.forEach { decision ->
             Button(
-                onClick = { respond(approval, decision) },
-                enabled = !approval.detailsTruncated || (decision.isRejecting && approval.authorizationKind != "action_choice"),
+                onClick = { model.respondApproval(approval, decision) },
+                enabled = model.state.live && "approval.respond" in model.state.capabilities &&
+                    (!approval.detailsTruncated || (decision.isRejecting && approval.authorizationKind != "action_choice")),
                 shape = androidx.compose.ui.graphics.RectangleShape,
                 modifier = Modifier.fillMaxWidth().padding(top = 7.dp),
             ) { Text(decision.displayLabel) }
@@ -1006,7 +1129,7 @@ private fun Composer(state: AppState, model: ZedLinkViewModel, commands: () -> U
 
 @Composable
 private fun ComposerDraftField(state: AppState, model: ZedLinkViewModel, modifier: Modifier, submit: () -> Unit) {
-    BasicTextField(state.draft, model::setDraft, modifier, textStyle = TextStyle(color = Ink, fontSize = 16.sp),
+    BasicTextField(state.draft, model::setDraft, modifier.testTag("prompt-field"), textStyle = TextStyle(color = Ink, fontSize = 16.sp),
         cursorBrush = SolidColor(Ink), keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
         keyboardActions = KeyboardActions(onSend = { submit() }),
         decorationBox = { inner -> Box { if (state.draft.isEmpty()) Text("Message Zed Agent…", color = Subtle); inner() } })
@@ -1302,7 +1425,7 @@ private fun SubagentReader(childId: String, model: ZedLinkViewModel, dismiss: ()
                     itemsIndexed(child.entries, key = { index, _ -> child.entryStartIndex + index }) { index, markdown ->
                         Message(NativeEntry.parse(markdown), child.isActive && index == child.entries.lastIndex)
                     }
-                    items(model.state.snapshot?.approvals?.filter { it.subagentId == childId }.orEmpty(), key = { "approval:${it.subagentId}:${it.turnId}:${it.id}" }) { ApprovalCard(it, model::respondApproval) }
+                    items(model.state.snapshot?.approvals?.filter { it.subagentId == childId }.orEmpty(), key = { "approval:${it.subagentId}:${it.turnId}:${it.id}" }) { ApprovalCard(it, model) }
                     if (child.entries.isEmpty()) item("waiting") { Text("Waiting for the first activity…", color = Muted, modifier = Modifier.padding(16.dp)) }
                 }
                 if (!following) TextButton(onClick = { following = true }, modifier = Modifier.fillMaxWidth()) { Text("Latest ↓") }

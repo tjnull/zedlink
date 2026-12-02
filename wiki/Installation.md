@@ -2,18 +2,20 @@
 
 [← Wiki home](README.md)
 
-This guide installs the Linux host components: the maintained patched Zed build, the local gateway, and Zed tasks. Pairing comes later.
+This guide installs the Linux host components: patched Zed **1.31.0** (upstream `d62d34e7670e83f6972ce583a54530bab66e8d9e`), the local gateway, and Zed tasks. Pairing comes later.
 
 ## Requirements
 
 - A Linux workstation supported by Zed.
-- Git, Python 3, Rust, and Cargo.
-- The [Zed Linux build dependencies](https://github.com/zed-industries/zed/blob/c66312b200d113694fca08c1d468669028a09a0e/docs/src/development/linux.md).
+- Git, Python 3, Cargo, and the already installed Rust **1.100.0** toolchain pinned by Zed 1.31.0. Setup checks for this toolchain and does not download it automatically.
+- The [Zed Linux build dependencies](https://github.com/zed-industries/zed/blob/d62d34e7670e83f6972ce583a54530bab66e8d9e/docs/src/development/linux.md).
 - A model already working in desktop Zed.
 - A private route that can carry trusted HTTPS. Tailscale with MagicDNS is the recommended first setup.
 - Enough disk space for a Zed source checkout and build artifacts.
 
 The first Zed build can take a while. ZedLink does not download model weights or copy model credentials.
+
+Zed 1.31.0 was compiled locally on Linux with Rust 1.100.0. Real-Zed fixtures passed native streaming, duplicate-send protection, replay, cancellation, tool denial/approval, and paired localhost HTTPS/ACP checks. Physical-phone and actual configured-model tests have not been repeated for this version.
 
 ## 1. Clone the repository
 
@@ -95,6 +97,8 @@ Pull the repository, then rerun guided setup:
 git pull --ff-only
 bash tools/setup_zed_ide.sh --yes
 ```
+
+The installer requires the pinned upstream revision or a fork containing it. It refuses an older checkout rather than overwriting local changes. An existing fork needs the upstream release merged and its ZedLink patch checked before building; a fresh checkout uses the pin automatically. A version upgrade still requires native-thread compatibility tests; a successful compile alone does not establish phone compatibility.
 
 Finish active Agent work before restarting patched Zed. Restart the gateway after a web or gateway change. Rebuild and reinstall native mobile apps separately; a gateway update cannot update an APK or iOS app.
 

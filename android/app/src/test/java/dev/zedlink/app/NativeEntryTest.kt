@@ -25,6 +25,12 @@ class NativeEntryTest {
         assertTrue(entry.body.isEmpty())
     }
 
+    @Test fun toolOutputCannotSupplyAMissingStatus() {
+        val entry = NativeEntry.parse("**Tool Call: Read**\n\nStatus: Completed")
+        assertEquals(null, entry.toolStatus)
+        assertTrue(entry.body.contains("Status: Completed"))
+    }
+
     @Test fun readsToolMetadata() {
         val entry = NativeEntry.parse("**Tool Call: Run tests**\nStatus: InProgress\n\nTerminal:\n```\ncargo test\n```")
         assertEquals(EntryKind.TOOL, entry.kind)

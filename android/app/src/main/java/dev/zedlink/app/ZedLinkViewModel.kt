@@ -146,6 +146,23 @@ class ZedLinkViewModel(application: Application) : AndroidViewModel(application)
     private var directoryRequest = 0
     private var previewRequest = 0
     private var client: GatewayClient? = null
+    suspend fun renderMermaid(source: String): ByteArray? {
+        if (!state.live || source.toByteArray(Charsets.UTF_8).size > 8 * 1024) return null
+        val activeClient = client ?: return null
+        val scope = listOf(state.profile?.gatewayId, state.targetId, state.instanceId, state.epoch, state.selectedThreadId)
+        val result = runCatching { activeClient.rpc("diagram.render", JSONObject().put("source", source)) }.getOrNull() ?: return null
+        if (activeClient !== client || scope != listOf(state.profile?.gatewayId, state.targetId, state.instanceId, state.epoch, state.selectedThreadId)) return null
+        if (result.optString("mime_type") != "image/png") return null
+        val encoded = result.optString("png_base64")
+        if (encoded.length > 960_000) return null
+        val bytes = runCatching { android.util.Base64.decode(encoded, android.util.Base64.DEFAULT) }.getOrNull() ?: return null
+        if (bytes.size !in 24..(700 * 1024) || !bytes.copyOfRange(0, 8).contentEquals(
+                byteArrayOf(0x89.toByte(), 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a))) return null
+        fun dimension(offset: Int): Long = (0..3).fold(0L) { value, index ->
+            (value shl 8) or (bytes[offset + index].toLong() and 0xff)
+        }
+        return bytes.takeIf { dimension(16) in 1L..1200L && dimension(20) in 1L..800L }
+    }
     private var pollJob: Job? = null
     private var connectionJob: Job? = null
     private var connectionGeneration = 0L
@@ -729,7 +746,8 @@ class ZedLinkViewModel(application: Application) : AndroidViewModel(application)
             val id = row.optString("thread_id"); if (id.isBlank()) null else NativeThread(
                 id, row.optString("title", "Untitled Agent thread"), row.optString("status", "Unknown"), row.optIntOrNull("current_turn_id"),
                 row.optJSONObject("agent")?.optString("name")?.takeIf { it.isNotBlank() } ?: "Zed Agent",
-                row.optJSONObject("retry_status") != null, row.optBoolean("had_error") || row.optJSONObject("agent_error") != null)
+                row.optJSONObject("retry_status") != null, row.optBoolean("had_error") || row.optJSONObject("agent_error") != null,
+                isExternalAcp = row.optJSONObject("agent")?.optString("kind") == "external_acp")
         }.map { thread ->
             if (scope != listOf(connectionGeneration, state.profile?.gatewayId, state.targetId, state.instanceId, state.epoch)) return
             if (state.selectedThreadId != null) thread else {
@@ -836,7 +854,8 @@ class ZedLinkViewModel(application: Application) : AndroidViewModel(application)
                 else child
                 childHistory[child.id] = ChildHistory(childScope(), merged.entryStartIndex, merged.entryStartIndex + merged.entries.size, merged.entries)
                 merged
-            }, agentError = NativeAgentError.decode(result), entryMeta = mergedMeta))
+            }, agentError = NativeAgentError.decode(result), entryMeta = mergedMeta,
+            activityPhase = result.optJSONObject("activity")?.optString("phase")))
         lastChildSnapshot = System.currentTimeMillis()
         approvalNotifications.update(state)
         approvalNotifications.notifyCompaction(state, id, state.snapshot?.currentTurnId,
@@ -892,10 +911,14 @@ class ZedLinkViewModel(application: Application) : AndroidViewModel(application)
                 NativeQueueEntry(row.optInt("index"), row.optString("preview", "Attachment"), row.optBoolean("steer"))
             }
         }
-        if ("thread.edit_review" in state.capabilities) {
+        if ("thread.edit_review" in state.capabilities && state.threads.firstOrNull { it.id == id }?.isExternalAcp != true) {
+            val snapshot = state.snapshot?.takeIf { it.threadId == id }
             val result = activeClient.rpc("thread.edit_review", JSONObject(base.toString()))
             if (!current()) return
-            if (result.optBoolean("pending")) review = NativeEditReview(result.optInt("changed_files"), result.optInt("lines_added"), result.optInt("lines_removed"))
+            if (snapshot != null && result.optBoolean("pending")) {
+                review = NativeEditReview(result.optInt("changed_files"), result.optInt("lines_added"),
+                    result.optInt("lines_removed"), id, snapshot.instanceId, snapshot.epoch, snapshot.lastSequence)
+            }
         }
         if ("thread.settings" in state.capabilities) {
             val result = activeClient.rpc("thread.settings", JSONObject(base.toString()))
@@ -944,10 +967,15 @@ class ZedLinkViewModel(application: Application) : AndroidViewModel(application)
         catch (error: Exception) { state = state.copy(issue = error.message.orEmpty()) }
     }
 
-    fun resolveEditReview(action: String) = viewModelScope.launch {
-        val threadId = state.selectedThreadId ?: return@launch
-        try { client?.rpc("thread.edit_review.respond", JSONObject().put("instance_id", state.instanceId).put("epoch", state.epoch).put("thread_id", threadId).put("action", action).put("expected_last_sequence", state.snapshot?.lastSequence ?: 0)); loadAuxiliaryState(threadId) }
-        catch (error: Exception) { state = state.copy(issue = error.message.orEmpty()) }
+    fun resolveEditReview(review: NativeEditReview, action: String) = viewModelScope.launch {
+        if (!state.live || "thread.edit_review.respond" !in state.capabilities || review != state.editReview ||
+            review.threadId != state.selectedThreadId || !review.matches(state.snapshot)) return@launch
+        try {
+            client?.rpc("thread.edit_review.respond", JSONObject().put("instance_id", review.instanceId)
+                .put("epoch", review.epoch).put("thread_id", review.threadId).put("action", action)
+                .put("expected_last_sequence", review.sequence))
+            if (review.threadId == state.selectedThreadId) loadAuxiliaryState(review.threadId)
+        } catch (error: Exception) { if (review.threadId == state.selectedThreadId) state = state.copy(issue = error.message.orEmpty()) }
     }
 
     fun rewind(point: NativeRewindPoint) = viewModelScope.launch {
@@ -1020,7 +1048,7 @@ class ZedLinkViewModel(application: Application) : AndroidViewModel(application)
         finally { state = state.copy(updatingModel = false) }
     }
 
-    fun loadProjectContext() = viewModelScope.launch {
+    fun loadProjectContext(openDiff: Boolean = false) = viewModelScope.launch {
         val threadId = state.selectedThreadId ?: return@launch
         val scope = listOf(state.profile?.gatewayId, state.targetId, state.instanceId, state.epoch, threadId)
         fun current() = scope == listOf(state.profile?.gatewayId, state.targetId, state.instanceId, state.epoch, state.selectedThreadId)
@@ -1076,6 +1104,7 @@ class ZedLinkViewModel(application: Application) : AndroidViewModel(application)
                 previewTruncated = if (staleDiff) false else state.previewTruncated,
                 terminalSnapshot = state.terminalSnapshot?.takeIf { snapshot -> terminals.any { it.id == snapshot.terminal.id } },
                 configuredTasks = configuredTasks, debuggerCatalog = debuggerCatalog, debuggerSessions = debuggerSessions)
+            if (openDiff && revision != null && entries.isNotEmpty()) loadDiff()
             if (state.terminalSnapshot == null) {
                 val remembered = preferences.getString(terminalRecoveryKey(), null)
                 terminals.firstOrNull { it.id == remembered }?.let { loadTerminal(it) }

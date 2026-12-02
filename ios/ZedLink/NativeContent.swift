@@ -38,8 +38,8 @@ struct NativeEntryPresentation: Identifiable, Equatable {
                 toolName = firstLine
                     .replacingOccurrences(of: "**Tool Call: ", with: "")
                     .replacingOccurrences(of: "**", with: "")
-                let statusLine = cleaned.split(separator: "\n").first { $0.hasPrefix("Status: ") }
-                toolStatus = statusLine.map { String($0.dropFirst("Status: ".count)) }
+                let statusLine = cleaned.split(separator: "\n", maxSplits: 2, omittingEmptySubsequences: false).dropFirst().first
+                toolStatus = statusLine.flatMap { $0.hasPrefix("Status: ") ? String($0.dropFirst("Status: ".count)) : nil }
                 label = "Zed tool"
                 body = cleaned
             } else {

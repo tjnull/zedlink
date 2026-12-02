@@ -211,7 +211,9 @@ struct SessionModelControls: View {
         NavigationStack {
             Form {
                 SessionIssueBanner()
-                if let settings = session.threadSettings {
+                if let thread = session.threads.first(where: { $0.id == session.selectedThreadID }), thread.isExternalACP {
+                    Text("\(thread.agentName) manages its model and configuration in desktop Zed.")
+                } else if let settings = session.threadSettings {
                     if !settings.profiles.isEmpty {
                         Section("Agent profile") {
                             ForEach(settings.profiles) { profile in

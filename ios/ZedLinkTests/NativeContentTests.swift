@@ -167,6 +167,12 @@ final class NativeContentTests: XCTestCase {
         XCTAssertTrue(entry.body.isEmpty)
     }
 
+    func testToolOutputCannotSupplyAMissingStatus() {
+        let entry = NativeEntryPresentation("**Tool Call: Read**\n\nStatus: Completed", index: 0)
+        XCTAssertNil(entry.toolStatus)
+        XCTAssertTrue(entry.body.contains("Status: Completed"))
+    }
+
     func testToolMetadataUsesNativeProjection() {
         let entry = NativeEntryPresentation("""
         **Tool Call: Run tests**

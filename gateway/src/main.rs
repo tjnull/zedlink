@@ -1,9 +1,11 @@
+mod agent_artwork;
+
 use anyhow::{Context, Result, bail};
 use axum::{
     Json, Router,
     body::{Body, Bytes},
     extract::{
-        DefaultBodyLimit, Query, State, WebSocketUpgrade,
+        DefaultBodyLimit, Path as AxumPath, Query, State, WebSocketUpgrade,
         ws::{Message, WebSocket},
     },
     http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header},
@@ -11,7 +13,10 @@ use axum::{
     routing::{get, post},
 };
 use axum_server::tls_rustls::RustlsConfig;
-use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use base64::{
+    Engine as _,
+    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+};
 use futures_util::SinkExt;
 use isahc::{
     HttpClient,
@@ -51,6 +56,8 @@ const MAX_PROBE_RESPONSE: u64 = 4 * 1024 * 1024;
 const PAIR_TTL: Duration = Duration::from_secs(300);
 const MAX_DEVICES: usize = 32;
 const MAX_WEBSOCKETS: usize = 64;
+const MAX_DIAGRAM_SOURCE: usize = 8 * 1024;
+const MAX_DIAGRAM_PNG: usize = 700 * 1024;
 const EVENT_POLL: Duration = Duration::from_secs(1);
 const NOTIFICATION_POLL: Duration = Duration::from_secs(2);
 const PUSH_TIMEOUT: Duration = Duration::from_secs(12);
@@ -67,6 +74,7 @@ struct Inner {
     pairing_updates: broadcast::Sender<PairingUpdate>,
     probe_limit: Arc<Semaphore>,
     websocket_limit: Arc<Semaphore>,
+    diagram_limit: Arc<Semaphore>,
     shutdown: Arc<Notify>,
     push_client: IsahcWebPushClient,
     apns: Option<ApnsProvider>,
@@ -287,6 +295,7 @@ fn application(state: Gateway) -> Router {
         .route("/manifest.webmanifest", get(browser_manifest))
         .route("/service-worker.js", get(browser_service_worker))
         .route("/fonts/terminal-icons.woff2", get(browser_terminal_font))
+        .route("/icons/agents/{file}", get(browser_agent_artwork))
         .route("/icons/icon-192.png", get(browser_icon_192))
         .route("/icons/icon-512.png", get(browser_icon_512))
         .route("/v1/gateway", get(info))
@@ -606,6 +615,18 @@ async fn browser_terminal_font() -> Response {
     )
 }
 
+async fn browser_agent_artwork(AxumPath(file): AxumPath<String>) -> Response {
+    let Some(bytes) = agent_artwork::get(&file) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let mut response = static_bytes("image/svg+xml", bytes);
+    response.headers_mut().insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("default-src 'none'; sandbox"),
+    );
+    response
+}
+
 async fn browser_icon_192() -> Response {
     static_bytes("image/png", include_bytes!("../web/icons/icon-192.png"))
 }
@@ -853,6 +874,7 @@ impl Gateway {
             pairing_updates,
             probe_limit: Arc::new(Semaphore::new(16)),
             websocket_limit: Arc::new(Semaphore::new(MAX_WEBSOCKETS)),
+            diagram_limit: Arc::new(Semaphore::new(2)),
             shutdown: Arc::new(Notify::new()),
             push_client: IsahcWebPushClient::new().context("Web Push client unavailable")?,
             apns: ApnsProvider::from_environment()?,
@@ -1913,6 +1935,7 @@ async fn rpc(State(state): State<Gateway>, headers: HeaderMap, body: Bytes) -> i
         method.as_str(),
         "instance.list"
             | "session.resume"
+            | "diagram.render"
             | "instance.info"
             | "thread.list"
             | "thread.create"
@@ -1993,6 +2016,54 @@ async fn rpc(State(state): State<Gateway>, headers: HeaderMap, body: Bytes) -> i
     }
     if let Some(object) = request.as_object_mut() {
         object.remove("target_id");
+    }
+    if method == "diagram.render" {
+        if state.target(target_id.as_deref()).is_err() {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({"error":"UNKNOWN_TARGET"})),
+            );
+        }
+        let source = request["params"]["source"].as_str().unwrap_or("");
+        if source.is_empty() || source.len() > MAX_DIAGRAM_SOURCE {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error":"INVALID_DIAGRAM"})),
+            );
+        }
+        let Ok(permit) = state.0.diagram_limit.clone().try_acquire_owned() else {
+            return (
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(json!({"error":"RENDER_BUSY"})),
+            );
+        };
+        let source = source.to_owned();
+        // Rendering can be expensive. Keep it off the async gateway workers and
+        // bound the raster size and response before returning anything to a client.
+        let rendered = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            render_mermaid_png(&source)
+        })
+        .await;
+        let Ok(Some(png)) = rendered else {
+            return (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(json!({"error":"INVALID_DIAGRAM"})),
+            );
+        };
+        if png.len() > MAX_DIAGRAM_PNG {
+            return (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                Json(json!({"error":"DIAGRAM_TOO_LARGE"})),
+            );
+        }
+        return (
+            StatusCode::OK,
+            Json(json!({
+                "version": 1, "request_id": original_request_id,
+                "result": {"mime_type":"image/png", "png_base64": STANDARD.encode(png)}
+            })),
+        );
     }
     if method == "instance.list" {
         let result = state.instance_list().await;
@@ -2203,6 +2274,50 @@ async fn rpc(State(state): State<Gateway>, headers: HeaderMap, body: Bytes) -> i
         ),
     }
 }
+
+fn render_mermaid_png(source: &str) -> Option<Vec<u8>> {
+    use merman::svg::{HeadlessRenderer, SvgPipeline};
+    use resvg::{tiny_skia, usvg};
+    if source.is_empty() || source.len() > MAX_DIAGRAM_SOURCE {
+        return None;
+    }
+    let svg = HeadlessRenderer::new()
+        .with_strict_parsing()
+        .with_vendored_text_measurer()
+        .render_svg_with_pipeline_sync(source, &SvgPipeline::resvg_safe())
+        .ok()
+        .flatten()?;
+    if svg.len() > 4 * 1024 * 1024 {
+        return None;
+    }
+    let mut fonts = usvg::fontdb::Database::new();
+    fonts.load_system_fonts();
+    let options = usvg::Options {
+        fontdb: Arc::new(fonts),
+        // Mermaid text is client supplied. Never let SVG hrefs read host files.
+        image_href_resolver: usvg::ImageHrefResolver {
+            resolve_data: usvg::ImageHrefResolver::default_data_resolver(),
+            resolve_string: Box::new(|_, _| None),
+        },
+        ..Default::default()
+    };
+    let tree = usvg::Tree::from_str(&svg, &options).ok()?;
+    let size = tree.size();
+    let scale = (1200.0 / size.width()).min(800.0 / size.height()).min(2.0);
+    if !scale.is_finite() || scale <= 0.0 {
+        return None;
+    }
+    let width = (size.width() * scale).ceil().max(1.0) as u32;
+    let height = (size.height() * scale).ceil().max(1.0) as u32;
+    let mut pixmap = tiny_skia::Pixmap::new(width, height)?;
+    pixmap.fill(tiny_skia::Color::WHITE);
+    resvg::render(
+        &tree,
+        tiny_skia::Transform::from_scale(scale, scale),
+        &mut pixmap.as_mut(),
+    );
+    pixmap.encode_png().ok()
+}
 async fn events(
     State(state): State<Gateway>,
     headers: HeaderMap,
@@ -2340,6 +2455,24 @@ async fn event_stream(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn renders_bounded_agent_diagrams_without_a_model() {
+        for source in [
+            "flowchart LR\n  Phone --> Gateway --> Zed",
+            "pie title Work\n  \"Done\" : 75\n  \"Remaining\" : 25",
+        ] {
+            let png = render_mermaid_png(source).expect("Mermaid should render");
+            assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+            assert!(png.len() <= MAX_DIAGRAM_PNG);
+            let width = u32::from_be_bytes(png[16..20].try_into().unwrap());
+            let height = u32::from_be_bytes(png[20..24].try_into().unwrap());
+            assert!((1..=1200).contains(&width));
+            assert!((1..=800).contains(&height));
+        }
+        assert!(render_mermaid_png("ordinary prose").is_none());
+        assert!(render_mermaid_png(&"x".repeat(MAX_DIAGRAM_SOURCE + 1)).is_none());
+    }
 
     #[test]
     fn creates_stable_vapid_key_pair() {

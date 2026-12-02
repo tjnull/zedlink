@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Record real ZedLink controls against isolated native Zed and a scripted demo provider."""
+import argparse
 import io
 import json
 import os
@@ -27,6 +28,9 @@ from demo_video import DemoVideo
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--browser-films', action='store_true', help='Capture desktop and mobile on one native thread.')
+    films = parser.parse_args().browser_films
     if os.environ.get('ZEDLINK_SCREENSHOT_ISOLATED_DISPLAY') != '1' or not os.environ.get('DISPLAY'):
         raise SystemExit('Use the documented separate Xvfb display; never capture the owner desktop.')
     with tempfile.TemporaryDirectory(prefix='zedlink-recording-') as folder:
@@ -67,6 +71,8 @@ class ReconnectTests(unittest.TestCase):
                     tool=('spawn_agent',{'label':'Review reconnect safety','message':'Review the retry policy: delay is 1, 2, 4, 8, 16 and then capped at 30 seconds. Return a concise summary with two bullets.'})
                 if has_result:
                     answer='### Tests passed\n\nAll three reconnect tests passed in the project terminal. The retry delay increases gradually and stays capped at **30 seconds**.\n\n' if 'Run the reconnect tests' in prompt else '### Review complete\n\nThe parallel agent checked the retry policy. Open **Agent history** to read its findings without interrupting this conversation.\n\n'
+                elif films and 'retry delay' in prompt:
+                    answer='### Retry policy\n\nOrbit Notes waits **1, 2, 4, 8, 16, then 30 seconds** between attempts. Later attempts stay at 30 seconds.\n\nThe policy lives in `src/reconnect.py`. The tests cover the initial delay, exponential growth, and the upper limit.'
                 elif 'Review the retry policy' in prompt:
                     answer='### Reconnect safety review\n\n- **Bounded delay:** retry intervals stop growing at 30 seconds.\n- **Same session:** reconnect to the existing conversation and reconcile delivery before sending again.\n\nThe policy is suitable for a small connection-recovery example.'
                 else:
@@ -84,7 +90,7 @@ class ReconnectTests(unittest.TestCase):
                 except (BrokenPipeError,ConnectionResetError): pass
         provider=ThreadingHTTPServer(('127.0.0.1',0),Handler)
         threading.Thread(target=provider.serve_forever,daemon=True).start()
-        settings={'zedlink':{'allow_session_creation':True,'start_gateway_on_launch':False},
+        settings={'zedlink':{'allow_session_creation':True,'allow_approval_decisions':True,'start_gateway_on_launch':False},
             'telemetry':{'metrics':False,'diagnostics':False},'session':{'trust_all_worktrees':True},
             'agent':{'notify_when_agent_waiting':'never','enable_feedback':False,'default_profile':'write','default_model':{'provider':'openai','model':'zedlink-fixture'},'tool_permissions':{'default':'confirm'}},
             'language_models':{'openai':{'api_url':f'http://127.0.0.1:{provider.server_port}/v1','available_models':[{'name':'zedlink-fixture','display_name':'Demo provider','max_tokens':131072,'max_output_tokens':2048,'capabilities':{'chat_completions':True,'images':False}}]}}}
@@ -105,7 +111,9 @@ class ReconnectTests(unittest.TestCase):
                             if 'INSTANCE_UNAVAILABLE' in str(error): return None
                             raise
                     return until(action)
-                thread=create('Orbit Notes · reconnect review'); secondary=create('Orbit Notes · release checklist')
+                thread=create('Reconnect policy review' if films else 'Orbit Notes · reconnect review')
+                if not films:
+                    secondary=create('Orbit Notes · release checklist')
                 cert,key,state=root/'cert.pem',root/'key.pem',root/'gateway'
                 subprocess.run(['openssl','req','-x509','-newkey','rsa:2048','-nodes','-keyout',str(key),'-out',str(cert),'-days','1','-subj','/CN=localhost','-addext','subjectAltName=DNS:localhost'],check=True,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL); key.chmod(0o600)
                 with socket.socket() as candidate: candidate.bind(('127.0.0.1',0)); port=candidate.getsockname()[1]
@@ -115,6 +123,10 @@ class ReconnectTests(unittest.TestCase):
                     try: return http(url,tls,'/v1/gateway')[1]
                     except OSError: return None
                 identity=until(gateway_ready)
+                if films:
+                    from record_browser_films import record
+                    record(root, url, identity['gateway_id'], state, sock, thread)
+                    return
                 options=Options(); options.add_argument('-kiosk'); options.accept_insecure_certs=True; options.set_preference('network.proxy.type',0); options.set_preference('permissions.default.persistent-storage',1)
                 browser=webdriver.Firefox(service=Service('/usr/bin/geckodriver'),options=options)
                 browser.set_window_size(1280,800); browser.get(url+'/#gateway='+identity['gateway_id'])

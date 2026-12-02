@@ -74,6 +74,7 @@ struct NativeThread: Identifiable, Equatable {
     let status: String
     let currentTurnID: Int?
     var agentName = "Zed Agent"
+    var isExternalACP = false
     var retrying = false
     var failed = false
     var approvalCount: Int? = nil
@@ -172,6 +173,17 @@ struct NativeQueueEntry: Identifiable, Equatable {
 }
 
 struct NativeEditReview: Equatable {
+    let threadID: String
+    let instanceID: String
+    let epoch: String
+    let sequence: Int
+
+    func matches(_ snapshot: ThreadSnapshot?) -> Bool {
+        guard let snapshot else { return false }
+        return snapshot.threadID == threadID && snapshot.instanceID == instanceID &&
+            snapshot.epoch == epoch && snapshot.lastSequence == sequence
+    }
+
     let changedFiles: Int
     let linesAdded: Int
     let linesRemoved: Int

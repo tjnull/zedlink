@@ -1,24 +1,32 @@
-<div align="center">
-
 # ZedLink
 
-**Your Zed agent. The same conversation. Wherever you are.**
+Continue a desktop Zed Agent conversation from a browser or phone. Expose a thread in Zed, pair a device over HTTPS, and use that device to send a message, inspect the project, or resolve a tool request. Zed runs the tools and keeps the conversation and model credentials on your workstation.
 
-Continue an exposed Zed conversation from your phone, tablet, or browser.<br>
-The agent, configured model, tools, and project stay in desktop Zed.
+[Installation](wiki/Installation.md) · [Pair a device](wiki/Pairing-and-First-Run.md) · [Mobile apps](wiki/Mobile-Apps.md) · [Security](wiki/Security.md)
 
-[Get started](wiki/Installation.md) · [Documentation](wiki/README.md) · [Mobile apps](wiki/Mobile-Apps.md) · [Security](wiki/Security.md) · [Contribute](CONTRIBUTING.md)
+## Watch the walkthrough
 
-**Browser / PWA** · **Linux host** · **iOS & Android source** · **Apache 2.0**
+**Orbit Notes** is a small Python project with a retry policy and three unit tests. The two recordings follow the same conversation in patched Zed 1.31.0.
 
-</div>
+<table>
+  <tr>
+    <th>Desktop browser</th>
+    <th>Mobile browser</th>
+  </tr>
+  <tr>
+    <td align="center"><a href="assets/recordings/desktop-browser.mp4"><img src="assets/recordings/desktop-browser.png" width="620" alt="Play the desktop walkthrough showing the retry policy in the project workspace"></a></td>
+    <td align="center"><a href="assets/recordings/mobile-browser.mp4"><img src="assets/recordings/mobile-browser.png" width="180" alt="Play the mobile walkthrough showing the completed test run"></a></td>
+  </tr>
+  <tr>
+    <td><a href="assets/recordings/desktop-browser.mp4"><strong>Watch the code review · 22s</strong></a><br>Ask how retries are timed, then inspect the Python implementation in Workspace.</td>
+    <td><a href="assets/recordings/mobile-browser.mp4"><strong>Watch the test run · 18s</strong></a><br>Resume the thread, review the command, and allow Zed to run the tests.</td>
+  </tr>
+</table>
 
-## See it in action
-
-https://github.com/user-attachments/assets/eb599434-e283-4828-a300-e5e77d1c93f4
+Both films use the gateway and native Zed thread with a scripted local model. The mobile film uses Chromium’s touch-enabled phone viewport. [Recording details](assets/recordings/README.md)
 
 > [!IMPORTANT]
-> ZedLink is development software and currently requires the [maintained Zed fork](https://github.com/tjnull/zed/tree/zedlink/native-agent-remote-control). It does not work as a Marketplace extension in stock Zed. The browser/PWA and Linux host are the most complete path; native mobile distribution and broader device validation are still in progress.
+> ZedLink requires a patched Zed build. The Linux installer builds Zed 1.31.0 from pinned upstream source and applies the integration patch. The browser client is the most complete path today. [Host installation](wiki/Installation.md)
 
 ## Choose your client
 
@@ -62,17 +70,6 @@ Zed must remain open. Disconnecting your phone does not stop the agent. ZedLink 
 
 Availability follows the selected agent and permissions advertised by the bridge. See [validation and remaining gaps](wiki/Project-Status.md) for limits, including native client parity and approval coverage.
 
-## A closer look
-
-<table>
-  <tr>
-    <td width="50%" align="center"><img src="assets/screenshots/mobile-conversation.png" width="300" alt="Mobile browser demo with a compact conversation header and voice-enabled composer"><br><strong>Continue a conversation</strong></td>
-    <td width="50%" align="center"><img src="assets/screenshots/mobile-terminal.png" width="300" alt="Mobile browser demo of wrapped terminal output and keyboard controls"><br><strong>Use an enabled Zed terminal</strong></td>
-  </tr>
-</table>
-
-![ZedLink workspace browsing a demo source file](assets/screenshots/file-browser.png)
-
 <details>
 <summary><strong>Configure connections inside patched Zed</strong></summary>
 
@@ -81,8 +78,6 @@ Availability follows the selected agent and permissions advertised by the bridge
 Use ZedLink Settings to configure connections, check connectivity, manage gateway status and paired devices, and choose which remote controls are enabled.
 
 </details>
-
-*Browser images show the current UI with synthetic data in an isolated documentation fixture. They illustrate presentation, not real-model results or native app screenshots. See [screenshot provenance](assets/screenshots/README.md) and [recording details](assets/recordings/README.md).*
 
 ## Get started
 
@@ -128,7 +123,7 @@ python3 tools/test_gateway_transport.py
 python3 tools/check_public_release.py
 ```
 
-Start with [CONTRIBUTING.md](CONTRIBUTING.md), [development and testing](wiki/Development.md), and the [Zed upstream proposal](wiki/Zed-Upstream-Proposal.md). The bridge is based on pinned upstream revision `544780422affd11699fb531c49af5cc6e82a3fd7`; see the proposal for the extension API gaps and core contribution path.
+Start with [CONTRIBUTING.md](CONTRIBUTING.md), [development and testing](wiki/Development.md), and the [Zed upstream proposal](wiki/Zed-Upstream-Proposal.md). The bridge is based on pinned upstream revision `d62d34e7670e83f6972ce583a54530bab66e8d9e` (Zed 1.31.0); see the proposal for the extension API gaps and core contribution path.
 
 ## Credits
 

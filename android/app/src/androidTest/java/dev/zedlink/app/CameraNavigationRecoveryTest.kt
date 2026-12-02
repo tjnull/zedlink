@@ -1,8 +1,8 @@
 package dev.zedlink.app
 
-import androidx.compose.ui.test.assertExists
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import org.junit.Rule
@@ -14,7 +14,7 @@ class CameraNavigationRecoveryTest {
 
     @Test fun addConnectionSurvivesActivityRecreation() {
         rule.onNodeWithText("Connections").performClick()
-        rule.onNodeWithText("Add").performClick()
+        rule.onNodeWithContentDescription("Add connection").performClick()
         rule.onNodeWithText("Scan workstation QR").assertExists()
         rule.activityRule.scenario.recreate()
         rule.waitForIdle()

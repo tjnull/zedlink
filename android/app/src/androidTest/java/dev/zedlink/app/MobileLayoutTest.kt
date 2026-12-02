@@ -29,6 +29,39 @@ import org.junit.Test
 class MobileLayoutTest {
     @get:Rule val compose = createComposeRule()
 
+    @Test fun failedToolExpandsWithoutLosingItsNewStatus() {
+        val status = mutableStateOf("In Progress")
+        compose.setContent {
+            ZedLinkTheme("dark") { Message(NativeEntry.parse("**Tool Call: Inspect fixture**\nStatus: ${status.value}\n\nFixture tool output.")) }
+        }
+        compose.onNodeWithText("In Progress").performClick()
+        compose.runOnIdle { status.value = "Failed" }
+        compose.onNodeWithText("Failed").assertIsDisplayed()
+        compose.onNodeWithText("Fixture tool output.", substring = true).assertIsDisplayed()
+        compose.onNodeWithText("Failed").performClick()
+        compose.onNodeWithText("Fixture tool output.", substring = true).assertDoesNotExist()
+    }
+
+    @Test fun copyReplyCopiesOnlyTheDisplayedAnswer() {
+        var copied: String? = null
+        compose.setContent {
+            val systemClipboard = androidx.compose.ui.platform.LocalClipboardManager.current
+            val clipboard = remember(systemClipboard) {
+                object : androidx.compose.ui.platform.ClipboardManager by systemClipboard {
+                    override fun setText(annotatedString: AnnotatedString) { copied = annotatedString.text }
+                }
+            }
+            CompositionLocalProvider(androidx.compose.ui.platform.LocalClipboardManager provides clipboard) {
+                ZedLinkTheme("light") {
+                    Message(NativeEntry(EntryKind.ASSISTANT, "Zed Agent", "Fixture answer", listOf("Fixture thought")))
+                }
+            }
+        }
+        compose.onNodeWithText("Copy reply").performClick()
+        compose.onNodeWithText("Copied").assertIsDisplayed()
+        compose.runOnIdle { assertEquals("Fixture answer", copied) }
+    }
+
     @Test fun changesShortcutOpensFileReviewFixture() {
         val instrumentation = androidx.test.platform.app.InstrumentationRegistry.getInstrumentation()
         val application = instrumentation.targetContext.applicationContext as android.app.Application

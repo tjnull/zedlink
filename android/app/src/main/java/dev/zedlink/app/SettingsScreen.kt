@@ -129,6 +129,11 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 }
 @Composable internal fun AgentSettingsDialog(state: AppState, model: ZedLinkViewModel, close: () -> Unit) {
     SettingsDetailDialog("Agent settings", close) {
+        val thread = state.threads.firstOrNull { it.id == state.selectedThreadId }
+        if (thread?.isExternalAcp == true) {
+            Text("${thread.agentName} manages its model and configuration in desktop Zed.")
+            return@SettingsDetailDialog
+        }
         val settings = state.threadSettings
         if (settings == null || settings.models.isEmpty()) Text("This agent does not advertise a remote model selector. Configure it in desktop Zed.")
         settings?.let {

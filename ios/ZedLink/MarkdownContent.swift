@@ -184,14 +184,18 @@ struct NativeMarkdownView: View {
                         .overlay(alignment: .leading) { Rectangle().fill(ZLTheme.line).frame(width: 2) }
                 case .rule: Hairline()
                 case .code(let language, let code):
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack {
-                            Text(language.isEmpty ? "Code" : language).font(.caption.monospaced()).foregroundStyle(ZLTheme.muted)
-                            Spacer()
-                            Button("Copy") { UIPasteboard.general.string = code }.font(.caption).frame(minHeight: 44)
-                        }
-                        self.code(code).frame(maxWidth: .infinity, alignment: .leading)
-                    }.padding(10).background(ZLTheme.surface)
+                    if language.split(separator: " ").first?.lowercased() == "mermaid" {
+                        MermaidDiagramView(source: code)
+                    } else {
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack {
+                                Text(language.isEmpty ? "Code" : language).font(.caption.monospaced()).foregroundStyle(ZLTheme.muted)
+                                Spacer()
+                                Button("Copy") { UIPasteboard.general.string = code }.font(.caption).frame(minHeight: 44)
+                            }
+                            self.code(code).frame(maxWidth: .infinity, alignment: .leading)
+                        }.padding(10).background(ZLTheme.surface)
+                    }
                 case .table(let headers, let rows, let alignments):
                     ScrollView(.horizontal) {
                         VStack(alignment: .leading, spacing: 0) {
@@ -214,6 +218,49 @@ struct NativeMarkdownView: View {
                 }
             }.background(header ? ZLTheme.surface : ZLTheme.background)
             Hairline()
+        }
+    }
+}
+
+private struct MermaidDiagramView: View {
+    let source: String
+    @EnvironmentObject private var session: SessionManager
+    @State private var image: UIImage?
+    @State private var loading = true
+
+    var body: some View {
+        let scope = session.operationScope.joined(separator: "|") + String(session.state == .live)
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("Diagram").font(.caption).foregroundStyle(ZLTheme.muted)
+                Spacer()
+                Button("Copy source") { UIPasteboard.general.string = source }
+                    .font(.caption).frame(minHeight: 44)
+            }
+            if let image {
+                ScrollView(.horizontal) {
+                    Image(uiImage: image).resizable().scaledToFit()
+                        .frame(minWidth: 280, maxWidth: 600)
+                        .accessibilityLabel("Mermaid diagram")
+                }
+            } else if loading {
+                ProgressView("Rendering diagram")
+            } else {
+                Text("Diagram unavailable").font(.footnote).foregroundStyle(ZLTheme.muted)
+            }
+            DisclosureGroup("View Mermaid source") {
+                Text(source).font(.footnote.monospaced()).textSelection(.enabled)
+            }.font(.caption)
+        }
+        .padding(10).background(ZLTheme.surface)
+        .task(id: source + scope) {
+            image = nil
+            loading = true
+            // Streaming updates replace the code block repeatedly; render only
+            // after a short quiet period, and let SwiftUI cancel stale tasks.
+            do { try await Task.sleep(for: .milliseconds(400)) } catch { return }
+            if let data = await session.renderMermaid(source) { image = UIImage(data: data) }
+            loading = false
         }
     }
 }
