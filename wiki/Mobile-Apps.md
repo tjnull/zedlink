@@ -86,13 +86,15 @@ The picker shows what the current agent advertises through [ACP session configur
 
 Changes require a controlling device, an idle conversation and the desktop setting `zedlink.allow_agent_settings` enabled. Permission modes stay in Zed. If a choice changes while the picker is open, check the refreshed list before selecting again.
 
+[View the iPhone simulator preview](../assets/screenshots/ios-model-settings-light.png) showing a sample ACP with High selected. The [manual iOS test run](https://github.com/tjnull/zedlink/actions/runs/49213192529) passed 44 unit tests and two UI tests, including a search and model change that revealed an additional reasoning level. The simulator used a disconnected fixture. A separate paired TLS test exercised a scripted ACP in real Zed. A physical iPhone round trip with a live provider remains open.
+
 ## Following an ACP turn
 
 Both native clients have compact tool rows. Tap a row to read its output. The working indicator pulses during confirmed activity and becomes a static **Waiting for you** when Zed requests input or permission. Scroll back to read earlier messages, then tap **Review pending action** to return to the request. The pending card keeps the options supplied by desktop Zed.
 
 For native Agent threads with pending edits, **Review edits** shows the file count and added and removed lines. With Git changes access enabled, it opens Changes, where the diff covers the working tree and may include other edits. **Keep all** and **Reject all** apply to the pending Agent edits. With Git changes access disabled, those decisions remain available in chat when the desktop permits them. External ACP agents manage their own configuration and can report tools and request permission through their exposed thread.
 
-These are source changes for the next test build. The paired gateway and real Zed passed the scripted external ACP permission scenario locally. Compilation, reduced-motion behavior, scroll position, and physical-device approval of this revision still need native validation.
+These are source changes for the next test build. The paired gateway and real Zed passed the scripted external ACP permission scenario locally. Reduced-motion behavior, scroll position, and physical-device approval still need native validation.
 
 ## Pairing
 
