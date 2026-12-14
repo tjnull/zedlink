@@ -83,13 +83,13 @@
         <section id="attention-inbox" class="attention-inbox hidden" aria-label="Sessions needing attention"></section>
         <div id="thread-list" class="thread-list" aria-label="Exposed Zed threads"></div>
         <p class="sidebar-tip">To expose another thread, choose <code>/remote-control</code> in desktop Zed.</p>
-        <nav class="sidebar-footer" aria-label="Workspace preferences"><button id="open-settings" type="button" class="sidebar-link">Settings</button></nav>
+        <nav class="sidebar-footer" aria-label="Workspace preferences"><button id="open-monitor" class="sidebar-link" type="button" aria-haspopup="dialog"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 4h7v9H3zM14 4h7v5h-7zM3 17h7v3H3zM14 13h7v7h-7z"/></svg>Overview<span class="monitor-count"></span></button><button id="open-settings" type="button" class="sidebar-link">Settings</button></nav>
       </section>
       <section class="panel hidden" id="settings-panel" aria-label="Settings">
         <div class="section-head settings-head"><h1>Settings</h1><button id="settings-back" type="button" class="quiet" aria-label="Return to sessions">Back to chats</button></div>
         <div id="settings-notice" class="notice hidden" role="status" aria-live="polite"></div>
         <div class="settings-layout">
-          <nav class="settings-navigation" role="tablist" aria-label="Settings categories"><button id="settings-tab-session" type="button" role="tab" aria-controls="settings-session" aria-selected="true" tabindex="0" data-settings-tab="session">Session</button><button id="settings-tab-appearance" type="button" role="tab" aria-controls="settings-appearance" aria-selected="false" tabindex="-1" data-settings-tab="appearance">Appearance</button><button id="settings-tab-notifications" type="button" role="tab" aria-controls="settings-notifications" aria-selected="false" tabindex="-1" data-settings-tab="notifications">Notifications</button><button id="settings-tab-connection" type="button" role="tab" aria-controls="settings-connection" aria-selected="false" tabindex="-1" data-settings-tab="connection">Connection</button><button id="settings-tab-device" type="button" role="tab" aria-controls="settings-device" aria-selected="false" tabindex="-1" data-settings-tab="device">Device</button></nav>
+          <nav class="settings-navigation" role="tablist" aria-label="Settings categories"><button id="settings-tab-session" type="button" role="tab" aria-controls="settings-session" aria-selected="true" tabindex="0" data-settings-tab="session">Session</button><button id="settings-tab-appearance" type="button" role="tab" aria-controls="settings-appearance" aria-selected="false" tabindex="-1" data-settings-tab="appearance"><span class="wide-tab">Appearance</span><span class="small-tab">Style</span></button><button id="settings-tab-notifications" type="button" role="tab" aria-controls="settings-notifications" aria-selected="false" tabindex="-1" data-settings-tab="notifications"><span class="wide-tab">Notifications</span><span class="small-tab">Alerts</span></button><button id="settings-tab-connection" type="button" role="tab" aria-controls="settings-connection" aria-selected="false" tabindex="-1" data-settings-tab="connection"><span class="wide-tab">Connection</span><span class="small-tab">Link</span></button><button id="settings-tab-device" type="button" role="tab" aria-controls="settings-device" aria-selected="false" tabindex="-1" data-settings-tab="device">Device</button></nav>
           <div class="settings-content">
 <section id="settings-connection" class="settings-pane hidden" role="tabpanel" aria-labelledby="settings-tab-connection"><h2>Connection</h2><p class="settings-intro">Gateway access and live session status.</p>
         <div class="settings-row"><span>Overall</span><strong id="mobile-connection-state">Checking…</strong></div>
@@ -115,6 +115,9 @@
           <summary>Conversation details</summary>
           <div class="thread-info"><h3 id="thread-title">Agent session</h3><p id="mobile-session-meta" class="muted" aria-live="polite"></p><p id="thread-agent-kind" class="eyebrow">ZED AGENT</p><p id="thread-meta">The thread stays in desktop Zed.</p><button id="context-budget" class="context-budget" type="button" title="Context usage from desktop Zed">Context unknown</button><div id="context-budget-panel" class="context-budget-panel hidden"><strong id="context-budget-detail">Context usage unavailable</strong><div class="budget-track"><span id="context-budget-fill"></span></div><p>Reported by the selected native Zed Agent. Usage may be unavailable for external agents.</p><button id="compact-native" type="button" disabled>Compact this thread in Zed</button></div></div>
         </details>
+          <div id="agent-options"></div>
+          <button class="quiet" id="refresh-options" type="button">Refresh choices</button>
+          <p id="zed-settings-help" class="note"></p>
           <form id="native-settings-form">
             <div class="setting-field"><label id="zed-model-label" for="zed-model">Current model</label><select id="zed-model" disabled><option>No session selected</option></select></div>
             <div class="settings-row"><span>Context usage</span><strong id="zed-context-usage">Unavailable</strong></div>
@@ -122,7 +125,7 @@
             <label id="zed-thinking-row" class="settings-switch" for="zed-thinking"><span><strong>Model thinking</strong><small>Uses the model’s native thinking control when supported.</small></span><input id="zed-thinking" role="switch" type="checkbox" disabled></label>
             <button id="save-zed-settings" class="primary" type="submit" disabled>Apply to Zed</button>
           </form>
-          <p id="zed-settings-help" class="note">Settings become editable when an idle exposed session is selected.</p>
+
           <div id="session-management" class="session-management hidden">
             <div class="setting-field"><label for="session-title-input">Session title</label><input id="session-title-input" maxlength="128" autocomplete="off"></div>
             <div class="session-management-actions"><button id="rename-session" class="quiet" type="button">Rename session</button><button id="unexpose-session" class="danger" type="button">Stop exposing</button></div>
@@ -139,7 +142,7 @@
 </section>
 <section id="settings-device" class="settings-pane hidden" role="tabpanel" aria-labelledby="settings-tab-device"><h2>This device</h2><p class="settings-intro">Installation, diagnostics and browser access.</p>
           <div class="settings-row"><span>Runtime</span><strong>Zed hosted agent</strong></div>
-          <div class="settings-row"><span>Web UI build</span><code id="ui-build">2026.12.02.6</code></div>
+          <div class="settings-row"><span>Web UI build</span><code id="ui-build">2026.12.14.1</code></div>
           <details class="layout-diagnostics"><summary>Display troubleshooting</summary><button type="button" class="quiet layout-report">Show layout report</button><textarea class="layout-report-output hidden" readonly aria-label="Layout report" rows="8"></textarea><p class="note">Copy this report when reporting a cut-off screen. It contains screen measurements only.</p></details>
 
         <button id="install-app" type="button" class="primary hidden">Install ZedLink</button>
@@ -165,6 +168,10 @@
         <section id="first-message" class="first-message hidden" aria-labelledby="first-message-title">
           <img id="welcome-agent-artwork" class="agent-artwork hidden" alt="" decoding="async"><h3>What are we working on?</h3><p id="first-message-title">Zed Agent</p>
         </section>
+        <button id="quick-settings" type="button" class="hidden" aria-controls="settings-session">
+          <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 7h4m4 0h10M3 17h10m4 0h4"/><circle cx="9" cy="7" r="2"/><circle cx="15" cy="17" r="2"/></svg>
+          <span id="quick-model"></span><span id="quick-level"></span>
+        </button>
         <div class="reader-actions">
           <button id="quote-selection" class="hidden" type="button">Quote selection</button>
           <button id="jump-latest" class="jump-latest hidden" type="button"><span aria-hidden="true">↓</span> Latest messages</button>
@@ -234,6 +241,8 @@
   </main>
   <nav class="mobile-tabs" aria-label="ZedLink sections">
     <button id="tab-sessions" type="button" data-mobile-view="sessions" aria-current="page"><span class="mobile-tab-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 5h16v14H4zM4 10h16M9 10v9"/></svg></span>History</button>
+    <button id="tab-monitor" type="button" aria-haspopup="dialog"><span class="mobile-tab-icon"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 4h7v9H3zM14 4h7v5h-7zM3 17h7v3H3zM14 13h7v7h-7z"/></svg><span class="monitor-count"></span></span>Overview</button>
+    <button id="tab-chat" type="button" disabled><span class="mobile-tab-icon"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 4h16v13H10l-5 4v-4H4zM8 9h8m-8 4h5"/></svg></span>Chat</button>
     <button id="tab-settings" type="button" data-mobile-view="settings"><span class="mobile-tab-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4 6h16M4 12h16M4 18h16"/><circle cx="9" cy="6" r="2" fill="#000"/><circle cx="16" cy="12" r="2" fill="#000"/><circle cx="9" cy="18" r="2" fill="#000"/></svg></span>Settings</button>
   </nav>
 <div id="agent-picker" class="agent-picker hidden" role="menu" tabindex="-1" aria-labelledby="agent-picker-title">
@@ -243,6 +252,20 @@
   <button id="create-session" class="hidden" type="button" role="menuitem">Check / retry creation</button>
   <div class="agent-picker-footer"><button id="agent-picker-refresh" type="button" role="menuitem">Refresh agents</button><button id="agent-picker-settings" type="button" role="menuitem">Current chat settings</button></div>
 </div>
+<dialog id="monitor" class="control-dialog" aria-labelledby="monitor-title">
+  <header><div><h2 id="monitor-title">Project overview</h2><p id="monitor-summary"></p></div><button type="button" data-dismiss aria-label="Close overview">×</button></header>
+  <div class="monitor-filters" aria-label="Session status" role="group">
+    <button type="button" data-status="all" aria-pressed="true">All <span></span></button>
+    <button type="button" data-status="running" aria-pressed="false">Running <span></span></button>
+    <button type="button" data-status="attention" aria-pressed="false">Attention <span></span></button>
+  </div>
+  <div id="monitor-grid"></div>
+</dialog>
+<dialog id="model-picker" class="control-dialog" aria-labelledby="model-title">
+  <header><div><h2 id="model-title">Choose model</h2><p id="model-context"></p></div><button type="button" data-dismiss aria-label="Close model list">×</button></header>
+  <input id="model-query" type="search" autocomplete="off" aria-label="Search model or provider" placeholder="Search model or provider">
+  <div id="model-results"></div>
+</dialog>
 <dialog id="conversation-search" class="conversation-search" aria-labelledby="conversation-search-title"><header><h2 id="conversation-search-title">Find messages</h2><button id="close-message-search" type="button" aria-label="Close conversation search">×</button></header><form id="message-search-form"><label class="sr-only" for="message-search-query">Search conversation text</label><input id="message-search-query" type="search" minlength="2" maxlength="120" placeholder="Search conversation text" autocomplete="off" required><select id="message-search-scope" aria-label="Search scope"><option value="current">Current session</option><option value="all">All exposed sessions</option></select><button class="primary" type="submit">Search</button></form><p id="message-search-status" class="muted" role="status">Search reads exposed native threads on demand. Results stay in this browser tab.</p><div id="message-search-results" class="message-search-results"></div></dialog>
 <dialog id="clipboard-dialog" class="clipboard-dialog"><header><h2>Remote clipboard</h2><button id="clipboard-close" type="button" aria-label="Close clipboard">×</button></header><p>Text only. Preview before transferring. Terminal paste fills a draft and does not run it.</p><label for="clipboard-text">Clipboard preview</label><textarea id="clipboard-text" maxlength="65536" rows="8"></textarea><p id="clipboard-status" role="status"></p><div class="clipboard-actions"><button id="clipboard-read" type="button">Read desktop</button><button id="clipboard-phone-paste" type="button">Paste from phone</button><button id="clipboard-phone-copy" type="button">Copy to phone</button><button id="clipboard-write" type="button">Send to desktop</button><button id="clipboard-prompt" type="button">Insert in prompt</button><button id="clipboard-terminal" type="button">Insert in terminal</button></div></dialog>
 </body>

@@ -1,7 +1,7 @@
 "use strict";
 
 const $ = (id) => document.getElementById(id);
-const UI_BUILD = "2026.12.02.6";
+const UI_BUILD = "2026.12.14.1";
 const state = {
   gatewayId: null,
   token: null,
@@ -151,7 +151,10 @@ function connection(message, status = "") {
   updateComposerAction();
   showCreateAvailability();
   renderEmptyWorkspace();
-  if (wasLive !== state.live && state.threads.length) renderThreads();
+  if (wasLive !== state.live) {
+    renderThreads();
+    renderThreadSettings();
+  }
 }
 function setHealthText(id, text, status = "") {
   const element = $(id);
@@ -442,6 +445,14 @@ function renderHeaderModel() {
   $("composer-settings").setAttribute("aria-label", `Choose agent. Current agent: ${agent.name}`);
   $("composer-settings").title = `Agent: ${agent.name}${agent.kind === "zed" && state.threadSettings?.model?.name ? ` · ${state.threadSettings.model.name}` : ""}`;
   $("composer-settings").disabled = !state.threadId;
+  const selectors = sessionSelectors(state.threadSettings);
+  const name = selectedValue(selectors.find(row => row.category === "model")) || state.threadSettings?.model?.name;
+  const effort = state.threadSettings?.thinking_enabled === false ? "" : selectedValue(selectors.find(row => row.category === "thought_level"));
+  $("quick-settings").classList.toggle("hidden", !state.threadId || !supported);
+  $("quick-model").textContent = name || "Agent settings";
+  $("quick-level").textContent = effort || "";
+  $("quick-settings").title = [agent.name, name, effort].filter(Boolean).join(" · ");
+  $("quick-settings").setAttribute("aria-label", "Open agent settings, " + $("quick-settings").title);
   if (!$("action-menu").classList.contains("hidden")) renderComposerActions();
   renderMobileSessionMeta();
 }
@@ -793,7 +804,7 @@ function updateComposerAction() {
   button.title = stopping ? `Stop current ${agent.name} turn` : "Send message";
   button.disabled = stopping
     ? state.stoppingTurn
-    : state.readOnly || !state.threadId || !!state.pending || !state.token || !state.live
+    : state.settingsBusy === "saving" || state.readOnly || !state.threadId || !!state.pending || !state.token || !state.live
       || navigator.onLine === false || state.gatewayReachable === false;
   $("show-actions").disabled = !state.threadId || !state.token || !state.live;
   if ($("show-actions").disabled) closeComposerTools();
@@ -818,6 +829,8 @@ function apiError(code) {
   if (code === "UNSUPPORTED_CAPABILITY") return "This command is unavailable in this Zed thread.";
   if (code === "REQUEST_CONFLICT") return "That request ID was already used for different content.";
   if (code === "THREAD_BUSY") return "Wait for the current Zed turn to finish before changing its settings.";
+  if (code === "STALE_SETTINGS") return "The model or level changed in Zed. Check the new choices before selecting again.";
+  if (code === "AGENT_SETTINGS_FAILED") return "The agent could not confirm the change. Check its current selection.";
   if (code === "STALE_SEQUENCE") return "The native thread changed. Refresh it before trying this action again.";
   if (code === "FILE_UNAVAILABLE") return "That file is unavailable or excluded from remote project access.";
   if (code === "UNSUPPORTED_FILE") return "That file type cannot be previewed or attached.";
@@ -872,7 +885,12 @@ async function rpc(method, params = {}, requestId = crypto.randomUUID()) {
         ...(method !== "instance.list" && state.targetId ? { target_id: state.targetId } : {}) }),
     });
     data = await response.json();
+    const recovered = state.gatewayReachable === false;
     state.gatewayReachable = true;
+    if (recovered && state.token && response.ok) {
+      renderThreadSettings();
+      renderMonitor();
+    }
     renderConnectionHealth();
   } catch (cause) {
     if (cause?.name !== "AbortError" && response) {
@@ -893,6 +911,8 @@ async function rpc(method, params = {}, requestId = crypto.randomUUID()) {
   if (response.status === 401) {
     closeEventStream();
     state.token = null;
+    $("monitor").close();
+    clearThreadSettings();
     state.instanceId = null;
     state.epoch = null;
     state.threadId = null;
@@ -1027,6 +1047,9 @@ function startEventStream() {
     } catch (error) {
       if (error.code === "UNAUTHENTICATED") {
         state.token = null;
+        $("monitor").close();
+        clearThreadSettings();
+        renderThreadSettings();
         safeStore.remove(tokenKey());
       }
       if (error.code === "INSTANCE_UNAVAILABLE") connection("Zed unavailable", "offline");
@@ -1061,6 +1084,8 @@ function startEventStream() {
 }
 
 async function loadGateway() {
+  $("monitor").close();
+  $("model-picker").close();
   const retry = $("retry-gateway");
   const retryHadFocus = document.activeElement === retry;
   retry.disabled = true;
@@ -1218,8 +1243,7 @@ function resetTargetSession() {
   resetTranscriptObservation();
   state.threadError = null;
   state.retryStatus = null;
-  state.threadSettings = null;
-  state.lastSettingsAt = 0;
+  clearThreadSettings();
   state.createOptions = null;
   agentOptionsRequest += 1;
   closeAgentPicker();
@@ -1265,7 +1289,12 @@ async function refreshOverview() {
     const registry = await rpc("instance.list", { include_sessions: true });
     if (generation !== connectGeneration || gateway !== state.gatewayId || !state.token || !Array.isArray(registry.targets)) return;
     state.targets = registry.targets;
+    const previousRole = state.readOnly;
     state.readOnly = !!registry.read_only;
+    if (previousRole !== state.readOnly) {
+      renderThreadSettings();
+      updateComposerAction();
+    }
     renderTargets();
     renderThreads();
   } catch {
@@ -1337,7 +1366,7 @@ async function connect(destination = null) {
       state.imageRecovery = null;
       state.rewindingImage = false;
       renderAgentHealth();
-      state.threadSettings = null;
+      clearThreadSettings();
       updateComposerAction();
       renderThreadSettings();
       document.body.classList.remove("thread-open", "mobile-sessions");
@@ -1445,7 +1474,7 @@ async function loadThreads() {
     state.imageRecovery = null;
     state.rewindingImage = false;
     renderAgentHealth();
-    state.threadSettings = null;
+    clearThreadSettings();
     updateComposerAction();
     renderThreadSettings();
     document.body.classList.remove("thread-open", "mobile-sessions");
@@ -1863,11 +1892,125 @@ function activityTime(thread) {
   return "";
 }
 
+function switchProjectSession(destination) {
+  resetTargetSession();
+  history.replaceState(null, "", location.pathname);
+  state.targetId = destination.target_id;
+  sessionUpdated.delete(JSON.stringify([state.gatewayId, destination.target_id, destination.thread_id]));
+  connect(destination);
+}
+
+let monitorFilter = "all";
+function renderMonitor() {
+  const dialog = $("monitor");
+  $("tab-chat").disabled = !state.threadId;
+  if (!state.token) {
+    dialog.close();
+    return;
+  }
+  const projects = state.targets.map(target => {
+    const current = target.target_id === state.targetId;
+    const sameInstance = current && (!target.instance_id || target.instance_id === state.instanceId)
+      && (!target.epoch || target.epoch === state.epoch);
+    const available = navigator.onLine !== false && state.gatewayReachable !== false && target.available && (!current || (sameInstance && state.live));
+    const threads = sameInstance ? state.threads : target.threads;
+    const sessions = available && Array.isArray(threads) ? threads.map(thread => ({thread, activity: sessionActivity(thread)})) : [];
+    return { target, current, available, sessions, known: Array.isArray(threads) };
+  });
+  const all = projects.flatMap(project => project.sessions);
+  const counts = { all: all.length, running: 0, attention: 0 };
+  for (const {activity} of all) {
+    if (activity.running) counts.running++;
+    if (activity.attention) counts.attention++;
+  }
+  for (const badge of document.querySelectorAll(".monitor-count")) {
+    badge.textContent = counts.attention ? String(counts.attention) : "";
+    badge.setAttribute("aria-label", counts.attention + " need attention");
+  }
+  if (!dialog.open) return;
+  const connected = projects.filter(project => project.available).length;
+  $("monitor-summary").textContent = connected + " of " + projects.length + " projects online · " +
+    (state.readOnly ? "View only" : connected ? "Refreshes automatically" : "Waiting for Zed");
+  for (const button of dialog.querySelectorAll("[data-status]")) {
+    button.setAttribute("aria-pressed", String(button.dataset.status === monitorFilter));
+    button.querySelector("span").textContent = counts[button.dataset.status];
+  }
+  const grid = $("monitor-grid");
+  const focused = document.activeElement?.dataset.session;
+  const cards = [];
+  for (const {target, current, available, sessions, known} of projects) {
+    const rows = sessions.filter(({activity}) => monitorFilter === "all" || activity[monitorFilter])
+      .sort((a, b) => Number(!!b.activity.attention) - Number(!!a.activity.attention) ||
+        Number(!!b.activity.running) - Number(!!a.activity.running) ||
+        (b.thread.last_activity_ms || 0) - (a.thread.last_activity_ms || 0));
+    if (monitorFilter !== "all" && !rows.length) continue;
+    const card = controlElement("section", "project-card");
+    const label = state.targets.some(t => t !== target && t.label === target.label) ? target.label + " · " + target.target_id : target.label;
+    const heading = controlElement("h3", "", label);
+    heading.append(controlElement("span", "", available ? String(rows.length) : "Offline"));
+    card.append(heading);
+    if (!rows.length) card.append(controlElement("p", "muted", !available ? "Project unavailable" :
+      !known ? "Session list unavailable" : "Share a chat with /remote-control in Zed."));
+    for (const {thread, activity} of rows) {
+      const button = controlElement("button", "monitor-session");
+      button.type = "button";
+      button.dataset.session = JSON.stringify([target.target_id, thread.thread_id]);
+      button.dataset.activity = activity.attention ? "attention" : activity.running ? "running" : "ready";
+      if (current && thread.thread_id === state.threadId) button.setAttribute("aria-current", "true");
+      const agent = normalizeAgent(thread.agent);
+      const meta = controlElement("span", "monitor-agent");
+      meta.append(agentImageElement(agent), agent.name);
+      if (button.hasAttribute("aria-current")) meta.append(controlElement("small", "", "Open"));
+      const status = controlElement("span", "monitor-status", activity.label);
+      status.append(controlElement("small", "", activityTime(thread).replace(/^ · /, "")));
+      button.append(meta, controlElement("strong", "", thread.title || "Untitled Agent thread"), status);
+      button.addEventListener("click", () => {
+        dialog.close();
+        showMobileView("sessions");
+        if (current) openSessionFromHistory(thread.thread_id);
+        else switchProjectSession({ ...target, thread_id: thread.thread_id });
+      });
+      card.append(button);
+    }
+    cards.push(card);
+  }
+  if (!cards.length) cards.push(controlElement("p", "muted", monitorFilter === "attention"
+    ? "No sessions need attention." : monitorFilter === "running" ? "No sessions running." : "No projects available."));
+  grid.replaceChildren(...cards);
+  if (focused) {
+    const next = [...grid.querySelectorAll("button")].find(button => button.dataset.session === focused);
+    (next || dialog.querySelector('[aria-pressed="true"]')).focus({preventScroll: true});
+  }
+}
+
+for (const dialog of document.querySelectorAll(".control-dialog")) {
+  dialog.querySelector("[data-dismiss]").addEventListener("click", () => dialog.close());
+}
+for (const button of $("monitor").querySelectorAll("[data-status]")) {
+  button.addEventListener("click", () => { monitorFilter = button.dataset.status; renderMonitor(); });
+}
+for (const id of ["open-monitor", "tab-monitor"]) {
+  $(id).addEventListener("click", () => {
+    if (!state.token) return;
+    monitorFilter = "all";
+    $("monitor").showModal();
+    renderMonitor();
+    void refreshOverview();
+  });
+}
+$("monitor").addEventListener("close", () => $("monitor-grid").replaceChildren());
+$("tab-chat").addEventListener("click", () => {
+  if (!state.threadId) return;
+  showMobileView("sessions");
+  openSessionFromHistory(state.threadId);
+});
+
 function renderThreads() {
   if ($("conversation-search").open && $("conversation-search").dataset.scope !== searchIdentity()) $("conversation-search").close();
-  const signature = JSON.stringify([state.targetId, state.targets, state.threads.map((thread) => [thread.thread_id, thread.last_activity_ms, thread.running_observed_ms, thread.title, thread.agent, thread.status, thread.current_turn_id, thread.had_error, thread.agent_error, thread.retry_status, thread.approval_count, thread.input_count]), state.threadId, state.live, sessionFilter, $("session-search").value, $("session-tag-filter").value, [...sessionPins()], sessionTags(), sessionSeen(), [...sessionUpdated]]);
+  const signature = JSON.stringify([state.readOnly, state.targetId, state.targets, state.threads.map((thread) => [thread.thread_id, thread.last_activity_ms, thread.running_observed_ms, thread.title, thread.agent, thread.status, thread.current_turn_id, thread.had_error, thread.agent_error, thread.retry_status, thread.approval_count, thread.input_count]), state.threadId, state.live, sessionFilter, $("session-search").value, $("session-tag-filter").value, [...sessionPins()], sessionTags(), sessionSeen(), [...sessionUpdated]]);
   if (signature === threadsRenderSignature) return;
   threadsRenderSignature = signature;
+  renderMonitor();
   const list = $("thread-list"); const scrollTop = list.scrollTop;
   const pins = sessionPins();
   const tags = sessionTags();
@@ -1968,11 +2111,7 @@ function renderThreads() {
     onSelect: id => {
       const destination = destinations.get(id);
       if (!destination) return openSessionFromHistory(id);
-      resetTargetSession();
-      history.replaceState(null, "", location.pathname);
-      state.targetId = destination.target_id;
-      sessionUpdated.delete(destination.id);
-      connect(destination);
+      switchProjectSession(destination);
     },
     onPin: id => {
       const destination = destinations.get(id);
@@ -2056,8 +2195,7 @@ async function selectThread(threadId) {
   state.imageRecovery = null;
   state.rewindingImage = false;
   renderAgentHealth();
-  state.threadSettings = null;
-  state.lastSettingsAt = 0;
+  clearThreadSettings();
   state.projectFolderEntries = null;
   state.directoryRequest += 1;
 
@@ -3755,29 +3893,205 @@ async function cancelSubagent(agent) {
   }
 }
 
-async function loadThreadSettings() {
-  const threadId = state.threadId;
-  if (!threadId || !state.capabilities.includes("thread.settings")) {
-    state.threadSettings = null;
+function controlElement(tag, className, text) {
+  const element = document.createElement(tag);
+  element.className = className;
+  if (text != null) element.textContent = text;
+  return element;
+}
+
+function sessionSelectors(settings) {
+  if (!settings) return [];
+  const rows = Array.isArray(settings.selectors) ? settings.selectors : [];
+  const selectors = rows.filter(row => row && ["model", "thought_level"].includes(row.category)
+    && typeof row.id === "string" && row.id && typeof row.name === "string"
+    && rows.filter(item => item?.id === row.id).length === 1
+    && Array.isArray(row.choices) && row.choices.every(choice => typeof choice?.id === "string" && choice.id && typeof choice.name === "string")
+    && new Set(row.choices.map(choice => choice.id)).size === row.choices.length)
+    .map(row => ({ id: row.id, category: row.category, name: row.name, current: row.current,
+      choices: row.choices, revision: settings.selector_revision,
+      editable: row.editable === true && !!settings.selector_revision && row.choices.length > 0 }));
+  if (settings.configuration_owner === "zed" && settings.models?.length) {
+    const key = model => JSON.stringify([model.provider_id, model.id]);
+    selectors.unshift({ category: "model", name: "Model", native: true, editable: settings.editable === true,
+      current: settings.model && key(settings.model),
+      choices: settings.models.map(item => ({ id: key(item), group: item.provider_id, name: item.name || item.id,
+        model_id: item.id, provider_id: item.provider_id })) });
+  }
+  return selectors;
+}
+
+function selectedValue(selector) {
+  return selector?.choices.find(item => item.id === selector.current)?.name || (selector?.native ? state.threadSettings?.model?.name : selector?.current);
+}
+
+function settingsLocked() {
+  return !state.live || !state.token || !state.threadId || state.threadStatus !== "Idle" || state.readOnly
+    || state.gatewayReachable === false || navigator.onLine === false || !!state.settingsBusy
+    || !state.capabilities.includes("thread.settings.update");
+}
+
+let settingsRequest = 0;
+function clearThreadSettings() {
+  settingsRequest++;
+  state.settingsBusy = false;
+  state.threadSettings = null;
+  state.lastSettingsAt = 0;
+  $("model-picker").close();
+  $("tab-chat").disabled = !state.threadId;
+}
+
+// A thread ID can be reused across workspaces and editor lifetimes.
+async function requestSettings(changes) {
+  if (!state.threadId || !state.capabilities.includes("thread.settings")) {
+    clearThreadSettings();
     renderThreadSettings();
     return;
   }
-  state.settingsBusy = true;
+  if (state.settingsBusy === "saving" || (changes && settingsLocked())) return;
+  const scope = searchIdentity();
+  const request = ++settingsRequest;
+  const current = () => request === settingsRequest && scope === searchIdentity();
+  state.settingsBusy = changes ? "saving" : "loading";
   renderThreadSettings();
+  updateComposerAction();
   try {
-    const result = await rpc("thread.settings", {
-      instance_id: state.instanceId, epoch: state.epoch, thread_id: threadId,
-    });
-    if (state.threadId !== threadId) return;
-    if (result.thread_id !== threadId || !Array.isArray(result.profiles)) {
-      throw new Error("Zed returned invalid thread settings.");
-    }
+    const result = await rpc(changes ? "thread.settings.update" : "thread.settings", { ...baseThreadParams(), ...changes });
+    if (!current()) return;
+    if (result.thread_id !== state.threadId || !Array.isArray(result.profiles)) throw new Error("Zed returned invalid thread settings.");
     state.threadSettings = result;
     state.lastSettingsAt = Date.now();
-  } finally {
+    if (changes) {
+      const message = "Session settings updated in Zed.";
+      notice(message);
+      setTimeout(() => { if (scope === searchIdentity() && $("notice").textContent === message) notice(""); }, 4000);
+    }
+  } catch (error) {
+    if (!current()) return;
+    if (!changes) throw error;
+    notice(error.message);
+    // Reconcile a failed or ambiguous write without ever replaying it.
     state.settingsBusy = false;
-    renderThreadSettings();
+    state.threadSettings = null;
+    await loadThreadSettings().catch(() => {
+      if (scope === searchIdentity()) notice(error.message + " Refresh choices to check the current selection.");
+    });
+  } finally {
+    if (current()) {
+      state.settingsBusy = false;
+      renderThreadSettings();
+      updateComposerAction();
+    }
   }
+}
+function loadThreadSettings() { return requestSettings(); }
+
+function chooseSetting(selector, choice) {
+  if (settingsLocked() || !selector.editable || choice.id === selector.current || !selector.choices.includes(choice)) return;
+  if (selector.native) {
+    return requestSettings({ provider_id: choice.provider_id, model_id: choice.model_id });
+  }
+  if (selector.revision !== state.threadSettings?.selector_revision) return;
+  return requestSettings({ selector_id: selector.id, value_id: choice.id, selector_revision: selector.revision });
+}
+
+function choiceButton(selector, choice, select) {
+  const button = controlElement("button", "setting-choice");
+  button.type = "button";
+  button.dataset.choice = choice.id;
+  button.setAttribute("aria-pressed", String(selector.current === choice.id));
+  button.disabled = !selector.editable || settingsLocked();
+  const copy = controlElement("span", "choice-copy");
+  copy.append(controlElement("strong", "", choice.name));
+  if (choice.description) copy.append(controlElement("small", "", choice.description));
+  button.append(copy);
+  button.addEventListener("click", select);
+  return button;
+}
+
+let modelMenu = null;
+function showModelList(selector) {
+  const dialog = $("model-picker");
+  modelMenu = { selector, scope: searchIdentity() };
+  $("model-context").textContent = [selectedAgent().name, selectedValue(selector)].filter(Boolean).join(" · ");
+  $("model-query").value = "";
+  renderModelList();
+  dialog.showModal();
+  $("model-query").focus();
+}
+
+function renderModelList() {
+  if (!modelMenu) return;
+  const {selector, scope} = modelMenu;
+  const query = $("model-query").value.trim().toLocaleLowerCase();
+  const groups = new Map();
+  for (const choice of selector.choices) {
+    if (![choice.name, choice.group, choice.description, choice.id].some(field => String(field || "").toLocaleLowerCase().includes(query))) continue;
+    const group = choice.group || "";
+    if (!groups.has(group)) groups.set(group, []);
+    groups.get(group).push(choice);
+  }
+  const list = $("model-results");
+  list.replaceChildren();
+  for (const [group, items] of groups) {
+    if (group) list.append(controlElement("h3", "", group));
+    for (const choice of items) {
+      list.append(choiceButton(selector, choice, () => {
+        $("model-picker").close();
+        if (scope === searchIdentity()) chooseSetting(selector, choice);
+      }));
+    }
+  }
+  if (!groups.size) list.append(controlElement("p", "muted", "No models match this search."));
+}
+$("model-query").addEventListener("input", renderModelList);
+$("model-picker").addEventListener("close", () => { modelMenu = null; $("model-results").replaceChildren(); });
+$("refresh-options").addEventListener("click", () => loadThreadSettings().catch(error => notice(error.message)));
+
+function renderAgentOptions(selectors) {
+  if ($("model-picker").open) {
+    const active = selectors.find(item => item.category === "model" && item.id === modelMenu?.selector.id);
+    if (!active || modelMenu.scope !== searchIdentity() || JSON.stringify(active) !== JSON.stringify(modelMenu.selector)) {
+      $("model-picker").close();
+      if (state.threadId) notice("The model list changed. Check the current choices.");
+    } else {
+      for (const button of $("model-results").querySelectorAll("button")) button.disabled = settingsLocked() || !active.editable;
+    }
+  }
+  const options = $("agent-options");
+  const signature = JSON.stringify([searchIdentity(), selectors]);
+  if (signature !== options.dataset.signature) {
+    const restore = options.contains(document.activeElement) ? document.activeElement : null;
+    options.dataset.signature = signature;
+    options.replaceChildren();
+    for (const selector of selectors) {
+      const section = controlElement("fieldset", "agent-option");
+      section.append(controlElement("legend", "", selector.name));
+      if (selector.category === "model" && selector.choices.length) {
+        const button = controlElement("button", "browse-models", selectedValue(selector) || "Choose model");
+        button.type = "button";
+        button.setAttribute("aria-haspopup", "dialog");
+        button.addEventListener("click", () => showModelList(selector));
+        section.append(button);
+      } else if (selector.choices.length) {
+        const levels = controlElement("div", "effort-list");
+        for (const choice of selector.choices) {
+          levels.append(choiceButton(selector, choice, () => chooseSetting(selector, choice)));
+        }
+        section.append(levels);
+      } else section.append(controlElement("span", "", selectedValue(selector) || "Managed in Zed"));
+      if (!selector.editable) section.append(controlElement("small", "", state.threadSettings?.thinking_enabled === false && selector.category === "thought_level"
+        ? "Enable thinking below to change the level." : "Read-only for this session"));
+      options.append(section);
+    }
+    if (restore) {
+      const replacement = [...options.querySelectorAll("button")].find(button => button.dataset.choice === restore.dataset.choice);
+      (replacement || $("refresh-options")).focus({preventScroll:true});
+    }
+  }
+  [...options.children].forEach((section, index) => {
+    for (const button of section.querySelectorAll(".setting-choice")) button.disabled = settingsLocked() || !selectors[index].editable;
+  });
 }
 
 function renderThreadSettings() {
@@ -3785,7 +4099,7 @@ function renderThreadSettings() {
   const selected = state.threads.find((thread) => thread.thread_id === state.threadId);
   const supported = state.capabilities.includes("thread.settings")
     && state.capabilities.includes("thread.settings.update");
-  const busy = state.threadStatus && state.threadStatus !== "Idle";
+  const busy = state.threadStatus !== "Idle";
   const agent = normalizeAgent(settings?.agent || selected?.agent);
   const external = agent.kind === "external_acp";
   renderSelectedAgent();
@@ -3796,9 +4110,16 @@ function renderThreadSettings() {
   renderHeaderModel();
   const stateLabel = $("zed-settings-state");
   $("zed-settings-thread").textContent = selected?.title || "Select an exposed session to manage its native Zed options.";
+  const selectors = sessionSelectors(settings);
+  const hasModelPicker = selectors.some(row => row.category === "model");
+  $("native-settings-heading").textContent = state.threadId ? agent.name : "Session";
+  $("refresh-options").disabled = !state.threadId || !state.live || !!state.settingsBusy || !state.capabilities.includes("thread.settings");
+  renderAgentOptions(selectors);
   const model = $("zed-model");
+  model.closest(".setting-field").classList.toggle("hidden", hasModelPicker);
+  $("zed-context-usage").closest(".settings-row").classList.toggle("hidden", external && !settings?.context_usage);
   model.replaceChildren();
-  for (const item of settings?.models || []) {
+  for (const item of hasModelPicker ? [] : settings?.models || []) {
     if (typeof item.id !== "string" || typeof item.provider_id !== "string") continue;
     const option = new Option(`${item.name || item.id} · ${item.provider_id}`, `${item.provider_id}\n${item.id}`);
     option.selected = item.id === settings?.model?.id && item.provider_id === settings?.model?.provider_id;
@@ -3811,6 +4132,9 @@ function renderThreadSettings() {
     : "Unavailable";
   renderContextBudget();
   const profile = $("zed-profile");
+  const original = JSON.stringify([searchIdentity(), settings?.profile_id]);
+  const draft = profile.dataset.source === original ? profile.value : null;
+  profile.dataset.source = original;
   profile.replaceChildren();
   for (const item of settings?.profiles || []) {
     if (typeof item.id !== "string" || typeof item.name !== "string") continue;
@@ -3820,39 +4144,39 @@ function renderThreadSettings() {
     option.selected = item.id === settings.profile_id;
     profile.append(option);
   }
+  if (draft && [...profile.options].some(item => item.value === draft)) profile.value = draft;
   if (!profile.options.length) {
     const option = document.createElement("option");
     option.textContent = state.threadId ? "Unavailable" : "Select a session";
     profile.append(option);
   }
   const thinking = $("zed-thinking");
-  thinking.checked = settings?.thinking_enabled === true;
+  const thinkingSource = JSON.stringify([searchIdentity(), settings?.model, settings?.thinking_enabled, settings?.thinking_can_disable]);
+  if (thinking.dataset.source !== thinkingSource) thinking.checked = settings?.thinking_enabled === true;
+  thinking.dataset.source = thinkingSource;
   const thinkingEditable = !!settings?.thinking_supported && !!settings?.thinking_can_disable;
-  const editable = supported && !!settings && settings.editable !== false && !external && !busy && !state.settingsBusy;
-  model.disabled = !editable || !settings?.models?.length;
-  profile.disabled = !editable;
+  const editable = supported && !!settings && settings.editable !== false && !external && !settingsLocked();
+  model.disabled = hasModelPicker || !editable || !settings?.models?.length;
+  profile.disabled = !editable || !settings?.profiles?.length;
   thinking.disabled = !editable || !thinkingEditable;
-  $("save-zed-settings").disabled = !editable || (!profile.options.length && !thinkingEditable);
-  stateLabel.className = editable ? "ready" : "";
-  if (state.settingsBusy) stateLabel.textContent = "Loading";
-  else if (!state.threadId) stateLabel.textContent = "No session";
-  else if (external) stateLabel.textContent = agent.name;
-  else if (!supported) stateLabel.textContent = "Update required";
-  else if (busy) stateLabel.textContent = "Agent running";
-  else stateLabel.textContent = "Ready";
-  if (!state.threadId) {
-    $("zed-settings-help").textContent = "Select an exposed session to edit its native options.";
-  } else if (external) {
-    $("zed-settings-help").textContent = `${agent.name} owns its model, authentication, and configuration. Change those options in its desktop Zed controls; ZedLink can still stream, send, cancel, run commands, and resolve approvals.`;
-  } else if (!supported) {
-    $("zed-settings-help").textContent = "Restart the updated patched Zed build to enable native session settings.";
-  } else if (busy) {
-    $("zed-settings-help").textContent = "Settings are locked while this Agent turn is running.";
-  } else if (settings && !thinkingEditable) {
-    $("zed-settings-help").textContent = "The Agent profile is editable. This model does not expose an on/off thinking control.";
-  } else {
-    $("zed-settings-help").textContent = "Changes apply to this native Zed Agent thread. Model credentials remain in Zed.";
-  }
+  $("save-zed-settings").disabled = !editable || (profile.disabled && thinking.disabled && model.disabled);
+  $("save-zed-settings").textContent = hasModelPicker ? "Apply profile and thinking" : "Apply to Zed";
+  const writable = editable || (!settingsLocked() && selectors.some(row => row.editable));
+  stateLabel.className = writable ? "ready" : "";
+  stateLabel.textContent = !state.threadId ? "No session" : !state.live || navigator.onLine === false ? "Offline"
+    : state.settingsBusy === "saving" ? "Updating…" : state.settingsBusy ? "Loading…" : state.readOnly ? "View only"
+    : busy ? "Agent running" : writable ? "Ready" : "Read only";
+  $("zed-settings-help").textContent = !state.threadId ? "Select a shared session to see its settings."
+    : !state.live || navigator.onLine === false ? "Reconnect to change this session."
+    : state.readOnly ? "This device has view-only access."
+    : external && !selectors.length ? agent.name + " owns its model and configuration. Check the agent’s controls in desktop Zed."
+    : !supported ? "Check the desktop version and enable zedlink.allow_agent_settings in Zed."
+    : busy ? "Wait for this turn to finish before changing settings."
+    : !settings ? "Refresh choices to check this session’s settings."
+    : !writable && !state.settingsBusy ? "This session’s choices are managed in desktop Zed."
+    : !selectors.length ? "Use Apply to Zed to update this conversation."
+    : "Model and reasoning choices apply immediately to this conversation." +
+      (external && !selectors.some(row => row.category === "thought_level") ? " This model offers no separate reasoning level." : "");
 }
 
 function renderContextBudget() {
@@ -3873,39 +4197,20 @@ function renderContextBudget() {
     || !state.live || !state.commands.some((command) => command.name === "compact");
 }
 
-async function saveThreadSettings(event) {
+function saveThreadSettings(event) {
   event.preventDefault();
-  if (!state.threadId || !state.threadSettings || state.settingsBusy
-      || !state.capabilities.includes("thread.settings.update")) return;
-  const threadId = state.threadId;
+  if (settingsLocked() || !state.threadSettings?.editable || selectedAgent().kind === "external_acp") return;
+  const params = {};
   const profileId = $("zed-profile").value;
-  const thinkingEnabled = $("zed-thinking").checked;
-  const [providerId, modelId] = $("zed-model").value.split("\n", 2);
-  state.settingsBusy = true;
-  renderThreadSettings();
-  try {
-    const params = {
-      instance_id: state.instanceId, epoch: state.epoch, thread_id: threadId,
-      profile_id: profileId,
-      ...(providerId && modelId ? { provider_id: providerId, model_id: modelId } : {}),
-    };
-    if (state.threadSettings.thinking_supported && state.threadSettings.thinking_can_disable) {
-      params.thinking_enabled = thinkingEnabled;
-    }
-    const result = await rpc("thread.settings.update", params);
-    if (state.threadId !== threadId || result.thread_id !== threadId) return;
-    state.threadSettings = result;
-    notice("Native Zed session settings updated.");
-    setTimeout(() => {
-      if ($("notice").textContent === "Native Zed session settings updated.") notice("");
-    }, 4000);
-  } catch (error) {
-    notice(error.message);
-    try { await loadThreadSettings(); } catch { /* Keep the original settings error visible. */ }
-  } finally {
-    state.settingsBusy = false;
-    renderThreadSettings();
+  if (!$("zed-profile").disabled && profileId && profileId !== state.threadSettings.profile_id) params.profile_id = profileId;
+  const thinking = $("zed-thinking");
+  if (!thinking.disabled && thinking.checked !== state.threadSettings.thinking_enabled) params.thinking_enabled = thinking.checked;
+  const model = $("zed-model");
+  if (!model.disabled) {
+    const [provider, id] = model.value.split("\n", 2);
+    if (provider && id) Object.assign(params, { provider_id: provider, model_id: id });
   }
+  if (Object.keys(params).length) return requestSettings(params);
 }
 
 function resolveSlashCommand(commands, text) {
@@ -4892,7 +5197,7 @@ async function poll() {
 
 async function sendPrompt(event) {
   event.preventDefault();
-  if (state.readOnly || !state.threadId || !state.token || state.pending) return;
+  if (state.settingsBusy === "saving" || state.readOnly || !state.threadId || !state.token || state.pending) return;
   const text = $("prompt").value.trim();
   if (!text) return;
   let localConfirmed = false;
@@ -5273,9 +5578,9 @@ function renderComposerActions() {
   };
   for (const id of ["show-context", "thread-search"]) $(id).dataset.available = String(!!state.threadId);
   for (const [id, enabled] of Object.entries(available)) $("action-" + id).dataset.available = String(enabled);
-  $("action-settings").querySelector("strong").textContent = agent.kind === "zed" ? "Model & agent profile" : "Agent information";
+  $("action-settings").querySelector("strong").textContent = agent.kind === "zed" ? "Model & agent profile" : sessionSelectors(state.threadSettings).length ? "Model & reasoning" : "Agent information";
   $("action-settings").querySelector("small").textContent = agent.kind === "zed"
-    ? "Configured model, profile and thinking controls" : `${agent.name} manages its configuration in Zed`;
+    ? "Configured model, profile and thinking controls" : `Review the choices offered by ${agent.name}`;
   const textTypes = "text/*,application/json,application/xml";
   $("upload-file").accept = state.threadSettings?.supports_images === false ? textTypes : `${textTypes},image/png,image/jpeg,image/webp`;
   $("action-upload").querySelector("small").textContent = state.threadSettings?.supports_images === false
@@ -5695,6 +6000,7 @@ async function signOut() {
   safeStore.remove(pendingKey());
   safeStore.remove(selectedThreadKey());
   state.token = null;
+  $("monitor").close();
   state.pending = null;
   state.threadId = null;
   state.threadStatus = null;
@@ -5704,7 +6010,7 @@ async function signOut() {
   state.imageRecovery = null;
   state.rewindingImage = false;
   state.desktopReachable = null;
-  state.threadSettings = null;
+  clearThreadSettings();
   state.contextPaths = [];
   state.uploads = [];
   state.projectFolderEntries = null;
@@ -5772,11 +6078,21 @@ settingsNavigation.addEventListener("keydown", event => {
   selectSettingsCategory(tabs[next].dataset.settingsTab, true);
 });
 let settingsReturnToChat = false;
+let settingsTrigger = "composer-settings";
+$("quick-settings").addEventListener("click", () => {
+  closeComposerTools();
+  showMobileView("settings");
+  settingsReturnToChat = true;
+  settingsTrigger = "quick-settings";
+  $("settings-back").textContent = "Back to chat";
+  $("settings-back").focus({preventScroll: true});
+});
 $("composer-settings").addEventListener("click", openAgentPicker);
 $("agent-picker-settings").addEventListener("click", () => {
   closeAgentPicker();
   $("open-settings").click();
   settingsReturnToChat = true;
+  $("settings-back").textContent = "Back to chat";
 });
 $("open-settings").addEventListener("click", () => {
   showMobileView("settings");
@@ -5784,11 +6100,12 @@ $("open-settings").addEventListener("click", () => {
 });
 $("settings-back").addEventListener("click", () => {
   const returnToChat = settingsReturnToChat && state.threadId;
+  const trigger = settingsTrigger;
   showMobileView("sessions");
   if (returnToChat) {
     document.body.classList.remove("mobile-sessions");
     updateSidebarToggle();
-    $("composer-settings").focus({ preventScroll: true });
+    $(trigger).focus({ preventScroll: true });
   } else if (!matchMedia("(max-width: 760px)").matches) {
     $("open-settings").focus({ preventScroll: true });
   } else {
@@ -5837,6 +6154,8 @@ window.addEventListener("online", () => {
 });
 window.addEventListener("offline", () => {
   state.gatewayReachable = false;
+  renderThreadSettings();
+  renderMonitor();
   if (state.threadId) state.streamState = "reconnecting";
   renderConnectionHealth();
   updateComposerAction();
@@ -5845,6 +6164,8 @@ window.addEventListener("offline", () => {
 function showMobileView(view) {
   closeContextPanel();
   settingsReturnToChat = false;
+  settingsTrigger = "composer-settings";
+  $("settings-back").textContent = "Back to chats";
   const settings = view === "settings";
   document.body.classList.remove("mobile-connections");
   document.body.classList.toggle("mobile-settings", settings);
