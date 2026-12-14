@@ -8,7 +8,12 @@ data class ConnectionProfile(
     val route: String = "Private HTTPS",
 )
 
-data class ZedTarget(val id: String, val label: String, val available: Boolean)
+data class ZedTarget(
+    val id: String, val label: String, val available: Boolean,
+    val instance: String? = null, val epoch: String? = null,
+    val sessions: List<NativeThread>? = null, val pins: Set<String> = emptySet(),
+    val updated: Set<String> = emptySet(),
+)
 data class AgentOption(val id: String, val name: String, val kind: String)
 
 data class NativeThread(
@@ -19,7 +24,12 @@ data class NativeThread(
     val agentName: String = "Zed Agent", val retrying: Boolean = false, val failed: Boolean = false,
     val approvalCount: Int? = null, val inputCount: Int? = null,
     val isExternalAcp: Boolean = false,
+    val lastSequence: Int? = null, val lastActivityMs: Long? = null, val runningObservedMs: Long? = null,
 )
+
+internal fun ZedTarget.matchesSession(target: String?, instanceId: String?, currentEpoch: String?, threadId: String, threads: List<NativeThread>): Boolean =
+    available && id == target && !instance.isNullOrBlank() && !epoch.isNullOrBlank() &&
+        instance == instanceId && epoch == currentEpoch && threads.any { it.id == threadId }
 
 enum class SessionActivity(val label: String) {
     APPROVAL("Approval needed"), INPUT("Input needed"), FAILED("Request failed"),

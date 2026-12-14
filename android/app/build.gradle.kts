@@ -4,7 +4,12 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
+val firebaseResources = listOf("google_app_id", "google_api_key", "project_id", "gcm_defaultSenderId")
+    .associateWith { providers.gradleProperty("zedlink.$it").orNull }
+val withFirebase = firebaseResources.values.all { !it.isNullOrBlank() }
+
 android {
+    sourceSets["main"].java.srcDir(if (withFirebase) "src/firebase/java" else "src/local/java")
     namespace = "dev.zedlink.app"
     compileSdk = 35
 
@@ -12,9 +17,10 @@ android {
         applicationId = "dev.zedlink.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 21
-        versionName = "0.2.19"
-        buildConfigField("String", "UI_REVISION", "\"2026.11.30.2\"")
+        versionCode = 22
+        versionName = "0.2.20"
+        if (withFirebase) firebaseResources.forEach { (key, value) -> resValue("string", key, requireNotNull(value)) }
+        buildConfigField("String", "UI_REVISION", "\"2026.12.13.1\"")
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
     buildTypes {
@@ -32,6 +38,10 @@ android {
 }
 
 dependencies {
+    if (withFirebase) {
+        implementation(platform("com.google.firebase:firebase-bom:33.10.0"))
+        implementation("com.google.firebase:firebase-messaging")
+    }
     val composeBom = platform("androidx.compose:compose-bom:2025.01.01")
     implementation(composeBom)
     androidTestImplementation(composeBom)

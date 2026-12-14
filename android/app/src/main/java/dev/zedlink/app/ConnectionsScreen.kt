@@ -81,7 +81,7 @@ data class ConnectionDraft(
                 ConnectionSection("Workspaces · ${profile.name}")
                 if (state.targets.isEmpty()) Text("Connect to load workspaces.", color = Muted)
                 state.targets.forEach { target ->
-                    val canSwitch = (state.live || state.targetId == null) && target.available && target.id != state.targetId && !state.connectionBusy && !state.connecting
+                    val canSwitch = target.available && target.id != state.targetId && !state.connectionBusy && !state.connecting
                     val shape = RoundedCornerShape(14.dp)
                     Row(Modifier.fillMaxWidth().padding(vertical = 4.dp).heightIn(min = 56.dp).clip(shape).background(Surface)
                         .clickable(enabled = canSwitch) { model.selectTarget(target.id) }.padding(horizontal = 14.dp, vertical = 10.dp),

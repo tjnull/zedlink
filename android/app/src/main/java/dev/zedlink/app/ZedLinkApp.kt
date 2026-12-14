@@ -166,12 +166,22 @@ private fun SessionsScreen(state: AppState, model: ZedLinkViewModel, showConnect
     }.sortedWith(compareByDescending<NativeThread> { it.id in state.pinnedThreads }.thenBy { it.title.lowercase() })
     val recentThreads = if (query.isBlank() && filter == "All") state.recentThreadIds.mapNotNull { id -> threads.firstOrNull { it.id == id } }.take(3) else emptyList()
     val recentIds = recentThreads.map { it.id }.toSet()
+    val others = state.targets.filter { it.available && it.id != state.targetId }.mapNotNull { target ->
+        val rows = target.sessions.orEmpty().filter {
+            val activity = SessionActivity.from(it)
+            "${target.label} ${it.title} ${it.agentName} ${it.id}".contains(query, true) &&
+                (filter == "All" || filter == "Needs attention" && activity.attention ||
+                    filter == "Running" && activity.running || filter == "Pinned" && it.id in target.pins)
+        }.sortedByDescending { it.lastActivityMs }
+        if (rows.isEmpty()) null else target to rows
+    }
     LazyColumn(Modifier.fillMaxSize()) {
         item {
             Header("Sessions", "") {
                 IconButton(onClick = model::refresh, enabled = state.profile != null) { Icon(Icons.Default.Refresh, "Refresh sessions") }
             }
             if (state.profile != null) ConnectionStrip(state, model)
+            if (state.readOnly) Notice("View-only device")
             if (state.issue.isNotBlank()) Notice(state.issue)
             OutlinedTextField(query, { query = it }, modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
                 label = { Text("Search sessions or agents") }, leadingIcon = { Icon(Icons.Default.Search, null) },
@@ -201,7 +211,7 @@ private fun SessionsScreen(state: AppState, model: ZedLinkViewModel, showConnect
                 }
             }
         }
-        if (threads.isEmpty()) item {
+        if (threads.isEmpty() && others.isEmpty()) item {
             Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(if (state.profile == null) "Choose a connection" else if (state.threads.isEmpty()) { if (state.live) "No exposed sessions" else "Sessions unavailable" } else "No matching sessions", fontSize = 19.sp)
                 when {
@@ -229,6 +239,16 @@ private fun SessionsScreen(state: AppState, model: ZedLinkViewModel, showConnect
                     ThreadRow(thread, state.live, thread.id in state.pinnedThreads, thread.id in state.updatedThreads, { model.toggleSessionPin(thread.id) }) {
                         focusManager.clearFocus(force = true); model.selectThread(thread.id)
                     }
+                }
+            }
+        }
+        others.forEach { (target, rows) ->
+            item { SectionHeading(target.label, rows.size.toString()) }
+            items(rows) { thread ->
+                ThreadRow(thread, state.live, thread.id in target.pins, thread.id in target.updated,
+                    { model.toggleWorkspacePin(target, thread.id) }) {
+                    focusManager.clearFocus(force = true)
+                    model.selectTarget(target.id, thread.id)
                 }
             }
         }
@@ -319,6 +339,9 @@ internal fun ThreadRow(thread: NativeThread, live: Boolean, pinned: Boolean, upd
                 Text("${if (live) "" else "Last known · "}${activity.label}$count", color = tint, fontSize = 11.sp, modifier = Modifier.widthIn(max = 150.dp))
             }
             Text(thread.title, fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
+            if (activity.running && thread.runningObservedMs != null) {
+                Text("Observed for ${thread.runningObservedMs / 1000}s", color = Muted, fontSize = 12.sp)
+            } else thread.lastActivityMs?.let { Text(android.text.format.DateUtils.getRelativeTimeSpanString(it).toString(), color = Muted, fontSize = 12.sp) }
             if (updated) Text("New activity", color = Blue, fontSize = 12.sp)
         }
         IconButton(onClick = togglePin) { Icon(Icons.Default.PushPin, if (pinned) "Unpin session" else "Pin session", tint = if (pinned) Blue else Subtle, modifier = Modifier.size(18.dp)) }
@@ -409,7 +432,11 @@ private fun ConversationScreen(state: AppState, model: ZedLinkViewModel) {
                         enabled = snapshot != null, onClick = { showActions = false; searchOpen = true })
                     DropdownMenuItem(text = { Text("Agent history") }, onClick = { showActions = false; showAgentHistory = true })
                     DropdownMenuItem(text = { Text("Agent settings") }, onClick = { showActions = false; showAgentSettings = true })
-                    if (state.delivery.startsWith("Delivery unknown") && state.live && !state.sending) {
+                    if (state.pendingReview && !state.sending) {
+                        DropdownMenuItem(text = { Text("Check delivery") }, onClick = { model.restoreReceipt() })
+                        DropdownMenuItem(text = { Text("I checked Zed · clear locally") }, onClick = { model.acknowledgeReceipt() })
+                    }
+                    if (state.canRetry && state.live && !state.sending) {
                         TextButton(onClick = { model.retryPending() }) { Text("Retry original request") }
                     }
                     if (state.delivery.isNotBlank()) {
@@ -458,7 +485,7 @@ private fun ConversationScreen(state: AppState, model: ZedLinkViewModel) {
         }, { showClipboard = true; showCommands = false }, {
             showCommands = false; imagePicker.launch("image/*")
         }, { showCommands = false; pasteImage() }, { model.refresh(); showCommands = false }) { model.insertCommand(it); chosenSlashDraft = model.state.draft; showCommands = false }
-        if (state.delivery.isNotBlank() && (!state.live || state.sending || state.delivery.startsWith("Delivery unknown"))) Text(state.delivery, color = Warning, fontSize = 11.sp,
+        if (state.delivery.isNotBlank() && (!state.live || state.sending || state.pendingReview)) Text(state.delivery, color = Warning, fontSize = 11.sp,
             modifier = Modifier.fillMaxWidth().background(Surface).padding(8.dp))
         Composer(state, model, { showCommands = !showCommands; if (showCommands) model.refreshCommands() },
             { imagePicker.launch("image/*") }, imageLoading)
@@ -1082,8 +1109,8 @@ private fun Composer(state: AppState, model: ZedLinkViewModel, commands: () -> U
             model.send()
         }
     }
-    val canCancel = state.live && state.snapshot?.currentTurnId != null && "thread.cancel" in state.capabilities
-    val sendEnabled = state.live && (state.draft.isNotBlank() || state.attachments.isNotEmpty() || state.contextPaths.isNotEmpty()) && !state.sending
+    val canCancel = !state.readOnly && state.live && state.snapshot?.currentTurnId != null && "thread.cancel" in state.capabilities
+    val sendEnabled = !state.readOnly && !state.pendingReview && state.live && (state.draft.isNotBlank() || state.attachments.isNotEmpty() || state.contextPaths.isNotEmpty()) && !state.sending
     val shape = RoundedCornerShape(22.dp)
     Column(Modifier.fillMaxWidth()) {
     if (state.live) state.threadSettings?.let { settings ->

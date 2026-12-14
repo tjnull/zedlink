@@ -88,9 +88,16 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
             SettingsValue("Agent approvals channel", model.approvalNotifications.deliveryStatus().message)
             SettingsValue("Agent activity channel", model.approvalNotifications.activityDeliveryStatus().message)
         }
-        SettingsValue("Native push", "Not configured")
+        SettingsValue("Background push", if (!FirebaseAlerts.available) "Not configured in this build" else model.pushStatus.ifBlank { "Not verified" })
+        if (FirebaseAlerts.available) {
+            Text("Firebase receives a device token and generic activity alerts. Session text stays on your private connection.", color = Muted, fontSize = 12.sp)
+            Row {
+                TextButton(onClick = { model.configurePush(true) }, enabled = permission.allowed && state.live && model.pushStatus != "Updating…") { Text("Register push") }
+                TextButton(onClick = { model.configurePush(false) }, enabled = state.live && model.pushStatus != "Updating…") { Text("Disable push") }
+            }
+        }
         SettingsValue("Watch alerts", "Phone mirroring only")
-        Text("Local alerts need incoming app updates. They cannot guarantee delivery while suspended or force-stopped. FCM is not configured; browser push is the available background option.", color = Muted, fontSize = 12.sp, modifier = Modifier.padding(vertical = 8.dp))
+        Text("Local alerts need incoming app updates. They cannot guarantee delivery while suspended or force-stopped. Browser push is also available.", color = Muted, fontSize = 12.sp, modifier = Modifier.padding(vertical = 8.dp))
         state.profile?.let { profile ->
             TextButton(onClick = { context.startActivity(Intent(Intent.ACTION_VIEW, android.net.Uri.parse(profile.endpoint))) }) { Text("Set up browser push") }
         }

@@ -32,6 +32,12 @@ class GatewayClient(private val profile: ConnectionProfile, private val token: S
         return result.getString("device_id") to nextToken
     }
 
+    suspend fun updatePush(enabled: Boolean, registration: String?) {
+        verifyIdentity()
+        val response = request("/v1/notifications/fcm", JSONObject().put("enabled", enabled).put("token", registration), authorized = true)
+        if (response.getBoolean("enabled") != enabled) throw GatewayException("Push registration was not confirmed.")
+    }
+
     suspend fun rpc(method: String, params: JSONObject = JSONObject(), requestId: String = UUID.randomUUID().toString()): JSONObject {
         verifyIdentity()
         val body = JSONObject()
