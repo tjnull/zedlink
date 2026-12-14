@@ -4,6 +4,29 @@ import SwiftUI
 @testable import ZedLink
 
 final class SessionActivityTests: XCTestCase {
+    @MainActor func testOverviewScopesIdenticalSessionIDsAndSkipsOfflineRows() throws {
+        let suite = "overview-" + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let library = SessionLibrary(defaults: defaults)
+        var row: [String: Any] = ["thread_id": "shared", "last_sequence": 3, "approval_count": 1,
+                                  "status": "Generating", "agent": ["kind": "external_acp", "name": "Fixture"]]
+        var workspace: [String: Any] = ["target_id": "one", "label": "First", "available": true,
+                                         "instance_id": "first", "epoch": "epoch", "threads": [row]]
+        let target = try XCTUnwrap(ZedTarget.parse(workspace))
+        let thread = try XCTUnwrap(target.sessions?.first)
+        XCTAssertTrue(thread.isExternalACP)
+        XCTAssertEqual(SessionActivity(thread), .approval)
+        for id in ["one", "two"] {
+            library.observe([thread], profile: "gateway", target: id, selected: nil)
+        }
+        row["last_sequence"] = 4
+        library.observe(NativeThread.parse([row]), profile: "gateway", target: "two", selected: nil)
+        XCTAssertEqual(library.updated, Set([SessionLibrary.key(profile: "gateway", target: "two", thread: "shared")]))
+        workspace["available"] = false
+        XCTAssertNil(ZedTarget.parse(workspace)?.sessions)
+    }
+
     func testAuthoritativeAttentionRetryFailureAndUnknown() {
         var thread = NativeThread(id: "fixture", title: "Demo", status: "Unknown", currentTurnID: nil)
         XCTAssertEqual(SessionActivity(thread), .unknown)

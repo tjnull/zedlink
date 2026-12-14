@@ -37,6 +37,12 @@ import SwiftUI
             .tint(ZLTheme.focus)
             .toolbarBackground(ZLTheme.background, for: .navigationBar)
             .toolbarBackground(.visible, for: .navigationBar)
+            .onChange(of: session.targetID) { previous, current in
+                if previous != nil && previous != current && selectedTab == 1 { sessionsPath = [] }
+            }
+            .onChange(of: session.profile?.id) { previous, current in
+                if previous != nil && previous != current && selectedTab == 1 { sessionsPath = [] }
+            }
             .onChange(of: selectedTab) { _, _ in dismissZedLinkKeyboard() }
             .onChange(of: session.showConnections) { _, requested in
                 if requested { sessionsPath = []; selectedTab = 1; session.showConnections = false }

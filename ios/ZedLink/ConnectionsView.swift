@@ -178,7 +178,7 @@ struct ConnectionsView: View {
                                     Spacer()
                                     Text(session.targetID == target.id ? "Selected" : "Switch").font(.caption)
                                 }.padding(.vertical, 4)
-                            }.disabled(session.state != .live || !target.available || session.targetID == target.id)
+                            }.disabled(session.state == .connecting || !target.available || session.targetID == target.id)
                                 .accessibilityIdentifier("switch-target-\(target.id)")
                         }
                     }

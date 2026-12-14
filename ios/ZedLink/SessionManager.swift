@@ -4,6 +4,7 @@ import Network
 
 @MainActor final class SessionManager: ObservableObject {
     @Published private(set) var profile: ConnectionProfile?
+    @Published private(set) var readOnly = false
     @Published private(set) var targets: [ZedTarget] = []
     @Published private(set) var targetID: String?
     @Published private(set) var state: LinkState = .offline
@@ -65,7 +66,13 @@ import Network
         attachments.append(PromptAttachment(name: "image-\(attachments.count + 1).jpg", mimeType: "image/jpeg", data: data))
     }
     @Published private(set) var creatingThread = false
-    @Published private(set) var selectedThreadID: String?
+    @Published private(set) var selectedThreadID: String? {
+        didSet {
+            guard oldValue != selectedThreadID else { return }
+            guard let profile, let id = selectedThreadID else { draft = ""; return }
+            draft = UserDefaults.standard.string(forKey: draftKey(profileID: profile.id, targetID: targetID, threadID: id)) ?? ""
+        }
+    }
     @Published var notificationThreadID: String?
     @Published private(set) var delivery = ""
     @Published private(set) var issue = ""
@@ -113,13 +120,14 @@ import Network
     private var foregroundActive = true
     private var sawInitialPath = false
     private var refreshingLive = false
+    private var overviewRequest = UUID()
     private let threadExposureIssue = "The selected thread is no longer exposed in desktop Zed."
 
     private func isCancelledRequest(_ error: Error) -> Bool {
         error is CancellationError || (error as? URLError)?.code == .cancelled
     }
 
-    var canSend: Bool { state == .live && capabilities.contains("thread.send") && selectedThreadID != nil && snapshot?.threadID == selectedThreadID && pending == nil }
+    var canSend: Bool { !readOnly && state == .live && capabilities.contains("thread.send") && selectedThreadID != nil && snapshot?.threadID == selectedThreadID && pending == nil }
     func savedTargetID(for profile: ConnectionProfile) -> String? {
         UserDefaults.standard.string(forKey: targetKey(profile))
     }
@@ -134,7 +142,7 @@ import Network
     }
     func markConversationVisible() { resumeTrace?.mark("Conversation visible") }
     var canCancel: Bool {
-        state == .live && capabilities.contains("thread.cancel") && snapshot?.threadID == selectedThreadID
+        !readOnly && state == .live && capabilities.contains("thread.cancel") && snapshot?.threadID == selectedThreadID
             && snapshot?.currentTurnID != nil
     }
 
@@ -161,6 +169,7 @@ import Network
         client = nil
         profile = nil
         targets = []
+        readOnly = false
         targetID = nil
         state = .offline
         threads = []
@@ -191,7 +200,7 @@ import Network
 
     func connect(_ nextProfile: ConnectionProfile, target requestedTargetID: String? = nil,
                  routeRetryAttempt: Int = 0) async {
-        let sameProfile = profile?.gatewayID.caseInsensitiveCompare(nextProfile.gatewayID) == .orderedSame
+        let sameProfile = profile?.id == nextProfile.id && profile?.gatewayID.caseInsensitiveCompare(nextProfile.gatewayID) == .orderedSame
         let sameTarget = requestedTargetID == nil || requestedTargetID == targetID
         let previousThread = sameProfile && sameTarget ? selectedThreadID : nil
         let previousSnapshot = sameProfile && (requestedTargetID == nil || requestedTargetID == targetID) ? snapshot : nil
@@ -201,13 +210,13 @@ import Network
         let previousActivity = liveActivity
         let previousInstance = instanceID
         let previousEpoch = epoch
-        let previousPending = sameProfile ? pending : nil
+        let previousPending = sameProfile && sameTarget ? pending : nil
         let previousTarget = sameProfile ? targetID : nil
         let previousScope = operationScope
         let previousAttachments = attachments
         let previousContextPaths = contextPaths
         disconnect()
-        if !sameProfile { draft = "" }
+        draft = ""
         let current = generation
         profile = nextProfile
         state = .connecting
@@ -238,7 +247,7 @@ import Network
                 let rememberedThread = previousThread ?? UserDefaults.standard.string(forKey: selectedThreadKey(nextProfile, targetID: initialTarget))
                 var params: [String: Any] = [:]
                 if let rememberedThread { params["thread_id"] = rememberedThread }
-                if sameTarget, let previousInstance, let previousEpoch {
+                if sameProfile, sameTarget, let previousInstance, let previousEpoch {
                     params["instance_id"] = previousInstance
                     params["epoch"] = previousEpoch
                 }
@@ -255,22 +264,21 @@ import Network
                                           previousAttachments: previousAttachments, previousContextPaths: previousContextPaths,
                                           current: current)
                     return
-                } catch GatewayFailure.native("UNSUPPORTED_CAPABILITY"), GatewayFailure.native("UNKNOWN_TARGET") {
-                    // Older gateways use the established discovery and snapshot flow.
+                } catch GatewayFailure.native("UNSUPPORTED_CAPABILITY"), GatewayFailure.native("UNKNOWN_TARGET"),
+                        GatewayFailure.native("INSTANCE_UNAVAILABLE") {
+                    // Discover other workspaces even if the saved workspace is offline.
                 }
             }
             try await discoveryClient.verifyIdentity()
             guard current == generation else { return }
             resumeTrace?.mark("Gateway identity verified")
-            let registry = try await discoveryClient.rpc("instance.list")
+            let registry = try await discoveryClient.rpc("instance.list", params: ["include_sessions": true])
             guard current == generation else { return }
             guard let rows = registry["targets"] as? [[String: Any]], !rows.isEmpty else {
                 throw GatewayFailure.native("This gateway has no configured Zed targets.")
             }
-            targets = rows.compactMap { row in
-                guard let id = row["target_id"] as? String, let label = row["label"] as? String else { return nil }
-                return ZedTarget(id: id, label: label, available: row["available"] as? Bool ?? false)
-            }
+            targets = rows.compactMap(ZedTarget.parse)
+            readOnly = registry["read_only"] as? Bool == true
             let preferredTarget = requestedTargetID ?? previousTarget ?? savedTarget
                 ?? registry["default_target_id"] as? String
             let selectedTarget: ZedTarget
@@ -400,6 +408,7 @@ import Network
         if snapshot?.instanceID != instance || snapshot?.epoch != nextEpoch { snapshot = nil; lastSnapshotAt = nil }
         instanceID = instance
         epoch = nextEpoch
+        readOnly = result["read_only"] as? Bool == true
         capabilities = Set(result["capabilities"] as? [String] ?? [])
         resumeTrace?.mark("Gateway and native instance verified")
         restorePending(for: profile)
@@ -509,15 +518,35 @@ import Network
     }
 
     private func refreshTargets(current: UUID) async {
-        guard let client, let profile else { return }
+        guard current == generation, let client, let profile else { return }
+        let request = UUID()
+        overviewRequest = request
         do {
-            let result = try await GatewayClient(profile: profile, token: client.token).rpc("instance.list")
-            guard current == generation, let rows = result["targets"] as? [[String: Any]] else { return }
-            targets = rows.compactMap { row in
-                guard let id = row["target_id"] as? String, let label = row["label"] as? String else { return nil }
-                return ZedTarget(id: id, label: label, available: row["available"] as? Bool ?? false)
+            let result = try await GatewayClient(profile: profile, token: client.token).rpc("instance.list", params: ["include_sessions": true])
+            guard current == generation, overviewRequest == request, let rows = result["targets"] as? [[String: Any]] else { return }
+            targets = rows.compactMap(ZedTarget.parse)
+            readOnly = result["read_only"] as? Bool == true
+            if let target = targets.first(where: { $0.id == targetID && $0.instanceID == instanceID && $0.epoch == epoch }),
+               let summaries = target.sessions, selectedThreadID != nil {
+                threads = summaries
             }
-        } catch { /* The selected, verified target stays usable. */ }
+        } catch {
+            guard current == generation, overviewRequest == request else { return }
+            targets = targets.map { ZedTarget(id: $0.id, label: $0.label, available: $0.available) }
+        }
+    }
+
+    func openShared(_ thread: NativeThread, in target: ZedTarget) async -> Bool {
+        guard let profile, state != .connecting, targets.contains(where: { $0.id == target.id && $0.available }) else { return false }
+        await connect(profile, target: target.id)
+        guard self.profile?.id == profile.id, state == .live, targetID == target.id else { return false }
+        guard instanceID == target.instanceID, epoch == target.epoch, threads.contains(where: { $0.id == thread.id }) else {
+            issue = "The workspace changed. Refresh and choose a shared session again."
+            return false
+        }
+        await select(thread.id)
+        return self.profile?.id == profile.id && targetID == target.id && instanceID == target.instanceID &&
+            epoch == target.epoch && selectedThreadID == thread.id && snapshot?.threadID == thread.id
     }
 
     func refresh() async {
@@ -530,6 +559,7 @@ import Network
             refreshingLive = true
             defer { refreshingLive = false }
             let current = generation
+            async let refreshedTargets: Void = refreshTargets(current: current)
             do {
                 try await loadThreads(includeSummaries: false)
                 guard current == generation else { return }
@@ -542,6 +572,7 @@ import Network
                 // The poll loop keeps the authenticated route under observation.
                 // A canceled foreground refresh is not evidence that Zed went offline.
             }
+            await refreshedTargets
             return
         }
         await connect(profile)
@@ -686,24 +717,13 @@ import Network
         guard scope == operationScope else { return }
         try checkIdentity(result)
         guard let rows = result["threads"] as? [[String: Any]] else { throw GatewayFailure.invalidResponse }
-        var loaded = rows.compactMap { row -> NativeThread? in
-            guard let id = row["thread_id"] as? String else { return nil }
-            var thread = NativeThread(id: id, title: row["title"] as? String ?? "Untitled Agent thread",
-                                status: row["status"] as? String ?? "Unknown",
-                                currentTurnID: row["current_turn_id"] as? Int)
-            thread.activity = NativeAgentActivity(row["activity"], status: thread.status, currentTurnID: thread.currentTurnID)
-            let agent = row["agent"] as? [String: Any]
-            thread.agentName = agent?["name"] as? String ?? "Zed Agent"
-            thread.isExternalACP = agent?["kind"] as? String == "external_acp"
-            thread.retrying = row["retry_status"] is [String: Any]
-            thread.failed = row["had_error"] as? Bool == true || row["agent_error"] is [String: Any]
-            return thread
-        }
+        var loaded = NativeThread.parse(rows)
         if selectedThreadID == nil && includeSummaries {
             // Read-only counts, cached for five seconds; no new adapter operation.
             for index in loaded.indices {
                 guard scope == operationScope else { return }
                 var thread = loaded[index]
+                if thread.approvalCount != nil && thread.inputCount != nil { continue }
                 if let cached = summaryCache[thread.id], Date().timeIntervalSince(cached.0) < 5,
                    cached.1.currentTurnID == thread.currentTurnID, cached.1.status == thread.status {
                     thread.approvalCount = cached.1.approvalCount; thread.inputCount = cached.1.inputCount
@@ -759,9 +779,6 @@ import Network
             liveActivity = threads.first(where: { $0.id == id })?.activity ?? .ready
             commands = []
             lastCommandsRefresh = .distantPast
-            if let profile {
-                draft = UserDefaults.standard.string(forKey: draftKey(profileID: profile.id, targetID: targetID, threadID: id)) ?? ""
-            }
         }
         let scope = operationScope
         do {
@@ -1728,7 +1745,12 @@ import Network
 
     private func pollLoop(_ current: UUID) async {
         var consecutiveFailures = 0
+        var nextOverview = Date().addingTimeInterval(5)
         while !Task.isCancelled && current == generation {
+            if foregroundActive && Date() >= nextOverview {
+                nextOverview = Date().addingTimeInterval(5)
+                Task { [weak self] in await self?.refreshTargets(current: current) }
+            }
             do {
                 if let id = selectedThreadID, let client {
                     let result = try await client.rpc("thread.events", params: [
@@ -1780,6 +1802,7 @@ import Network
                     if issue != threadExposureIssue { issue = "" }
                 }
             } catch {
+                guard current == generation else { break }
                 if case GatewayFailure.native("RESYNC_REQUIRED") = error, let id = selectedThreadID {
                     snapshot = nil
                     do { try await loadSnapshot(id); state = .live }
@@ -1942,7 +1965,7 @@ import Network
     }
 
     func retryPending() async {
-        guard state == .live, let client, let pending, pending.text != nil, pending.threadID == selectedThreadID,
+        guard !readOnly, state == .live, let client, let pending, pending.text != nil, pending.threadID == selectedThreadID,
               pending.instanceID == instanceID, pending.epoch == epoch else { return }
         let scope = operationScope
         do {
@@ -1974,17 +1997,22 @@ import Network
             delivery = "Zed restarted. Delivery remains unknown; inspect the desktop thread."
             return
         }
+        let scope = operationScope
         do {
             let result = try await client.rpc("request.status", params: [
                 "instance_id": pending.instanceID, "epoch": pending.epoch,
                 "original_request_id": pending.id
             ])
+            guard scope == operationScope, self.pending?.id == pending.id else { return }
             if result["known"] as? Bool == true {
                 delivery = "Zed knows this request (\(result["outcome"] as? String ?? "unknown")); native acceptance remains provisional."
             } else {
                 delivery = "Request status is unknown. It was not resent."
             }
-        } catch { delivery = "Request status unavailable: \(error.localizedDescription)" }
+        } catch {
+            guard scope == operationScope, self.pending?.id == pending.id else { return }
+            delivery = "Request status unavailable: \(error.localizedDescription)"
+        }
     }
 
     func clearPending() {

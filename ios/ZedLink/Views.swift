@@ -48,7 +48,12 @@ struct SessionsView: View {
                 .sheet(isPresented: $showingNewSession) { NewSessionView() }
                 .navigationDestination(for: String.self) { ConversationView(threadID: $0) }
                 .onChange(of: session.threads, initial: true) { _, threads in
-                    library.observe(threads, profile: session.profile?.gatewayID ?? "", target: session.targetID ?? "", selected: session.selectedThreadID)
+                    library.observe(threads, profile: session.profile?.gatewayID ?? "", target: session.targetID ?? "", selected: navigationPath.last)
+                }
+                .onChange(of: session.targets, initial: true) { _, targets in
+                    for target in targets where target.id != session.targetID {
+                        library.observe(target.sessions ?? [], profile: session.profile?.gatewayID ?? "", target: target.id, selected: nil)
+                    }
                 }
                 .onChange(of: session.notificationThreadID) { _, thread in
                     if let thread { dismissZedLinkKeyboard(); navigationPath = [thread]; session.notificationThreadID = nil }
@@ -60,6 +65,7 @@ struct SessionsView: View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 0) {
                 connectionHeader
+                if session.readOnly { Text("View-only device").font(.caption).padding(.horizontal, 16) }
                 if session.demoPreview { Text("DEMO PREVIEW · Sample sessions, no live connection").font(.caption).foregroundStyle(ZLTheme.warning).padding(.horizontal, 16).padding(.vertical, 8) }
                 if !session.issue.isEmpty { SessionIssueBanner() }
                 if session.visibleThreads.contains(where: { thread in !session.threads.contains(where: { $0.id == thread.id }) }) {
@@ -81,11 +87,55 @@ struct SessionsView: View {
                         Hairline().padding(.leading, 16)
                     }
                 }
-                if visibleThreads.isEmpty {
-                    emptyState
-                }
+                if visibleThreads.isEmpty && otherWorkspaces.isEmpty { emptyState }
                 groupedSessions
+                ForEach(otherWorkspaces) { target in
+                    SectionLabel(target.label).padding(.horizontal, 16).padding(.top, 16)
+                    ForEach(target.sessions ?? []) { thread in
+                        sharedRow(thread, target)
+                        Hairline().padding(.leading, 16)
+                    }
+                }
             }.padding(.bottom, 16)
+        }
+    }
+
+    private func sharedKey(_ thread: NativeThread, _ target: ZedTarget) -> String {
+        SessionLibrary.key(profile: session.profile?.gatewayID ?? "", target: target.id, thread: thread.id)
+    }
+
+    private var otherWorkspaces: [ZedTarget] {
+        session.targets.compactMap { target in
+            guard target.id != session.targetID, target.available, let rows = target.sessions else { return nil }
+            var result = target
+            result.sessions = rows.filter { thread in
+                let activity = SessionActivity(thread)
+                let text = [target.label, thread.title, thread.agentName, thread.id].joined(separator: " ")
+                return (search.isEmpty || text.localizedCaseInsensitiveContains(search)) &&
+                    (filter == "All" || filter == "Needs attention" && activity.attention || filter == "Running" && activity.running ||
+                     filter == "Pinned" && library.pins.contains(sharedKey(thread, target)))
+            }.sorted { ($0.lastActivity ?? .distantPast) > ($1.lastActivity ?? .distantPast) }
+            return result.sessions?.isEmpty == false ? result : nil
+        }
+    }
+
+    private func sharedRow(_ thread: NativeThread, _ target: ZedTarget) -> some View {
+        let id = sharedKey(thread, target)
+        return HStack(spacing: 0) {
+            Button {
+                dismissZedLinkKeyboard()
+                Task {
+                    if await session.openShared(thread, in: target) {
+                        library.opened(id)
+                        navigationPath = [thread.id]
+                    }
+                }
+            } label: {
+                SessionRow(thread: thread, live: session.state == .live, updated: library.updated.contains(id))
+            }.buttonStyle(.plain).disabled(session.state == .connecting)
+            Button { library.toggle(id) } label: {
+                Image(systemName: library.pins.contains(id) ? "pin.fill" : "pin").frame(width: 44, height: 44)
+            }.accessibilityLabel(library.pins.contains(id) ? "Unpin session" : "Pin session")
         }
     }
 
@@ -240,6 +290,11 @@ private struct SessionRow: View {
                 Text(thread.agentName + " · " + (live ? "" : "Last known: ") + activityLabel +
                      (activity == .approval ? " (\(thread.approvalCount ?? 0))" : activity == .input ? " (\(thread.inputCount ?? 0))" : ""))
                     .font(.caption).foregroundStyle(tint)
+                if activity.running, let ms = thread.runningObservedMS {
+                    Text("Observed for \(ms / 1000)s").font(.caption2).foregroundStyle(ZLTheme.muted)
+                } else if let date = thread.lastActivity {
+                    Text(date, style: .relative).font(.caption2).foregroundStyle(ZLTheme.muted)
+                }
                 if updated { Text("New activity").font(.caption2).foregroundStyle(ZLTheme.focus) }
             }.frame(maxWidth: .infinity, alignment: .leading)
             Image(systemName: "chevron.right").font(.caption).foregroundStyle(ZLTheme.muted)

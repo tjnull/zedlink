@@ -32,6 +32,21 @@ struct ZedTarget: Identifiable, Equatable {
     let id: String
     let label: String
     let available: Bool
+    var instanceID: String? = nil
+    var epoch: String? = nil
+    var sessions: [NativeThread]? = nil
+
+    static func parse(_ row: [String: Any]) -> ZedTarget? {
+        guard let id = row["target_id"] as? String, let label = row["label"] as? String else { return nil }
+        var target = ZedTarget(id: id, label: label, available: row["available"] as? Bool == true)
+        if target.available, let instance = row["instance_id"] as? String, let epoch = row["epoch"] as? String,
+           let rows = row["threads"] as? [[String: Any]] {
+            target.instanceID = instance
+            target.epoch = epoch
+            target.sessions = NativeThread.parse(rows)
+        }
+        return target
+    }
 }
 
 struct AgentOption: Identifiable, Equatable {
@@ -80,6 +95,30 @@ struct NativeThread: Identifiable, Equatable {
     var approvalCount: Int? = nil
     var inputCount: Int? = nil
     var activity = NativeAgentActivity.ready
+    var lastSequence: Int? = nil
+    var lastActivity: Date? = nil
+    var runningObservedMS: Int? = nil
+
+    static func parse(_ rows: [[String: Any]]) -> [NativeThread] {
+        return rows.compactMap { row -> NativeThread? in
+            guard let id = row["thread_id"] as? String else { return nil }
+            var thread = NativeThread(id: id, title: row["title"] as? String ?? "Untitled Agent thread",
+                                status: row["status"] as? String ?? "Unknown",
+                                currentTurnID: row["current_turn_id"] as? Int)
+            thread.activity = NativeAgentActivity(row["activity"], status: thread.status, currentTurnID: thread.currentTurnID)
+            let agent = row["agent"] as? [String: Any]
+            thread.agentName = agent?["name"] as? String ?? "Zed Agent"
+            thread.isExternalACP = agent?["kind"] as? String == "external_acp"
+            thread.approvalCount = row["approval_count"] as? Int
+            thread.inputCount = row["input_count"] as? Int
+            thread.lastSequence = row["last_sequence"] as? Int
+            thread.runningObservedMS = row["running_observed_ms"] as? Int
+            if let ms = row["last_activity_ms"] as? Double { thread.lastActivity = Date(timeIntervalSince1970: ms / 1000) }
+            thread.retrying = row["retry_status"] is [String: Any] || row["retrying"] as? Bool == true
+            thread.failed = row["had_error"] as? Bool == true || row["agent_error"] is [String: Any]
+            return thread
+        }
+    }
 }
 
 struct NativeCommand: Identifiable, Equatable {

@@ -42,7 +42,7 @@ enum SessionActivity: String, CaseIterable {
         for thread in threads {
             let key = Self.key(profile: profile, target: target, thread: thread.id)
             if let previous = signatures[key], selected != thread.id,
-               previous.status != thread.status || previous.currentTurnID != thread.currentTurnID || previous.activity != thread.activity || previous.retrying != thread.retrying || previous.failed != thread.failed ||
+               previous.lastSequence != thread.lastSequence || previous.status != thread.status || previous.currentTurnID != thread.currentTurnID || previous.activity != thread.activity || previous.retrying != thread.retrying || previous.failed != thread.failed ||
                 (previous.approvalCount != nil && thread.approvalCount != nil && previous.approvalCount != thread.approvalCount) ||
                 (previous.inputCount != nil && thread.inputCount != nil && previous.inputCount != thread.inputCount) { updated.insert(key) }
             signatures[key] = thread
