@@ -293,7 +293,7 @@ struct NativeThreadSettings: Equatable {
 
 extension NativeThreadSettings {
     static func parse(_ result: [String: Any]) -> Self {
-        let external = result["configuration_owner"] == "external_agent"
+        let external = result["configuration_owner"] as? String == "external_agent"
         let revision = result["selector_revision"] as? String
         let rows = result["selectors"] as? [[String: Any]] ?? []
         var selectors = rows.compactMap { ModelSelector.parse($0, revision: revision) }
