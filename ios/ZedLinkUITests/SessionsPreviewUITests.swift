@@ -13,6 +13,10 @@ final class SessionsPreviewUITests: XCTestCase {
         XCTAssertTrue(app.staticTexts["Orbit API · Hermes Agent"].firstMatch.exists)
         XCTAssertTrue(app.staticTexts["Orbit Notes · Claude Code"].firstMatch.exists)
         XCTAssertTrue(app.buttons["inbox-notice-" + String(repeating: "a", count: 64)].exists)
+        let image = XCTAttachment(screenshot: app.screenshot())
+        image.name = "Activity-inbox-demo"
+        image.lifetime = .keepAlways
+        add(image)
         app.buttons["Done"].tap()
         XCTAssertTrue(inbox.waitForExistence(timeout: 5))
     }
