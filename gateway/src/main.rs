@@ -1441,7 +1441,6 @@ impl Gateway {
                 .filter_map(|row| row["elicitation_id"].as_str().map(str::to_owned))
                 .collect();
         }
-        let mut events = Vec::new();
         let after = previous.map(|row| row.sequence).or_else(|| {
             // A short turn can finish before its first listing. Only replay recent native
             // activity on initial discovery, and still deduplicate by its native sequence.
@@ -1450,29 +1449,56 @@ impl Gateway {
                 .filter(|last| (unix_seconds() * 1000).saturating_sub(*last) <= 15_000)
                 .map(|_| 0)
         });
+        let mut events = Vec::new();
         if let Some(after) = after.filter(|sequence| *sequence < observation.sequence) {
-            let mut cursor = params;
-            cursor["after_sequence"] = json!(after);
-            let request = json!({
-                "version": 1, "method": "thread.events", "params": cursor, "request_id": Uuid::new_v4()
-            });
-            let reply = tokio::time::timeout(
-                Duration::from_secs(2),
-                self.probe(Some(&scope.target), &request),
-            )
-            .await
-            .ok()?
-            .ok()?;
-            if let Some(result) = reply.get("result") {
-                if !matches_scope(result) {
-                    return None;
+            events = match self.notice_events(scope, after).await? {
+                Some(events) => events,
+                None => {
+                    // Re-exposure or a pruned event ring can invalidate a cursor while
+                    // newer stop events are still available. Find a valid recent suffix.
+                    let mut lower = after.max(observation.sequence.saturating_sub(65));
+                    let mut upper = observation.sequence;
+                    let mut replay = Vec::new();
+                    while upper.saturating_sub(lower) > 1 {
+                        let mid = lower + (upper - lower) / 2;
+                        match self.notice_events(scope, mid).await? {
+                            Some(events) => {
+                                upper = mid;
+                                replay = events;
+                            }
+                            None => lower = mid,
+                        }
+                    }
+                    replay
                 }
-                events = result["events"].as_array()?.clone();
-            } else if reply["error"]["code"] != "RESYNC_REQUIRED" {
-                return None;
-            }
+            };
         }
         Some((observation, events))
+    }
+
+    async fn notice_events(&self, scope: &ThreadScope, after: u64) -> Option<Option<Vec<Value>>> {
+        let request = json!({
+            "version": 1, "method": "thread.events", "request_id": Uuid::new_v4(),
+            "params": {"instance_id":scope.instance, "epoch":scope.epoch, "thread_id":scope.thread,
+                       "after_sequence":after}
+        });
+        let reply = tokio::time::timeout(
+            Duration::from_secs(2),
+            self.probe(Some(&scope.target), &request),
+        )
+        .await
+        .ok()?
+        .ok()?;
+        if let Some(result) = reply.get("result") {
+            if result["instance_id"] != scope.instance
+                || result["epoch"] != scope.epoch
+                || result["thread_id"] != scope.thread
+            {
+                return None;
+            }
+            return Some(Some(result["events"].as_array()?.clone()));
+        }
+        (reply["error"]["code"] == "RESYNC_REQUIRED").then_some(None)
     }
 
     async fn notification_monitor(&self) {
