@@ -59,6 +59,26 @@ final class ZedLinkAPNsDelegate: NSObject, UIApplicationDelegate {
 
     func setNativePushStatus(_ message: String) { nativePushStatus = message }
 
+    func receiveInbox(_ events: [AgentNotice], gateway: String, announce: Bool) {
+        for event in events.reversed() {
+            guard turnReceipts.claimNotice(gateway: gateway, id: event.id),
+                  announce, enabled, permitted else { continue }
+            let age = Date().timeIntervalSince(event.created)
+            guard age >= -60 && age < 120 else { continue }
+            let content = UNMutableNotificationContent()
+            content.title = "ZedLink · \(event.kind.title)"
+            content.body = "Open the session in ZedLink to review."
+            content.sound = .default
+            content.categoryIdentifier = "ZEDLINK_REVIEW"
+            content.userInfo = event.routingData(gateway: gateway)
+            configurePresentation(content, gateway: gateway, target: event.target, thread: event.thread)
+            UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: event.id, content: content, trigger: nil)) { error in
+                guard let error else { return }
+                Task { @MainActor in self.lastError = error.localizedDescription }
+            }
+        }
+    }
+
     func refreshStatus() async {
         let settings = await UNUserNotificationCenter.current().notificationSettings()
         permitted = [.authorized, .provisional, .ephemeral].contains(settings.authorizationStatus)
@@ -334,7 +354,8 @@ final class ZedLinkAPNsDelegate: NSObject, UIApplicationDelegate {
         }
         Task { @MainActor in
             if response.actionIdentifier != UNNotificationDismissActionIdentifier {
-                self.responses.enqueue(id: response.notification.request.identifier, data: data, action: self.enabled ? response.actionIdentifier : "review")
+                let id = data["event"].map { (data["gateway"] ?? "") + ":" + $0 } ?? response.notification.request.identifier
+                self.responses.enqueue(id: id, data: data, action: self.enabled ? response.actionIdentifier : "review")
             }
             // Acknowledge OS delivery promptly; network readiness is handled by the app.
             completionHandler()

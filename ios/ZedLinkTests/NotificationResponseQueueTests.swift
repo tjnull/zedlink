@@ -70,4 +70,32 @@ import XCTest
         }
     }
 
+    func testScopedPushCanOnlyOpenReviewAndCannotReplay() throws {
+        let suite = "notification-test-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let queue = NotificationResponseQueue(defaults: defaults, now: { 1000 })
+        let push = ["type": "push", "gateway": "gateway", "target": "other-workspace",
+                    "thread": "shared-id", "instance": "instance", "epoch": "epoch", "event": "event", "created": "1000"]
+        queue.enqueue(id: "event", data: push, action: "approve")
+        let result = try XCTUnwrap(queue.claim())
+        XCTAssertEqual(result.data["target"], "other-workspace")
+        XCTAssertEqual(result.action, "review")
+        queue.enqueue(id: "event", data: push, action: "deny")
+        XCTAssertNil(queue.claim())
+        queue.enqueue(id: "missing-epoch", data: push.filter { $0.key != "epoch" }, action: "review")
+        XCTAssertNil(queue.claim())
+    }
+
+    func testOlderPushAndDeliveryTestCanOpen() throws {
+        let suite = "notification-test-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let queue = NotificationResponseQueue(defaults: defaults, now: { 1000 })
+        queue.enqueue(id: "legacy-route", data: ["type": "push", "gateway": "gateway", "target": "target", "thread": "thread"], action: "review")
+        queue.enqueue(id: "test", data: ["type": "push_test", "gateway": "gateway"], action: "review")
+        XCTAssertEqual(queue.claim()?.data["type"], "push")
+        XCTAssertEqual(queue.claim()?.data["type"], "push_test")
+    }
+
 }

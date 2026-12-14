@@ -1,0 +1,67 @@
+import Foundation
+
+struct AgentNotice: Identifiable, Equatable {
+    enum Kind: String {
+        case approval, input, completed, cancelled, refused, failed, stopped
+        case requestLimit = "request_limit"
+        case outputLimit = "output_limit"
+
+        var title: String {
+            switch self {
+            case .approval: "Approval needed"
+            case .input: "Input needed"
+            case .completed: "Turn completed"
+            case .cancelled: "Turn cancelled"
+            case .requestLimit: "Turn request limit reached"
+            case .outputLimit: "Output limit reached"
+            case .refused: "Request refused"
+            case .failed: "Agent request failed"
+            case .stopped: "Turn stopped"
+            }
+        }
+
+        var symbol: String {
+            switch self {
+            case .approval: "hand.raised"
+            case .input: "questionmark.bubble"
+            case .completed: "checkmark.circle"
+            case .cancelled: "stop.circle"
+            default: "exclamationmark.circle"
+            }
+        }
+    }
+
+    let id: String
+    let kind: Kind
+    let target: String
+    let instance: String
+    let epoch: String
+    let thread: String
+    let created: Date
+
+    init?(_ fields: [String: Any]) {
+        guard let id = fields["id"] as? String, id.utf8.count == 64,
+              id.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }),
+              let rawKind = fields["kind"] as? String, let kind = Kind(rawValue: rawKind),
+              let target = Self.field(fields, "target"), let instance = Self.field(fields, "instance"),
+              let epoch = Self.field(fields, "epoch"), let thread = Self.field(fields, "thread"),
+              let timestamp = fields["created"] as? Double, timestamp.isFinite, timestamp > 0 else { return nil }
+        self.id = id
+        self.kind = kind
+        self.target = target
+        self.instance = instance
+        self.epoch = epoch
+        self.thread = thread
+        created = Date(timeIntervalSince1970: timestamp)
+    }
+
+    private static func field(_ fields: [String: Any], _ name: String) -> String? {
+        guard let value = fields[name] as? String, !value.isEmpty, value.utf8.count <= 512 else { return nil }
+        return value
+    }
+
+    func routingData(gateway: String) -> [String: String] {
+        ["type": "push", "event": id, "kind": kind.rawValue, "gateway": gateway, "target": target,
+         "instance": instance, "epoch": epoch, "thread": thread, "created": String(created.timeIntervalSince1970)]
+    }
+}

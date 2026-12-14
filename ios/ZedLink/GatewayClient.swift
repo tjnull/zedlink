@@ -162,7 +162,7 @@ struct GatewayClient {
         // Recheck before every authenticated call. A changed endpoint never receives the token.
         try await verifyIdentity()
         var envelope: [String: Any] = ["version": 1, "request_id": requestID, "method": method, "params": params]
-        if method != "instance.list", let targetID { envelope["target_id"] = targetID }
+        if !["instance.list", "notifications.inbox"].contains(method), let targetID { envelope["target_id"] = targetID }
         let object = try await call("/v1/rpc", payload: envelope, authorized: true)
         guard object["version"] as? Int == 1, object["request_id"] as? String == requestID else {
             throw GatewayFailure.invalidResponse

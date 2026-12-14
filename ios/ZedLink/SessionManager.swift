@@ -74,6 +74,11 @@ import Network
         }
     }
     @Published var notificationThreadID: String?
+    @Published private(set) var noticeInbox: [AgentNotice] = []
+    @Published private(set) var noticeInboxIssue = ""
+    private var noticeInboxSupported: Bool?
+    private var noticeInboxRequest: UUID?
+    private var inboxLoadedGateway: String?
     @Published private(set) var delivery = ""
     @Published private(set) var issue = ""
     @Published private(set) var controlsIssue = ""
@@ -187,6 +192,10 @@ import Network
         editReview = nil
         threadSettings = nil
         ApprovalNotifications.shared.clear()
+        noticeInbox = []
+        noticeInboxIssue = ""
+        noticeInboxSupported = nil
+        noticeInboxRequest = nil
         previewRequest = UUID(); previewReadable = false; previewLoading = false; previewTruncated = false; projectFilesTruncated = false
         projectFolderEntries = nil; directoryRequest = UUID()
         projectFiles = []; changes = []; changesRevision = nil; terminals = []; terminalSnapshot = nil; configuredTasks = []; debuggerCatalog = []; debuggerSessions = []; previewTitle = ""; previewContent = ""; contextPaths = []
@@ -536,6 +545,50 @@ import Network
         }
     }
 
+    func refreshNoticeInbox() async {
+        guard state == .live, !demoPreview, let profile, let client,
+              noticeInboxSupported != false, noticeInboxRequest == nil else { return }
+        let request = UUID()
+        noticeInboxRequest = request
+        let current = generation
+        defer { if noticeInboxRequest == request { noticeInboxRequest = nil } }
+        do {
+            let result = try await client.rpc("notifications.inbox")
+            guard current == generation, noticeInboxRequest == request else { return }
+            guard let gateway = result["gateway_id"] as? String,
+                  gateway.caseInsensitiveCompare(profile.gatewayID) == .orderedSame,
+                  let events = result["events"] as? [[String: Any]],
+                  let pushEnabled = result["push_enabled"] as? Bool else { throw GatewayFailure.invalidResponse }
+            let rows = events.compactMap(AgentNotice.init)
+            noticeInbox = rows
+            noticeInboxIssue = ""
+            noticeInboxSupported = true
+            let announce = inboxLoadedGateway == gateway && !pushEnabled
+            inboxLoadedGateway = gateway
+            ApprovalNotifications.shared.receiveInbox(rows, gateway: gateway, announce: announce)
+        } catch GatewayFailure.native("UNSUPPORTED_CAPABILITY") {
+            guard current == generation, noticeInboxRequest == request else { return }
+            noticeInboxSupported = false
+            noticeInboxIssue = "Update the gateway to see recent alerts here."
+        } catch {
+            guard current == generation, noticeInboxRequest == request, !isCancelledRequest(error) else { return }
+            noticeInboxIssue = "Could not refresh recent alerts. Pull to retry."
+        }
+    }
+
+    func reviewNotice(_ notice: AgentNotice) async -> Bool {
+        guard let gateway = profile?.gatewayID else { return false }
+        return await openNotificationThread(notice.routingData(gateway: gateway))
+    }
+
+    func openCurrentAttention(_ threadID: String) async -> Bool {
+        guard let profile, let targetID, let instanceID, let epoch else { return false }
+        return await openNotificationThread([
+            "gateway": profile.gatewayID, "target": targetID, "instance": instanceID,
+            "epoch": epoch, "thread": threadID
+        ])
+    }
+
     func openShared(_ thread: NativeThread, in target: ZedTarget) async -> Bool {
         guard let profile, state != .connecting, targets.contains(where: { $0.id == target.id && $0.available }) else { return false }
         await connect(profile, target: target.id)
@@ -560,6 +613,7 @@ import Network
             defer { refreshingLive = false }
             let current = generation
             async let refreshedTargets: Void = refreshTargets(current: current)
+            async let refreshedInbox: Void = refreshNoticeInbox()
             do {
                 try await loadThreads(includeSummaries: false)
                 guard current == generation else { return }
@@ -573,6 +627,7 @@ import Network
                 // A canceled foreground refresh is not evidence that Zed went offline.
             }
             await refreshedTargets
+            await refreshedInbox
             return
         }
         await connect(profile)
@@ -646,7 +701,18 @@ import Network
     func loadDemoPreview() {
         disconnect(); demoPreview = true
         profile = ConnectionProfile(id: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!, name: "Demo workstation", route: .local, endpoint: "https://demo.invalid", gatewayID: "demo")
-        targetID = "demo-workspace"; targets = [ZedTarget(id: "demo-workspace", label: "Orbit Notes", available: false)]
+        targetID = "demo-workspace"
+        let sharedReview = NativeThread(id: "demo-review", title: "Review API changes", status: "Generating",
+                                        currentTurnID: 1, agentName: "Hermes Agent", isExternalACP: true, inputCount: 1)
+        targets = [
+            ZedTarget(id: "demo-workspace", label: "Orbit Notes", available: false),
+            ZedTarget(id: "demo-api", label: "Orbit API", available: true, sessions: [sharedReview])
+        ]
+        capabilities = ["thread.create"]
+        noticeInbox = [AgentNotice([
+            "id": String(repeating: "a", count: 64), "target": "demo-api", "instance": "demo-instance",
+            "epoch": "demo-epoch", "thread": sharedReview.id, "kind": "input", "created": Date().timeIntervalSince1970
+        ])].compactMap { $0 }
         state = .live
         threads = [
             NativeThread(id: "demo-review", title: "Review deployment changes", status: "Generating", currentTurnID: 1, agentName: "Claude Code", approvalCount: 2, inputCount: 0),
@@ -1043,7 +1109,7 @@ import Network
         if snapshotChanged || Date().timeIntervalSince(lastSnapshotAt ?? .distantPast) >= 5 {
             lastSnapshotAt = Date()
         }
-        if let profile, let targetID, let instanceID, let epoch {
+        if noticeInboxSupported == false, let profile, let targetID, let instanceID, let epoch {
             ApprovalNotifications.shared.update(gateway: profile.gatewayID, target: targetID,
                 instance: instanceID, epoch: epoch, thread: id, approvals: approvals, allowActions: capabilities.contains("approval.respond"),
                 activity: liveActivity, turnID: nativeTurnID, agentError: snapshot?.agentError)
@@ -1063,7 +1129,7 @@ import Network
     }
 
     private func notifyTurnEvents(_ events: [[String: Any]], threadID: String) {
-        guard let profile, let targetID, let instanceID, let epoch else { return }
+        guard noticeInboxSupported == false, let profile, let targetID, let instanceID, let epoch else { return }
         ApprovalNotifications.shared.notifyTurnEvents(gateway: profile.gatewayID, target: targetID,
             instance: instanceID, epoch: epoch, thread: threadID, events: events)
     }
@@ -1088,7 +1154,7 @@ import Network
             guard scope == operationScope else { return }
             let rows = result["elicitations"] as? [[String: Any]] ?? []
             elicitations = rows.compactMap(Self.decodeElicitation)
-            if let profile, let targetID, let instanceID, let epoch {
+            if noticeInboxSupported == false, let profile, let targetID, let instanceID, let epoch {
                 ApprovalNotifications.shared.notifyInputs(gateway: profile.gatewayID, target: targetID,
                     instance: instanceID, epoch: epoch, thread: id, inputIDs: elicitations.map(\.id))
             }
@@ -1787,6 +1853,7 @@ import Network
             if foregroundActive && Date() >= nextOverview {
                 nextOverview = Date().addingTimeInterval(5)
                 Task { [weak self] in await self?.refreshTargets(current: current) }
+                Task { [weak self] in await self?.refreshNoticeInbox() }
             }
             do {
                 if let id = selectedThreadID, let client {
@@ -1893,6 +1960,49 @@ import Network
         }
     }
 
+    private func openNotificationThread(_ data: [String: String]) async -> Bool {
+        guard let profile, data["gateway"]?.caseInsensitiveCompare(profile.gatewayID) == .orderedSame,
+              let target = data["target"], let thread = data["thread"], !target.isEmpty, !thread.isEmpty else {
+            issue = "Open the paired gateway for this alert to review the session."
+            notificationNeedsWorkspace = true
+            return false
+        }
+        let expectedInstance = data["instance"]
+        let expectedEpoch = data["epoch"]
+        if target != targetID || state != .live {
+            // An alert is an explicit workspace selection. This uses the active paired route.
+            await connect(profile, target: target)
+        } else {
+            let current = generation
+            do {
+                try await loadThreads(includeSummaries: false)
+                guard current == generation else { return false }
+            } catch {
+                if current == generation && !isCancelledRequest(error) {
+                    issue = "Could not verify the alert’s session. Reconnect and review it from Sessions."
+                    notificationNeedsWorkspace = true
+                }
+                return false
+            }
+        }
+        guard self.profile?.id == profile.id, state == .live, targetID == target,
+              expectedInstance == nil || instanceID == expectedInstance,
+              expectedEpoch == nil || epoch == expectedEpoch,
+              threads.contains(where: { $0.id == thread }) else {
+            issue = "The alert’s session is unavailable or has been restarted. Refresh to see current sessions."
+            notificationNeedsWorkspace = true
+            return false
+        }
+        let current = generation
+        await select(thread)
+        guard current == generation, targetID == target, selectedThreadID == thread,
+              let snapshot, snapshot.threadID == thread, snapshot.instanceID == instanceID, snapshot.epoch == epoch else {
+            return false
+        }
+        if notificationNeedsWorkspace { clearIssue() }
+        return true
+    }
+
     func handleApprovalNotification(_ data: [String: String], action: String) async {
         // Foreground refresh can overlap an alert opened during connection restoration.
         for _ in 0..<80 {
@@ -1900,21 +2010,18 @@ import Network
             do { try await Task.sleep(nanoseconds: 250_000_000) } catch { return }
         }
         guard state != .connecting else { issue = "Connection is still restoring. Open the session to review current requests."; return }
-        if state != .live { await refresh() }
-        guard state == .live else { issue = "Reconnect before reviewing this notification."; return }
-        if data["type"] == "push_test" { return }
-        if data["type"] == "push" {
-            guard data["gateway"]?.caseInsensitiveCompare(profile?.gatewayID ?? "") == .orderedSame,
-                  data["target"] == targetID,
-                  let thread = data["thread"], threads.contains(where: { $0.id == thread }) else {
-                issue = "Choose the notification's paired workspace, then refresh to review its current state."
-                notificationNeedsWorkspace = true
-                return
+        if data["type"] == "push_test" {
+            if data["gateway"]?.caseInsensitiveCompare(profile?.gatewayID ?? "") == .orderedSame {
+                ApprovalNotifications.shared.setNativePushStatus("Registered with gateway · test received")
             }
-            if notificationNeedsWorkspace { clearIssue() }
-            notificationThreadID = thread
             return
         }
+        if data["type"] == "push" {
+            if await openNotificationThread(data) { notificationThreadID = data["thread"] }
+            return
+        }
+        if state != .live { await refresh() }
+        guard state == .live else { issue = "Reconnect before reviewing this notification."; return }
         guard data["gateway"] == profile?.gatewayID, data["target"] == targetID,
               data["instance"] == instanceID, data["epoch"] == epoch,
               let thread = data["thread"], threads.contains(where: { $0.id == thread }) else {

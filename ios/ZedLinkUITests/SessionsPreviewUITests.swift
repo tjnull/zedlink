@@ -2,6 +2,53 @@ import XCTest
 
 /// Isolated presentation fixture, never evidence of native agent integration.
 final class SessionsPreviewUITests: XCTestCase {
+    func testInboxShowsPendingAndRecentAlertsAcrossProjects() {
+        let app = XCUIApplication()
+        app.launchArguments = ["--zedlink-demo"]
+        app.launch()
+        let inbox = app.buttons["session-inbox"]
+        XCTAssertTrue(inbox.waitForExistence(timeout: 10))
+        inbox.tap()
+        XCTAssertTrue(app.navigationBars["Activity inbox"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["Orbit API · Hermes Agent"].exists)
+        XCTAssertTrue(app.staticTexts["Orbit Notes · Claude Code"].exists)
+        XCTAssertTrue(app.buttons["inbox-notice-" + String(repeating: "a", count: 64)].exists)
+        app.buttons["Done"].tap()
+        XCTAssertTrue(inbox.waitForExistence(timeout: 5))
+    }
+
+    func testNewSessionUsesToolbarAndShowsWorkspace() {
+        let app = XCUIApplication()
+        app.launchArguments = ["--zedlink-demo", "-zedlink.appearance", "light"]
+        app.launch()
+        let create = app.navigationBars["Sessions"].buttons["new-session"]
+        XCTAssertTrue(create.waitForExistence(timeout: 10))
+        XCTAssertEqual(app.buttons.matching(identifier: "new-session").count, 1)
+        let firstSession = app.staticTexts["Review deployment changes"]
+        XCTAssertTrue(firstSession.exists)
+        XCTAssertLessThan(firstSession.frame.midY, app.frame.maxY)
+        create.tap()
+        XCTAssertTrue(app.navigationBars["New Session"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.descendants(matching: .any)["new-session-workspace"].exists)
+        XCTAssertFalse(app.buttons["Create"].isEnabled)
+        app.buttons["Cancel"].tap()
+        XCTAssertTrue(create.waitForExistence(timeout: 5))
+    }
+
+    func testWorkspaceSearchUsesProjectAndKeepsSessionIDsSeparate() {
+        let app = XCUIApplication()
+        app.launchArguments = ["--zedlink-demo"]
+        app.launch()
+        let active = app.buttons["thread-demo-review"]
+        XCTAssertTrue(active.waitForExistence(timeout: 10))
+        let search = app.searchFields.firstMatch
+        search.tap()
+        search.typeText("Orbit API")
+        XCTAssertTrue(active.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["shared-thread-demo-api-demo-review"].exists)
+        XCTAssertTrue(app.staticTexts["Orbit API · Hermes Agent"].exists)
+    }
+
     func testFiltersPinsAndDemoIdentity() {
         let app = XCUIApplication()
         app.launchArguments = ["--zedlink-demo", "-zedlink.appearance", "dark"]
