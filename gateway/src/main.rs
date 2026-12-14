@@ -1,4 +1,5 @@
 mod agent_artwork;
+mod fcm;
 
 use anyhow::{Context, Result, bail};
 use axum::{
@@ -17,7 +18,7 @@ use base64::{
     Engine as _,
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
 };
-use futures_util::SinkExt;
+use futures_util::{SinkExt, StreamExt, stream};
 use isahc::{
     HttpClient,
     config::{RedirectPolicy, VersionNegotiation},
@@ -78,6 +79,7 @@ struct Inner {
     shutdown: Arc<Notify>,
     push_client: IsahcWebPushClient,
     apns: Option<ApnsProvider>,
+    fcm: Option<fcm::Provider>,
 }
 struct ApnsProvider {
     team_id: String,
@@ -102,6 +104,8 @@ struct Persisted {
     push_subscriptions: Vec<PushSubscription>,
     #[serde(default)]
     apns_devices: Vec<ApnsDevice>,
+    #[serde(default)]
+    fcm_devices: Vec<fcm::Registration>,
 }
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 struct ApnsDevice {
@@ -111,6 +115,8 @@ struct ApnsDevice {
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct Device {
+    #[serde(default)]
+    read_only: bool,
     id: Uuid,
     name: String,
     digest: String,
@@ -315,6 +321,7 @@ fn application(state: Gateway) -> Router {
             "/v1/notifications/apns",
             get(apns_status).post(apns_register).delete(apns_unregister),
         )
+        .route("/v1/notifications/fcm", post(fcm::update))
         .route("/v1/notifications/apns/test", post(apns_test))
         .layer(DefaultBodyLimit::max(MAX_RPC))
         .with_state(state)
@@ -516,12 +523,15 @@ async fn main() -> Result<()> {
             let command = match args[2].as_str() {
                 "pair-code" if args.len() == 3 => json!({"method":"pair-code"}),
                 "pair-short-code" if args.len() == 3 => json!({"method":"pair-short-code"}),
+                "access" if args.len() == 5 && matches!(args[4].as_str(), "view" | "control") => {
+                    json!({"method":"access","device_id":args[3],"read_only":args[4]=="view"})
+                }
                 "devices" if args.len() == 3 => json!({"method":"devices"}),
                 "reload-tls" if args.len() == 3 => json!({"method":"reload-tls"}),
                 "shutdown" if args.len() == 3 => json!({"method":"shutdown"}),
                 "revoke" if args.len() == 4 => json!({"method":"revoke","device_id":args[3]}),
                 _ => bail!(
-                    "admin STATE_DIR pair-code|pair-short-code|devices|reload-tls|shutdown|revoke DEVICE_ID"
+                    "admin STATE_DIR pair-code|pair-short-code|devices|reload-tls|shutdown|revoke DEVICE_ID|access DEVICE_ID view|control"
                 ),
             };
             let mut stream = UnixStream::connect(Path::new(&args[1]).join("admin.sock")).await?;
@@ -535,7 +545,7 @@ async fn main() -> Result<()> {
             Ok(())
         }
         _ => bail!(
-            "serve PRIVATE_IP:PORT CERT_PEM KEY_PEM PROBE_SOCKET STATE_DIR | serve-routes LISTENERS_JSON PROBE_SOCKET STATE_DIR | serve-targets LISTENERS_JSON TARGETS_JSON STATE_DIR | admin STATE_DIR pair-code|pair-short-code|devices|reload-tls|shutdown|revoke DEVICE_ID"
+            "serve PRIVATE_IP:PORT CERT_PEM KEY_PEM PROBE_SOCKET STATE_DIR | serve-routes LISTENERS_JSON PROBE_SOCKET STATE_DIR | serve-targets LISTENERS_JSON TARGETS_JSON STATE_DIR | admin STATE_DIR pair-code|pair-short-code|devices|reload-tls|shutdown|revoke DEVICE_ID|access DEVICE_ID view|control"
         ),
     }
 }
@@ -853,6 +863,7 @@ impl Gateway {
                 vapid_private_key: new_vapid_private_key(),
                 push_subscriptions: vec![],
                 apns_devices: vec![],
+                fcm_devices: vec![],
             };
             save(&directory, &initial)?;
             initial
@@ -878,6 +889,7 @@ impl Gateway {
             shutdown: Arc::new(Notify::new()),
             push_client: IsahcWebPushClient::new().context("Web Push client unavailable")?,
             apns: ApnsProvider::from_environment()?,
+            fcm: fcm::Provider::from_environment()?,
         })))
     }
     async fn authorize(&self, headers: &HeaderMap) -> Option<Uuid> {
@@ -955,36 +967,92 @@ impl Gateway {
         Ok(response)
     }
 
-    async fn instance_list(&self) -> Value {
-        let mut targets = Vec::with_capacity(self.0.targets.len());
-        for target in &self.0.targets {
-            let request = json!({
-                "version": 1,
-                "request_id": Uuid::new_v4().to_string(),
-                "method": "instance.info",
-                "params": {},
-            });
-            let mut item = json!({
-                "target_id": target.id,
-                "label": target.label,
-                "available": false,
-            });
-            if let Ok(response) = self.probe(Some(&target.id), &request).await
-                && let Some(result) = response.get("result")
+    async fn target_summary(&self, target: &ProbeTarget, include_sessions: bool) -> Value {
+        let mut item = json!({"target_id": target.id, "label": target.label, "available": false});
+        let read = |method: &str, params: Value| {
+            json!({
+                "version":1, "request_id":Uuid::new_v4().to_string(), "method":method, "params":params
+            })
+        };
+        let Ok(Ok(response)) = tokio::time::timeout(
+            Duration::from_secs(2),
+            self.probe(Some(&target.id), &read("instance.info", json!({}))),
+        )
+        .await
+        else {
+            return item;
+        };
+        let info = &response["result"];
+        if !info["instance_id"].is_string() || !info["epoch"].is_string() {
+            return item;
+        }
+        item["available"] = json!(true);
+        for field in ["instance_id", "epoch", "capabilities", "project"] {
+            if let Some(value) = info.get(field) {
+                item[field] = value.clone();
+            }
+        }
+        if include_sessions {
+            let scope = json!({"instance_id":info["instance_id"], "epoch":info["epoch"]});
+            if let Ok(Ok(reply)) = tokio::time::timeout(
+                Duration::from_secs(2),
+                self.probe(Some(&target.id), &read("thread.list", scope)),
+            )
+            .await
+                && reply["result"]["instance_id"] == info["instance_id"]
+                && reply["result"]["epoch"] == info["epoch"]
+                && let Some(rows) = reply["result"]["threads"].as_array()
             {
-                item["available"] = json!(true);
-                for field in ["instance_id", "epoch", "capabilities", "project"] {
-                    if let Some(value) = result.get(field) {
-                        item[field] = value.clone();
-                    }
+                // Never include tool details, transcripts or full error messages in the overview.
+                let summaries = rows
+                    .iter()
+                    .map(|thread| {
+                        let mut summary = json!({});
+                        for field in [
+                            "thread_id",
+                            "title",
+                            "status",
+                            "agent",
+                            "current_turn_id",
+                            "had_error",
+                            "last_sequence",
+                            "last_activity_ms",
+                            "running_observed_ms",
+                            "approval_count",
+                            "input_count",
+                        ] {
+                            if let Some(value) = thread.get(field) {
+                                summary[field] = value.clone();
+                            }
+                        }
+                        summary["retrying"] = json!(thread["retry_status"].is_object());
+                        if let Some(phase) = thread["activity"]["phase"].as_str() {
+                            summary["activity"] = json!({"phase":phase});
+                        }
+                        summary
+                    })
+                    .collect::<Vec<_>>();
+                item["threads"] = json!(summaries);
+                if serde_json::to_vec(&item).map_or(true, |encoded| encoded.len() > 48 * 1024) {
+                    item["threads"] = Value::Null;
                 }
             }
-            targets.push(item);
         }
-        json!({
-            "targets": targets,
-            "default_target_id": self.0.targets.first().map(|target| target.id.as_str()),
-        })
+        item
+    }
+
+    async fn instance_list(&self, include_sessions: bool) -> Value {
+        let targets = stream::iter(
+            self.0
+                .targets
+                .iter()
+                .map(|target| self.target_summary(target, include_sessions))
+                .collect::<Vec<_>>(),
+        )
+        .buffered(4)
+        .collect::<Vec<_>>()
+        .await;
+        json!({"targets": targets, "default_target_id": self.0.targets.first().map(|target| target.id.as_str())})
     }
     async fn admin_server(&self) -> Result<()> {
         let path = self.0.directory.join("admin.sock");
@@ -1062,13 +1130,30 @@ impl Gateway {
                 json!({"code":code,"pairing_id":id,
                     "watch_token":hex::encode(watch_token),"expires_seconds":PAIR_TTL.as_secs()})
             }
+            Some("access") => {
+                let id = Uuid::parse_str(request["device_id"].as_str().context("missing device")?)?;
+                let read_only = request["read_only"]
+                    .as_bool()
+                    .context("missing access level")?;
+                let mut persisted = self.0.persisted.lock().await;
+                let mut next = persisted.clone();
+                if let Some(device) = next.devices.iter_mut().find(|device| device.id == id) {
+                    device.read_only = read_only;
+                    save(&self.0.directory, &next)?;
+                    *persisted = next;
+                    json!({"updated":true, "read_only":read_only})
+                } else {
+                    json!({"updated":false})
+                }
+            }
             Some("devices") => {
                 let persisted = self.0.persisted.lock().await;
                 json!({"gateway_id":persisted.gateway_id,
                     "devices":persisted.devices.iter().map(|device| json!({
                         "id":device.id,
-                        "name":device.name,
+                        "name":device.name, "read_only":device.read_only,
                         "notifications":persisted.push_subscriptions.iter().any(|subscription| subscription.device_id == device.id)
+                            || persisted.fcm_devices.iter().any(|row|row.device_id==device.id)
                             || persisted.apns_devices.iter().any(|registration| registration.device_id == device.id)
                     })).collect::<Vec<_>>()})
             }
@@ -1096,6 +1181,7 @@ impl Gateway {
                 let mut persisted = self.0.persisted.lock().await;
                 let mut next = persisted.clone();
                 let before = next.devices.len();
+                next.fcm_devices.retain(|row| row.device_id != id);
                 next.devices.retain(|device| device.id != id);
                 next.push_subscriptions
                     .retain(|subscription| subscription.device_id != id);
@@ -1177,6 +1263,7 @@ impl Gateway {
         let persisted = self.0.persisted.lock().await;
         let subscriptions = persisted.push_subscriptions.clone();
         let apns_devices = persisted.apns_devices.clone();
+        let fcm_devices = persisted.fcm_devices.clone();
         let gateway_id = persisted.gateway_id.to_string();
         drop(persisted);
         let mut stale = HashSet::new();
@@ -1196,6 +1283,23 @@ impl Gateway {
                 .retain(|record| !stale.contains(&record.subscription.endpoint));
             if save(&self.0.directory, &next).is_ok() {
                 *persisted = next;
+            }
+        }
+        if let Some(provider) = &self.0.fcm {
+            for registration in fcm_devices {
+                if matches!(
+                    provider.send(&registration, body).await,
+                    Ok(PushOutcome::Stale)
+                ) {
+                    let mut persisted = self.0.persisted.lock().await;
+                    let mut next = persisted.clone();
+                    next.fcm_devices.retain(|row| {
+                        row.device_id != registration.device_id || row.token != registration.token
+                    });
+                    if save(&self.0.directory, &next).is_ok() {
+                        *persisted = next;
+                    }
+                }
             }
         }
         if let Some(provider) = &self.0.apns {
@@ -1235,6 +1339,7 @@ impl Gateway {
             interval.tick().await;
             let persisted = self.0.persisted.lock().await;
             let no_subscribers = persisted.push_subscriptions.is_empty()
+                && (self.0.fcm.is_none() || persisted.fcm_devices.is_empty())
                 && (self.0.apns.is_none() || persisted.apns_devices.is_empty());
             drop(persisted);
             if no_subscribers {
@@ -1319,12 +1424,15 @@ impl Gateway {
                         had_error,
                         last_sequence,
                     };
-                    let stop_reason = if let Some(previous) = prior.get(&key) {
+                    let stop_reason = if let Some(previous) = prior
+                        .get(&key)
+                        .filter(|old| old.last_sequence != last_sequence)
+                    {
                         let events_request = json!({
                             "version": 1,
                             "request_id": Uuid::new_v4().to_string(),
                             "method": "thread.events",
-                            "params": {"thread_id": thread_id, "after_sequence": previous.last_sequence},
+                            "params": {"thread_id": thread_id, "after_sequence": previous.last_sequence, "instance_id":instance, "epoch":epoch},
                         });
                         self.probe(Some(&target.id), &events_request)
                             .await
@@ -1435,6 +1543,7 @@ async fn pair(State(state): State<Gateway>, Json(request): Json<PairRequest>) ->
     let id = Uuid::new_v4();
     let mut next = persisted.clone();
     next.devices.push(Device {
+        read_only: false,
         id,
         name: request.device_name,
         digest: hex::encode(digest(&token)),
@@ -1903,6 +2012,41 @@ async fn apns_test(State(state): State<Gateway>, headers: HeaderMap) -> impl Int
     }
 }
 
+fn viewer_method(method: &str) -> bool {
+    matches!(
+        method,
+        "instance.list"
+            | "instance.info"
+            | "session.resume"
+            | "thread.list"
+            | "thread.snapshot"
+            | "thread.events"
+            | "thread.history"
+            | "thread.commands"
+            | "thread.settings"
+            | "thread.elicitations"
+            | "thread.queue"
+            | "thread.edit_review"
+            | "thread.approvals"
+            | "request.status"
+            | "diagram.render"
+    )
+}
+
+fn apply_device_access(info: &mut Value, read_only: bool) {
+    if !info.is_object() {
+        return;
+    }
+    info["read_only"] = json!(read_only);
+    if read_only && let Some(items) = info["capabilities"].as_array_mut() {
+        items.retain(|item| {
+            item.as_str().is_some_and(|name| {
+                viewer_method(name) || matches!(name, "thread.snapshot.delta" | "thread.subagents")
+            })
+        });
+    }
+}
+
 async fn rpc(State(state): State<Gateway>, headers: HeaderMap, body: Bytes) -> impl IntoResponse {
     let Some(device_id) = state.authorize(&headers).await else {
         return (
@@ -1991,6 +2135,21 @@ async fn rpc(State(state): State<Gateway>, headers: HeaderMap, body: Bytes) -> i
             Json(json!({"error":"UNSUPPORTED_CAPABILITY"})),
         );
     }
+    let read_only = state
+        .0
+        .persisted
+        .lock()
+        .await
+        .devices
+        .iter()
+        .find(|device| device.id == device_id)
+        .is_none_or(|device| device.read_only);
+    if read_only && !viewer_method(&method) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({"error":"DEVICE_READ_ONLY"})),
+        );
+    }
     let Some(original_request_id) = request["request_id"]
         .as_str()
         .filter(|id| !id.is_empty() && id.len() <= 80)
@@ -2066,7 +2225,15 @@ async fn rpc(State(state): State<Gateway>, headers: HeaderMap, body: Bytes) -> i
         );
     }
     if method == "instance.list" {
-        let result = state.instance_list().await;
+        let mut result = state
+            .instance_list(request["params"]["include_sessions"] == true)
+            .await;
+        result["read_only"] = json!(read_only);
+        if let Some(targets) = result["targets"].as_array_mut() {
+            for target in targets {
+                apply_device_access(target, read_only);
+            }
+        }
         return (
             StatusCode::OK,
             Json(json!({"version":1,"request_id":original_request_id,"result":result})),
@@ -2218,6 +2385,7 @@ async fn rpc(State(state): State<Gateway>, headers: HeaderMap, body: Bytes) -> i
             "target": {"target_id": target_id, "label": target.label, "available": true},
             "threads": list["threads"], "snapshot": snapshot, "pending_status": pending_status,
         });
+        apply_device_access(&mut result, read_only);
         // Leave room for the RPC envelope inside the client's 4 MiB response cap.
         let max_result_size = MAX_PROBE_RESPONSE as usize - 512;
         if serde_json::to_vec(&result).is_ok_and(|body| body.len() > max_result_size) {
@@ -2266,6 +2434,11 @@ async fn rpc(State(state): State<Gateway>, headers: HeaderMap, body: Bytes) -> i
     match state.probe(target_id.as_deref(), &request).await {
         Ok(mut response) => {
             response["request_id"] = json!(original_request_id);
+            if method == "instance.info"
+                && let Some(result) = response.get_mut("result")
+            {
+                apply_device_access(result, read_only);
+            }
             (StatusCode::OK, Json(response))
         }
         Err(_) => (
@@ -2455,6 +2628,22 @@ async fn event_stream(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn viewer_capabilities_match_rpc_access() {
+        let mut info = json!({"capabilities":["thread.send","thread.snapshot","thread.snapshot.delta","approval.respond","thread.approvals","future.action"]});
+        apply_device_access(&mut info, true);
+        assert_eq!(
+            info["capabilities"],
+            json!([
+                "thread.snapshot",
+                "thread.snapshot.delta",
+                "thread.approvals"
+            ])
+        );
+        assert!(!viewer_method("future.action"));
+        assert!(!viewer_method("thread.queue.remove"));
+    }
 
     #[test]
     fn renders_bounded_agent_diagrams_without_a_model() {

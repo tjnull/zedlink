@@ -122,7 +122,7 @@ index c55646c5b2..11e3b52dc7 100644
 +    }
      context_server_configuration::init(language_registry, fs.clone(), cx);
 diff --git a/crates/agent_ui/src/completion_provider.rs b/crates/agent_ui/src/completion_provider.rs
-index 2f5ecb7d42..dc2499874e 100644
+index 2f5ecb7d42..6cb0bf10b9 100644
 --- a/crates/agent_ui/src/completion_provider.rs
 +++ b/crates/agent_ui/src/completion_provider.rs
 @@ -201,2 +201,4 @@ pub enum PromptLocalCommand {
@@ -140,21 +140,23 @@ index 2f5ecb7d42..dc2499874e 100644
 +            #[cfg(unix)]
 +            Self::RemoteControl => "Remote Control",
          }
-@@ -226,2 +232,4 @@ impl PromptLocalCommand {
+@@ -226,2 +232,6 @@ impl PromptLocalCommand {
              }
 +            #[cfg(unix)]
-+            Self::RemoteControl => "Expose or stop exposing this native Agent thread to ZedLink.",
++            Self::RemoteControl => {
++                "Share or stop sharing this Zed Agent or ACP thread with ZedLink."
++            }
          }
-@@ -233,2 +241,4 @@ impl PromptLocalCommand {
+@@ -233,2 +243,4 @@ impl PromptLocalCommand {
              Self::ThumbsDown => IconName::ThumbsDown,
 +            #[cfg(unix)]
 +            Self::RemoteControl => IconName::Link,
          }
-@@ -1467,2 +1477,3 @@ impl<T: PromptCompletionProviderDelegate> CompletionProvider for PromptCompletio
+@@ -1467,2 +1479,3 @@ impl<T: PromptCompletionProviderDelegate> CompletionProvider for PromptCompletio
                  );
 +                let editor_for_local_command = editor.clone();
                  let slash_candidates: Task<Vec<(SlashCompletionCandidate, Option<SkillInfo>)>> = {
-@@ -1639,6 +1650,8 @@ impl<T: PromptCompletionProviderDelegate> CompletionProvider for PromptCompletio
+@@ -1639,6 +1652,8 @@ impl<T: PromptCompletionProviderDelegate> CompletionProvider for PromptCompletio
                                          let source = source.clone();
 -                                        move |intent, _window, cx| {
 -                                            cx.defer({
@@ -166,7 +168,7 @@ index 2f5ecb7d42..dc2499874e 100644
 +                                                let editor = editor.clone();
 +                                                move |window, cx| match intent {
                                                      CompletionIntent::Complete
-@@ -1648,3 +1661,16 @@ impl<T: PromptCompletionProviderDelegate> CompletionProvider for PromptCompletio
+@@ -1648,3 +1663,16 @@ impl<T: PromptCompletionProviderDelegate> CompletionProvider for PromptCompletio
                                                      }
 -                                                    CompletionIntent::Compose => {}
 +                                                    CompletionIntent::Compose => {
@@ -202,7 +204,7 @@ index 5984ffd186..99980c13a5 100644
 +    pub remote_request_id: Option<String>,
      /// When true, this message interrupts the agent at the next turn boundary
 diff --git a/crates/agent_ui/src/conversation_view/thread_view.rs b/crates/agent_ui/src/conversation_view/thread_view.rs
-index 3cad48c440..4d6272a9e0 100644
+index 3cad48c440..0b20f62312 100644
 --- a/crates/agent_ui/src/conversation_view/thread_view.rs
 +++ b/crates/agent_ui/src/conversation_view/thread_view.rs
 @@ -788,2 +788,4 @@ pub struct ThreadView {
@@ -300,25 +302,71 @@ index 3cad48c440..4d6272a9e0 100644
 +    }
 +
      fn run_local_command(
-@@ -1469,2 +1555,15 @@ impl ThreadView {
+@@ -1464,3 +1550,3 @@ impl ThreadView {
+                 self.handle_feedback_click(ThreadFeedback::Positive, window, cx);
+-                self.show_local_command_toast("Thanks for your feedback!", cx);
++                self.show_local_command_toast(Ok("Thanks for your feedback!"), cx);
+             }
+@@ -1469,2 +1555,18 @@ impl ThreadView {
              }
 +            #[cfg(unix)]
 +            PromptLocalCommand::RemoteControl => {
 +                if self.parent_session_id.is_some() {
 +                    return;
 +                }
-+                match crate::zedlink_probe::toggle_thread_exposure(&self.thread, cx) {
-+                    Some(true) => {
-+                        self.show_local_command_toast("Thread exposed to ZedLink locally", cx)
-+                    }
-+                    Some(false) => self.show_local_command_toast("ZedLink exposure stopped", cx),
-+                    None => self.show_local_command_toast("ZedLink local probe unavailable", cx),
-+                }
++                let result =
++                    crate::zedlink_probe::toggle_thread_exposure(&self.thread, cx).map(|exposed| {
++                        if exposed {
++                            "Thread exposed to ZedLink locally"
++                        } else {
++                            "ZedLink exposure stopped"
++                        }
++                    });
++                self.show_local_command_toast(result, cx);
++                cx.notify();
 +            }
          }
-@@ -2237,2 +2336,14 @@ impl ThreadView {
+@@ -1472,4 +1574,7 @@ impl ThreadView {
  
+-    fn show_local_command_toast(&self, message: impl Into<SharedString>, cx: &mut Context<Self>) {
+-        // Shown after positive feedback, replacing the inline button state.
++    fn show_local_command_toast(
++        &self,
++        result: Result<&'static str, &'static str>,
++        cx: &mut Context<Self>,
++    ) {
+         let Some(workspace) = self.workspace.upgrade() else {
+@@ -1477,9 +1582,9 @@ impl ThreadView {
+         };
++        let (message, icon, color) = match result {
++            Ok(message) => (message, IconName::Check, Color::Success),
++            Err(message) => (message, IconName::Warning, Color::Warning),
++        };
+         workspace.update(cx, |workspace, cx| {
+-            let toast = StatusToast::new(message, cx, |this, _cx| {
+-                this.icon(
+-                    Icon::new(IconName::Check)
+-                        .size(IconSize::Small)
+-                        .color(Color::Success),
+-                )
++            let toast = StatusToast::new(message, cx, move |this, _cx| {
++                this.icon(Icon::new(icon).size(IconSize::Small).color(color))
+             });
+@@ -2221,2 +2326,28 @@ impl ThreadView {
+
++    fn run_local_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
 +        let draft = self.message_editor.read(cx).text(cx);
++        #[cfg(unix)]
++        if matches!(draft.trim(), "/remote-control" | "/remote control") {
++            if self.parent_session_id.is_some() {
++                self.show_local_command_toast(Err("Use Remote Control in the parent thread."), cx);
++            } else {
++                self.message_editor
++                    .update(cx, |editor, cx| editor.clear(window, cx));
++                self.run_local_command(PromptLocalCommand::RemoteControl, window, cx);
++            }
++            return true;
++        }
 +        if let Some(command) = self
 +            .available_local_commands(cx)
 +            .into_iter()
@@ -327,18 +375,31 @@ index 3cad48c440..4d6272a9e0 100644
 +            self.message_editor
 +                .update(cx, |editor, cx| editor.clear(window, cx));
 +            self.run_local_command(command, window, cx);
-+            return;
++            return true;
 +        }
++        false
++    }
 +
+     pub fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+@@ -2231,5 +2362,3 @@ impl ThreadView {
+         }
+-        let thread = &self.thread;
+-
+-        if self.is_loading_contents {
++        if self.is_loading_contents || self.run_local_draft(window, cx) {
+             return;
+@@ -2237,2 +2366,3 @@ impl ThreadView {
+
++        let thread = &self.thread;
          let message_editor = self.message_editor.clone();
-@@ -2315,2 +2426,6 @@ impl ThreadView {
+@@ -2315,2 +2445,6 @@ impl ThreadView {
  
 +    pub(crate) fn is_loading_message_contents(&self) -> bool {
 +        self.is_loading_contents
 +    }
 +
      /// Sends a bare `/command` turn and queues everything the user typed after
-@@ -2426,2 +2541,54 @@ impl ThreadView {
+@@ -2426,2 +2560,54 @@ impl ThreadView {
          cx: &mut Context<Self>,
 +    ) {
 +        self.send_content_with_remote_origin(contents_task, is_native_command, None, window, cx);
@@ -393,24 +454,24 @@ index 3cad48c440..4d6272a9e0 100644
 +        window: &mut Window,
 +        cx: &mut Context<Self>,
      ) {
-@@ -2514,3 +2681,4 @@ impl ThreadView {
+@@ -2514,3 +2700,4 @@ impl ThreadView {
              let turn_start_time = Instant::now();
 -            let send = thread.update(cx, |thread, cx| {
 +            let (send, entry_start_index) = thread.update(cx, |thread, cx| {
 +                let entry_start_index = thread.entries().len();
                  thread.action_log().update(cx, |action_log, cx| {
-@@ -2532,3 +2700,3 @@ impl ThreadView {
+@@ -2532,3 +2719,3 @@ impl ThreadView {
  
 -                if is_native_command {
 +                let send = if is_native_command {
                      thread.send_command(contents, cx)
-@@ -2536,3 +2704,4 @@ impl ThreadView {
+@@ -2536,3 +2723,4 @@ impl ThreadView {
                      thread.send(contents, cx)
 -                }
 +                };
 +                (send, entry_start_index)
              })?;
-@@ -2542,2 +2711,10 @@ impl ThreadView {
+@@ -2542,2 +2730,10 @@ impl ThreadView {
                  this.current_submission = Some(submission_id);
 +                this.remote_submission = remote_request_id.map(|request_id| {
 +                    let record = (submission_id, request_id, entry_start_index);
@@ -421,7 +482,17 @@ index 3cad48c440..4d6272a9e0 100644
 +                    record
 +                });
                  this.sync_generating_indicator(cx);
-@@ -2662,2 +2839,133 @@ impl ThreadView {
+@@ -2608,7 +2804,6 @@ impl ThreadView {
+         }
+-        let thread = &self.thread;
+-
+-        if self.is_loading_contents {
++        if self.is_loading_contents || self.run_local_draft(window, cx) {
+             return;
+         }
++        let thread = &self.thread;
+
+@@ -2662,2 +2857,133 @@ impl ThreadView {
  
 +    pub(crate) fn zedlink_error_summary(&self) -> Option<(&'static str, String, String, bool)> {
 +        self.thread_error.as_ref().map(|error| match error {
@@ -555,7 +626,7 @@ index 3cad48c440..4d6272a9e0 100644
 +    }
 +
      fn emit_thread_error_telemetry(&self, error: &ThreadError, cx: &mut Context<Self>) {
-@@ -2966,2 +3274,25 @@ impl ThreadView {
+@@ -2966,2 +3292,25 @@ impl ThreadView {
      ) {
 +        self.add_to_queue_with_remote_origin(content, tracked_buffers, None, window, cx);
 +    }
@@ -581,23 +652,23 @@ index 3cad48c440..4d6272a9e0 100644
 +        cx: &mut Context<Self>,
 +    ) -> QueueEntryId {
          // The ID must be allocated up front so the editor event subscription
-@@ -2999,2 +3330,3 @@ impl ThreadView {
+@@ -2999,2 +3348,3 @@ impl ThreadView {
              tracked_buffers,
 +            remote_request_id,
              steer: false,
-@@ -3005,2 +3337,3 @@ impl ThreadView {
+@@ -3005,2 +3355,3 @@ impl ThreadView {
          cx.notify();
 +        id
      }
-@@ -3069,2 +3402,3 @@ impl ThreadView {
+@@ -3069,2 +3420,3 @@ impl ThreadView {
                      entry.tracked_buffers = tracked_buffers;
 +                    entry.remote_request_id = None;
                  }
-@@ -3190,2 +3524,3 @@ impl ThreadView {
+@@ -3190,2 +3542,3 @@ impl ThreadView {
  
 +        let remote_request_id = entry.remote_request_id.clone();
          // A queued message can itself be a built-in command (e.g. the user typed
-@@ -3232,3 +3567,9 @@ impl ThreadView {
+@@ -3232,3 +3585,9 @@ impl ThreadView {
  
 -        self.send_content(contents_task, is_native_command, window, cx);
 +        self.send_content_with_remote_origin(
@@ -608,7 +679,7 @@ index 3cad48c440..4d6272a9e0 100644
 +            cx,
 +        );
      }
-@@ -8488,2 +8829,7 @@ impl ThreadView {
+@@ -8488,2 +8847,7 @@ impl ThreadView {
  
 +        #[cfg(unix)]
 +        if self.parent_session_id.is_none() && crate::zedlink_probe::is_available(cx) {
@@ -616,6 +687,35 @@ index 3cad48c440..4d6272a9e0 100644
 +        }
 +
          commands
+@@ -14165,3 +14529,27 @@ impl Render for ThreadView {
+
+-        v_flex()
++        let container = v_flex();
++        #[cfg(unix)]
++        let container = container.when(
++            self.parent_session_id.is_none() && crate::zedlink_probe::is_available(cx),
++            |container| {
++                let shared = crate::zedlink_probe::is_thread_exposed(&self.thread, cx);
++                container.child(
++                    h_flex().px_2().justify_end().child(
++                        Button::new(
++                            "zedlink-sharing",
++                            if shared {
++                                "Shared with ZedLink · Stop sharing"
++                            } else {
++                                "Share with ZedLink"
++                            },
++                        )
++                        .label_size(LabelSize::Small)
++                        .on_click(cx.listener(|this, _, window, cx| {
++                            this.run_local_command(PromptLocalCommand::RemoteControl, window, cx);
++                        })),
++                    ),
++                )
++            },
++        );
++        container
+             .key_context("AcpThread")
 diff --git a/crates/agent_ui/src/message_editor.rs b/crates/agent_ui/src/message_editor.rs
 index 722767b647..b5b218733b 100644
 --- a/crates/agent_ui/src/message_editor.rs
@@ -669,10 +769,10 @@ index 722767b647..b5b218733b 100644
      }
 diff --git a/crates/agent_ui/src/zedlink_probe.rs b/crates/agent_ui/src/zedlink_probe.rs
 new file mode 100644
-index 0000000000..297b6095bf
+index 0000000000..dd2182ed4d
 --- /dev/null
 +++ b/crates/agent_ui/src/zedlink_probe.rs
-@@ -0,0 +1,5023 @@
+@@ -0,0 +1,5329 @@
 +use std::{
 +    cell::{Cell, RefCell},
 +    collections::{HashMap, HashSet, VecDeque},
@@ -685,7 +785,7 @@ index 0000000000..297b6095bf
 +    path::{Component, Path, PathBuf},
 +    rc::Rc,
 +    sync::mpsc,
-+    time::Duration,
++    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 +};
 +
 +use acp_thread::{
@@ -759,10 +859,11 @@ index 0000000000..297b6095bf
 +    permissions: Cell<ProbePermissions>,
 +    instance_id: String,
 +    epoch: String,
++    retired: RefCell<HashSet<[u8; 32]>>,
 +    submissions: RefCell<HashMap<String, SubmissionRecord>>,
 +    creations: RefCell<HashMap<String, CreationRecord>>,
 +    exposed_threads: RefCell<HashSet<String>>,
-+    subscriptions: RefCell<HashMap<String, Subscription>>,
++    subscriptions: RefCell<HashMap<String, (gpui::EntityId, Subscription, Subscription)>>,
 +    events: RefCell<HashMap<String, ThreadEvents>>,
 +    diffs: RefCell<HashMap<String, DiffRecord>>,
 +    searches: RefCell<HashMap<String, SearchRecord>>,
@@ -981,15 +1082,70 @@ index 0000000000..297b6095bf
 +
 +#[derive(Default)]
 +struct ThreadEvents {
++    last_activity_ms: Option<u64>,
++    running_since: Option<Instant>,
 +    last_sequence: u64,
 +    records: VecDeque<Value>,
 +}
 +
-+struct ProbeGlobal(Rc<ProbeState>);
++struct ProbeGlobal {
++    directory: PathBuf,
++    primary_root: PathBuf,
++    projects: HashMap<PathBuf, Rc<ProbeState>>,
++}
++
++#[derive(Deserialize)]
++struct TargetManifest {
++    version: u8,
++    targets: Vec<ProjectTarget>,
++}
++
++#[derive(Deserialize)]
++struct ProjectTarget {
++    project_root: Option<PathBuf>,
++    probe: PathBuf,
++}
 +
 +impl Global for ProbeGlobal {}
 +
++// Evicted receipts must never make an old request executable again in this epoch.
++fn reserve_receipt<T>(
++    state: &ProbeState,
++    request: &ProbeRequest,
++    records: &mut HashMap<String, T>,
++    limit: usize,
++    completed: impl Fn(&str, &T) -> Option<Instant>,
++) -> Result<(), &'static str> {
++    let digest = |id: &str| -> [u8; 32] {
++        Sha256::new()
++            .chain_update(request.method.as_bytes())
++            .chain_update([0])
++            .chain_update(id.as_bytes())
++            .finalize()
++            .into()
++    };
++    let mut retired = state.retired.borrow_mut();
++    if retired.contains(&digest(&request.request_id)) {
++        return Err("REQUEST_CONFLICT");
++    }
++    if records.len() >= limit {
++        if retired.len() >= 65536 {
++            return Err("RATE_LIMITED");
++        }
++        let oldest = records
++            .iter()
++            .filter_map(|(key, record)| Some((key, completed(key, record)?)))
++            .min_by_key(|(_, timestamp)| *timestamp)
++            .map(|(key, _)| key.clone())
++            .ok_or("RATE_LIMITED")?;
++        retired.insert(digest(&oldest));
++        records.remove(&oldest);
++    }
++    Ok(())
++}
++
 +struct SubmissionRecord {
++    recorded_at: Instant,
 +    thread_id: String,
 +    payload_digest: String,
 +    outcome: &'static str,
@@ -997,6 +1153,7 @@ index 0000000000..297b6095bf
 +}
 +
 +struct CreationRecord {
++    recorded_at: Instant,
 +    title: Option<String>,
 +    agent_id: String,
 +    thread_id: Option<String>,
@@ -1041,7 +1198,6 @@ index 0000000000..297b6095bf
 +        .merged_settings()
 +        .zedlink
 +        .clone();
-+    let permissions = ProbePermissions::from_settings(cx);
 +    let gateway_manager = settings.as_ref().and_then(|settings| {
 +        if !settings.start_gateway_on_launch.unwrap_or(true) {
 +            return None;
@@ -1082,87 +1238,19 @@ index 0000000000..297b6095bf
 +        return;
 +    }
 +
-+    let setup = (|| -> Result<(UnixListener, ProbeState)> {
-+        let project_root = fs::canonicalize(project_root).context("project root unavailable")?;
-+        if !project_root.is_dir() {
-+            return Err(anyhow!("project root is not a directory"));
-+        }
-+
-+        let mut builder = DirBuilder::new();
-+        builder.mode(0o700);
-+        match builder.create(&directory) {
-+            Ok(()) => {}
-+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-+                let metadata = fs::symlink_metadata(&directory)?;
-+                if !metadata.file_type().is_dir() || metadata.permissions().mode() & 0o077 != 0 {
-+                    return Err(anyhow!("existing probe directory is not private"));
-+                }
-+            }
-+            Err(error) => return Err(error).context("private socket directory unavailable"),
-+        }
-+        let socket = directory.join("zedlink.sock");
-+        if let Ok(metadata) = fs::symlink_metadata(&socket) {
-+            if !metadata.file_type().is_socket() || UnixStream::connect(&socket).is_ok() {
-+                return Err(anyhow!("probe socket path is occupied"));
-+            }
-+            fs::remove_file(&socket).context("stale probe socket unavailable")?;
-+        }
-+        let listener = UnixListener::bind(&socket).context("socket unavailable")?;
-+        fs::set_permissions(&socket, Permissions::from_mode(0o600))
-+            .context("socket permissions unavailable")?;
-+        Ok((
-+            listener,
-+            ProbeState {
-+                project_root,
-+                permissions: Cell::new(permissions),
-+                instance_id: uuid::Uuid::new_v4().to_string(),
-+                epoch: uuid::Uuid::new_v4().to_string(),
-+                submissions: RefCell::new(HashMap::new()),
-+                creations: RefCell::new(HashMap::new()),
-+                exposed_threads: RefCell::new(HashSet::new()),
-+                subscriptions: RefCell::new(HashMap::new()),
-+                events: RefCell::new(HashMap::new()),
-+                diffs: RefCell::new(HashMap::new()),
-+                searches: RefCell::new(HashMap::new()),
-+                change_operations: RefCell::new(HashMap::new()),
-+                terminal_operations: RefCell::new(HashMap::new()),
-+                terminal_creations: RefCell::new(HashMap::new()),
-+                clipboard_operations: RefCell::new(HashMap::new()),
-+            },
-+        ))
-+    })();
-+
-+    let Ok((listener, state)) = setup else {
-+        log::warn!("ZedLink local probe could not start");
++    let Ok(project_root) = fs::canonicalize(project_root) else {
++        log::warn!("ZedLink project root unavailable");
 +        return;
 +    };
-+    let state = Rc::new(state);
-+
-+    cx.observe_global::<SettingsStore>({
-+        let state = state.clone();
-+        move |cx| state.permissions.set(ProbePermissions::from_settings(cx))
-+    })
-+    .detach();
-+
-+    let (sender, receiver) = async_channel::bounded::<ProbeCommand>(16);
-+    let listener_thread = std::thread::Builder::new()
-+        .name("zedlink-probe".into())
-+        .spawn(move || {
-+            for incoming in listener.incoming() {
-+                let Ok(stream) = incoming else {
-+                    log::warn!("ZedLink local probe listener stopped");
-+                    break;
-+                };
-+                if handle_stream(stream, &sender).is_err() {
-+                    log::debug!("ZedLink local probe request failed");
-+                }
-+            }
-+        });
-+    if listener_thread.is_err() {
-+        log::warn!("ZedLink local probe worker could not start");
++    cx.set_global(ProbeGlobal {
++        directory: directory.clone(),
++        primary_root: project_root.clone(),
++        projects: HashMap::new(),
++    });
++    if let Err(message) = start_probe(directory, project_root, cx) {
++        log::warn!("{message}");
 +        return;
 +    }
-+    cx.set_global(ProbeGlobal(state.clone()));
 +
 +    if let Some(manager_path) = gateway_manager {
 +        if !manager_path.is_absolute() || !manager_path.is_file() {
@@ -1188,6 +1276,106 @@ index 0000000000..297b6095bf
 +            .detach();
 +        }
 +    }
++}
++
++fn start_probe(
++    directory: PathBuf,
++    project_root: PathBuf,
++    cx: &mut App,
++) -> Result<Rc<ProbeState>, &'static str> {
++    let permissions = ProbePermissions::from_settings(cx);
++    let setup = (|| -> Result<(UnixListener, ProbeState)> {
++        if fs::canonicalize(&project_root)? != project_root {
++            return Err(anyhow!("project root changed"));
++        }
++        if !project_root.is_dir() {
++            return Err(anyhow!("project root is not a directory"));
++        }
++
++        let mut builder = DirBuilder::new();
++        builder.mode(0o700);
++        match builder.create(&directory) {
++            Ok(()) => {}
++            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
++                let metadata = fs::symlink_metadata(&directory)?;
++                if !metadata.file_type().is_dir() || metadata.permissions().mode() & 0o077 != 0 {
++                    return Err(anyhow!("existing probe directory is not private"));
++                }
++            }
++            Err(error) => return Err(error).context("private socket directory unavailable"),
++        }
++        // Serialize stale socket recovery when two editors start together.
++        let lock = fs::File::open(&directory)?;
++        lock.try_lock()?;
++        let socket = directory.join("zedlink.sock");
++        if let Ok(metadata) = fs::symlink_metadata(&socket) {
++            if !metadata.file_type().is_socket()
++                || !matches!(UnixStream::connect(&socket), Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused)
++            {
++                return Err(anyhow!("probe socket path is occupied"));
++            }
++            fs::remove_file(&socket).context("stale probe socket unavailable")?;
++        }
++        let listener = UnixListener::bind(&socket).context("socket unavailable")?;
++        fs::set_permissions(&socket, Permissions::from_mode(0o600))
++            .context("socket permissions unavailable")?;
++        Ok((
++            listener,
++            ProbeState {
++                project_root,
++                permissions: Cell::new(permissions),
++                instance_id: uuid::Uuid::new_v4().to_string(),
++                epoch: uuid::Uuid::new_v4().to_string(),
++                retired: RefCell::default(),
++                submissions: RefCell::new(HashMap::new()),
++                creations: RefCell::new(HashMap::new()),
++                exposed_threads: RefCell::new(HashSet::new()),
++                subscriptions: RefCell::new(HashMap::new()),
++                events: RefCell::new(HashMap::new()),
++                diffs: RefCell::new(HashMap::new()),
++                searches: RefCell::new(HashMap::new()),
++                change_operations: RefCell::new(HashMap::new()),
++                terminal_operations: RefCell::new(HashMap::new()),
++                terminal_creations: RefCell::new(HashMap::new()),
++                clipboard_operations: RefCell::new(HashMap::new()),
++            },
++        ))
++    })();
++
++    let Ok((listener, state)) = setup else {
++        return Err(
++            "ZedLink cannot open this project bridge. Check other Zed windows and socket permissions.",
++        );
++    };
++    let state = Rc::new(state);
++
++    cx.observe_global::<SettingsStore>({
++        let state = state.clone();
++        move |cx| state.permissions.set(ProbePermissions::from_settings(cx))
++    })
++    .detach();
++
++    let (sender, receiver) = async_channel::bounded::<ProbeCommand>(16);
++    let listener_thread = std::thread::Builder::new()
++        .name("zedlink-probe".into())
++        .spawn(move || {
++            for incoming in listener.incoming() {
++                let Ok(stream) = incoming else {
++                    log::warn!("ZedLink local probe listener stopped");
++                    break;
++                };
++                if handle_stream(stream, &sender).is_err() {
++                    log::debug!("ZedLink local probe request failed");
++                }
++            }
++        });
++    if listener_thread.is_err() {
++        return Err("ZedLink could not start the project bridge worker.");
++    }
++    cx.global_mut::<ProbeGlobal>()
++        .projects
++        .insert(state.project_root.clone(), state.clone());
++    let result = state.clone();
 +
 +    cx.spawn(async move |cx| {
 +        while let Ok(command) = receiver.recv().await {
@@ -1198,21 +1386,128 @@ index 0000000000..297b6095bf
 +        }
 +    })
 +    .detach();
++    Ok(result)
 +}
 +
-+pub(crate) fn toggle_thread_exposure(thread: &Entity<AcpThread>, cx: &mut App) -> Option<bool> {
-+    let state = cx.try_global::<ProbeGlobal>()?.0.clone();
-+    if !thread_belongs_to_project(thread, &state.project_root, cx) {
++fn private_directory(path: &Path) -> bool {
++    fs::symlink_metadata(path)
++        .is_ok_and(|metadata| metadata.is_dir() && metadata.permissions().mode() & 0o077 == 0)
++}
++
++fn registered_directory(primary: &Path, root: &Path) -> Option<PathBuf> {
++    // Only the manager's private manifest can authorize another project.
++    // Standalone probe overrides do not inherit arbitrary sibling sockets.
++    if primary.file_name()? != "probe" {
 +        return None;
 +    }
++    let state = primary.parent()?;
++    let gateway = state.join("gateway");
++    let probes = state.join("probes");
++    if !private_directory(state) || !private_directory(&gateway) || !private_directory(&probes) {
++        return None;
++    }
++    let path = gateway.join("targets.json");
++    let metadata = fs::symlink_metadata(&path).ok()?;
++    if !metadata.is_file()
++        || metadata.permissions().mode() & 0o077 != 0
++        || metadata.len() > 128 * 1024
++    {
++        return None;
++    }
++    let manifest: TargetManifest = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
++    if manifest.version != 1 || manifest.targets.len() > 16 {
++        return None;
++    }
++    let mut matches = manifest
++        .targets
++        .iter()
++        .filter(|target| target.project_root.as_deref() == Some(root));
++    let target = matches.next()?;
++    let directory = target.probe.parent()?;
++    if matches.next().is_some()
++        || target.probe.file_name()? != "zedlink.sock"
++        || directory.parent()? != probes
++        || !matches!(
++            directory.components().next_back(),
++            Some(Component::Normal(_))
++        )
++        || !private_directory(directory)
++    {
++        return None;
++    }
++    Some(directory.to_path_buf())
++}
++
++fn single_local_root(project: &project::Project, cx: &App) -> Option<PathBuf> {
++    if !project.is_local() {
++        return None;
++    }
++    let mut roots = project.visible_worktrees(cx);
++    let root = roots.next()?.read(cx).abs_path();
++    roots.next().is_none().then(|| root.to_path_buf())
++}
++
++pub(crate) fn is_thread_exposed(thread: &Entity<AcpThread>, cx: &App) -> bool {
 +    let id = thread.read(cx).session_id().to_string();
-+    let was_exposed = state.exposed_threads.borrow_mut().remove(&id);
-+    if was_exposed {
-+        state.subscriptions.borrow_mut().remove(&id);
-+        Some(false)
++    single_local_root(thread.read(cx).project().read(cx), cx)
++        .and_then(|root| cx.try_global::<ProbeGlobal>()?.projects.get(&root))
++        .is_some_and(|state| {
++            state
++                .subscriptions
++                .borrow()
++                .get(&id)
++                .is_some_and(|(entity, _, _)| *entity == thread.entity_id())
++        })
++}
++
++fn stop_exposure(state: &ProbeState, id: &str) -> bool {
++    if !state.exposed_threads.borrow_mut().remove(id) {
++        return false;
++    }
++    state.subscriptions.borrow_mut().remove(id);
++    // Leave a gap so a cursor held across an unobserved interval forces a full snapshot.
++    if let Some(events) = state.events.borrow_mut().get_mut(id) {
++        *events = ThreadEvents {
++            last_sequence: events.last_sequence.saturating_add(1),
++            ..Default::default()
++        };
++    }
++    true
++}
++
++pub(crate) fn toggle_thread_exposure(
++    thread: &Entity<AcpThread>,
++    cx: &mut App,
++) -> Result<bool, &'static str> {
++    let global = cx
++        .try_global::<ProbeGlobal>()
++        .ok_or("Enable ZedLink in Settings and restart patched Zed.")?;
++    let root = single_local_root(thread.read(cx).project().read(cx), cx)
++        .ok_or("Open one local project per window to use ZedLink.")?;
++    let state = if let Some(state) = global.projects.get(&root) {
++        state.clone()
++    } else {
++        if global.projects.len() >= 16 {
++            return Err("ZedLink has reached the limit of 16 projects.");
++        }
++        let directory = if root == global.primary_root {
++            global.directory.clone()
++        } else {
++            registered_directory(&global.directory, &root).ok_or(
++                "Add this project in ZedLink: Manage Zed targets, then restart the gateway.",
++            )?
++        };
++        start_probe(directory, root, cx)?
++    };
++    let id = thread.read(cx).session_id().to_string();
++    if state.exposed_threads.borrow().contains(&id) && !is_thread_exposed(thread, cx) {
++        return Err("Another conversation is sharing this session ID. Stop sharing it first.");
++    }
++    if stop_exposure(&state, &id) {
++        Ok(false)
 +    } else {
 +        expose_thread(&state, thread, cx);
-+        Some(true)
++        Ok(true)
 +    }
 +}
 +
@@ -1238,6 +1533,15 @@ index 0000000000..297b6095bf
 +                return;
 +            };
 +            record.last_sequence = sequence;
++            record.last_activity_ms = SystemTime::now()
++                .duration_since(UNIX_EPOCH)
++                .ok()
++                .map(|elapsed| elapsed.as_millis() as u64);
++            if thread.read(cx).status() == ThreadStatus::Idle {
++                record.running_since = None;
++            } else {
++                record.running_since.get_or_insert_with(Instant::now);
++            }
 +            record.records.push_back(json!({
 +                "sequence": sequence,
 +                "kind": event_kind(event),
@@ -1262,11 +1566,20 @@ index 0000000000..297b6095bf
 +            }
 +        }
 +    });
++    let release = cx.observe_release(thread, {
++        let id = id.clone();
++        let state = Rc::downgrade(state);
++        move |_, _| {
++            if let Some(state) = state.upgrade() {
++                stop_exposure(&state, &id);
++            }
++        }
++    });
 +    state.events.borrow_mut().entry(id.clone()).or_default();
 +    state
 +        .subscriptions
 +        .borrow_mut()
-+        .insert(id.clone(), subscription);
++        .insert(id.clone(), (thread.entity_id(), subscription, release));
 +    state.exposed_threads.borrow_mut().insert(id);
 +}
 +
@@ -1547,10 +1860,26 @@ index 0000000000..297b6095bf
 +    Ok(())
 +}
 +
-+fn handle_request(request: ProbeRequest, state: &ProbeState, cx: &mut App) -> Value {
++fn handle_request(request: ProbeRequest, state: &Rc<ProbeState>, cx: &mut App) -> Value {
 +    let permissions = state.permissions.get();
 +    if !permissions.allows(&request.method, &request.params) {
 +        return error(&request.request_id, "UNSUPPORTED_CAPABILITY");
++    }
++    // Older clients omit these hints. If supplied, never resolve a session ID
++    // against another project's instance or a previous editor lifetime.
++    if matches!(
++        request.method.as_str(),
++        "thread.list" | "thread.snapshot" | "thread.history" | "thread.events"
++    ) && [("instance_id", &state.instance_id), ("epoch", &state.epoch)]
++        .iter()
++        .any(|(field, expected)| {
++            request
++                .params
++                .get(*field)
++                .is_some_and(|value| value.as_str() != Some(expected.as_str()))
++        })
++    {
++        return error(&request.request_id, "INSTANCE_UNAVAILABLE");
 +    }
 +    match request.method.as_str() {
 +        "instance.info" => success(
@@ -1620,8 +1949,16 @@ index 0000000000..297b6095bf
 +                            );
 +                            let retry_status =
 +                                zedlink_retry_value(view.read(cx).zedlink_retry_status());
++                            let events = state.events.borrow();
++                            let latest = events.get(&id);
++                            let (approvals, inputs) = attention_counts(thread, view.read(cx).server_view.upgrade().as_ref(), cx);
 +                            json!({
 +                                "thread_id": id,
++                                "last_sequence": latest.map_or(0, |record| record.last_sequence),
++                                "last_activity_ms": latest.and_then(|record| record.last_activity_ms),
++                                "running_observed_ms": latest.and_then(|record| record.running_since).map(|start| start.elapsed().as_millis()),
++                                "approval_count": approvals,
++                                "input_count": inputs,
 +                                "agent": thread_agent_value(&view, cx),
 +                                "title": thread.title().map(|title| title.to_string()),
 +                                "status": format!("{:?}", thread.status()),
@@ -1647,7 +1984,7 @@ index 0000000000..297b6095bf
 +        "thread.create" => create_thread(&request, state, cx),
 +        "thread.create.options" => create_thread_options(&request, state, cx),
 +        "thread.rename" => rename_thread(&request, state, cx),
-+        "thread.unexpose" => unexpose_thread(&request, state),
++        "thread.unexpose" => unexpose_thread(&request, state, cx),
 +        "thread.snapshot" => {
 +            let Some(id) = request.params.get("thread_id").and_then(Value::as_str) else {
 +                return error(&request.request_id, "INVALID_REQUEST");
@@ -1882,6 +2219,7 @@ index 0000000000..297b6095bf
 +                return error(&request.request_id, "RESYNC_REQUIRED");
 +            };
 +            if after_sequence > events.last_sequence
++                || (after_sequence < events.last_sequence && events.records.is_empty())
 +                || events.records.front().is_some_and(|record| {
 +                    after_sequence.saturating_add(1) < record["sequence"].as_u64().unwrap_or(0)
 +                })
@@ -1952,7 +2290,7 @@ index 0000000000..297b6095bf
 +    }
 +}
 +
-+fn create_thread(request: &ProbeRequest, state: &ProbeState, cx: &mut App) -> Value {
++fn create_thread(request: &ProbeRequest, state: &Rc<ProbeState>, cx: &mut App) -> Value {
 +    if request.params.get("instance_id").and_then(Value::as_str) != Some(state.instance_id.as_str())
 +        || request.params.get("epoch").and_then(Value::as_str) != Some(state.epoch.as_str())
 +    {
@@ -1988,8 +2326,15 @@ index 0000000000..297b6095bf
 +            }
 +            return creation_result(&request.request_id, previous);
 +        }
-+        if creations.len() >= 64 {
-+            return error(&request.request_id, "RATE_LIMITED");
++        drop(creations);
++        if let Err(code) = reserve_receipt(
++            state,
++            request,
++            &mut state.creations.borrow_mut(),
++            64,
++            |_, record: &CreationRecord| record.thread_id.as_ref().map(|_| record.recorded_at),
++        ) {
++            return error(&request.request_id, code);
 +        }
 +    }
 +
@@ -2001,10 +2346,8 @@ index 0000000000..297b6095bf
 +        .find_map(|workspace| {
 +            let workspace = workspace.read(cx);
 +            let project = workspace.project().clone();
-+            let matches_project = project
-+                .read(cx)
-+                .visible_worktrees(cx)
-+                .any(|worktree| worktree.read(cx).abs_path().as_ref() == state.project_root);
++            let matches_project = single_local_root(project.read(cx), cx).as_deref()
++                == Some(state.project_root.as_path());
 +            matches_project
 +                .then(|| {
 +                    workspace
@@ -2058,12 +2401,13 @@ index 0000000000..297b6095bf
 +    state.creations.borrow_mut().insert(
 +        request.request_id.clone(),
 +        CreationRecord {
++            recorded_at: Instant::now(),
 +            title,
 +            agent_id,
 +            thread_id: None,
 +        },
 +    );
-+    let probe_state = cx.global::<ProbeGlobal>().0.clone();
++    let probe_state = state.clone();
 +    if let Some(thread) = conversation.read(cx).root_thread(cx) {
 +        finish_thread_creation(&request.request_id, &probe_state, &thread, cx);
 +    } else {
@@ -2095,10 +2439,8 @@ index 0000000000..297b6095bf
 +        .find_map(|workspace| {
 +            let workspace = workspace.read(cx);
 +            let project = workspace.project().clone();
-+            let matches_project = project
-+                .read(cx)
-+                .visible_worktrees(cx)
-+                .any(|worktree| worktree.read(cx).abs_path().as_ref() == state.project_root);
++            let matches_project = single_local_root(project.read(cx), cx).as_deref()
++                == Some(state.project_root.as_path());
 +            matches_project
 +                .then(|| {
 +                    workspace
@@ -2176,7 +2518,7 @@ index 0000000000..297b6095bf
 +    )
 +}
 +
-+fn unexpose_thread(request: &ProbeRequest, state: &ProbeState) -> Value {
++fn unexpose_thread(request: &ProbeRequest, state: &ProbeState, cx: &mut App) -> Value {
 +    if request.params.get("instance_id").and_then(Value::as_str) != Some(state.instance_id.as_str())
 +        || request.params.get("epoch").and_then(Value::as_str) != Some(state.epoch.as_str())
 +    {
@@ -2185,11 +2527,15 @@ index 0000000000..297b6095bf
 +    let Some(thread_id) = request.params.get("thread_id").and_then(Value::as_str) else {
 +        return error(&request.request_id, "INVALID_REQUEST");
 +    };
-+    if !state.exposed_threads.borrow_mut().remove(thread_id) {
++    let views = loaded_thread_views(&state.project_root, cx);
++    if !stop_exposure(state, thread_id) {
 +        return error(&request.request_id, "THREAD_NOT_EXPOSED");
 +    }
-+    state.subscriptions.borrow_mut().remove(thread_id);
-+    state.events.borrow_mut().remove(thread_id);
++    for (thread, view) in views {
++        if thread.read(cx).session_id().to_string() == thread_id {
++            cx.notify(view.entity_id());
++        }
++    }
 +    success(
 +        &request.request_id,
 +        json!({"thread_id": thread_id, "outcome": "unexposed"}),
@@ -2372,6 +2718,44 @@ index 0000000000..297b6095bf
 +            Some(approval)
 +        })
 +        .collect()
++}
++
++fn attention_counts(
++    thread: &AcpThread,
++    server: Option<&Entity<ConversationView>>,
++    cx: &App,
++) -> (usize, usize) {
++    let mut approvals = 0;
++    let mut inputs = 0;
++    let mut children = HashSet::new();
++    for entry in thread.entries() {
++        match entry {
++            AgentThreadEntry::ToolCall(tool) => {
++                if thread.permission_request_for_tool(&tool.id).is_some() {
++                    approvals += 1;
++                }
++                if let Some(info) = &tool.subagent_session_info
++                    && children.insert(info.session_id.clone())
++                    && let Some(view) =
++                        server.and_then(|server| server.read(cx).thread_view(&info.session_id))
++                {
++                    let child = view.read(cx).thread.read(cx);
++                    approvals += child.entries().iter().filter(|entry| matches!(entry,
++                        AgentThreadEntry::ToolCall(tool) if child.permission_request_for_tool(&tool.id).is_some()
++                    )).count();
++                }
++            }
++            AgentThreadEntry::Elicitation(key)
++                if thread.elicitation(key).is_some_and(|(_, value)| {
++                    matches!(value.status, acp_thread::ElicitationStatus::Pending { .. })
++                }) =>
++            {
++                inputs += 1
++            }
++            _ => {}
++        }
++    }
++    (approvals, inputs)
 +}
 +
 +fn subagent_snapshots(
@@ -2744,7 +3128,7 @@ index 0000000000..297b6095bf
 +    )
 +}
 +
-+fn rewind_image_request(request: &ProbeRequest, state: &ProbeState, cx: &mut App) -> Value {
++fn rewind_image_request(request: &ProbeRequest, state: &Rc<ProbeState>, cx: &mut App) -> Value {
 +    let Some(thread_id) = request.params.get("thread_id").and_then(Value::as_str) else {
 +        return error(&request.request_id, "INVALID_REQUEST");
 +    };
@@ -2814,7 +3198,7 @@ index 0000000000..297b6095bf
 +            state: ChangeOperationState::Running,
 +        },
 +    );
-+    let probe_state = cx.global::<ProbeGlobal>().0.clone();
++    let probe_state = state.clone();
 +    let request_id = request.request_id.clone();
 +    cx.spawn(async move |_cx| {
 +        let next_state = if task.await.is_ok() {
@@ -2837,7 +3221,7 @@ index 0000000000..297b6095bf
 +    )
 +}
 +
-+fn rewind_request(request: &ProbeRequest, state: &ProbeState, cx: &mut App) -> Value {
++fn rewind_request(request: &ProbeRequest, state: &Rc<ProbeState>, cx: &mut App) -> Value {
 +    let Some(thread_id) = request.params.get("thread_id").and_then(Value::as_str) else {
 +        return error(&request.request_id, "INVALID_REQUEST");
 +    };
@@ -2901,7 +3285,7 @@ index 0000000000..297b6095bf
 +            state: ChangeOperationState::Running,
 +        },
 +    );
-+    let probe_state = cx.global::<ProbeGlobal>().0.clone();
++    let probe_state = state.clone();
 +    let request_id = request.request_id.clone();
 +    cx.spawn(async move |_cx| {
 +        let next_state = if task.await.is_ok() {
@@ -3467,7 +3851,7 @@ index 0000000000..297b6095bf
 +    )
 +}
 +
-+fn edit_review_response(request: &ProbeRequest, state: &ProbeState, cx: &mut App) -> Value {
++fn edit_review_response(request: &ProbeRequest, state: &Rc<ProbeState>, cx: &mut App) -> Value {
 +    let Some(thread_id) = request.params.get("thread_id").and_then(Value::as_str) else {
 +        return error(&request.request_id, "INVALID_REQUEST");
 +    };
@@ -3531,7 +3915,7 @@ index 0000000000..297b6095bf
 +        }
 +    } else {
 +        let task = action_log.update(cx, |log, cx| log.reject_all_edits(None, cx));
-+        let probe_state = cx.global::<ProbeGlobal>().0.clone();
++        let probe_state = state.clone();
 +        let request_id = request.request_id.clone();
 +        cx.spawn(async move |_cx| {
 +            task.await;
@@ -3854,7 +4238,7 @@ index 0000000000..297b6095bf
 +    SearchRecord::Ready { matches, truncated }
 +}
 +
-+fn project_search(request: &ProbeRequest, state: &ProbeState, cx: &mut App) -> Value {
++fn project_search(request: &ProbeRequest, state: &Rc<ProbeState>, cx: &mut App) -> Value {
 +    let Some(query) = request.params.get("query").and_then(Value::as_str) else {
 +        return error(&request.request_id, "INVALID_REQUEST");
 +    };
@@ -3933,7 +4317,7 @@ index 0000000000..297b6095bf
 +            candidate_truncated,
 +        )
 +    });
-+    let probe_state = cx.global::<ProbeGlobal>().0.clone();
++    let probe_state = state.clone();
 +    cx.spawn(async move |_cx| {
 +        let record = task.await;
 +        probe_state.searches.borrow_mut().insert(key, record);
@@ -4023,7 +4407,7 @@ index 0000000000..297b6095bf
 +    )
 +}
 +
-+fn changes_diff(request: &ProbeRequest, state: &ProbeState, cx: &mut App) -> Value {
++fn changes_diff(request: &ProbeRequest, state: &Rc<ProbeState>, cx: &mut App) -> Value {
 +    let thread = match exposed_thread_for_request(request, state, cx) {
 +        Ok(thread) => thread,
 +        Err(code) => return error(&request.request_id, code),
@@ -4087,7 +4471,7 @@ index 0000000000..297b6095bf
 +            revision: actual_revision.clone(),
 +        },
 +    );
-+    let probe_state = cx.global::<ProbeGlobal>().0.clone();
++    let probe_state = state.clone();
 +    let thread_id = thread_id.to_string();
 +    let revision = actual_revision.clone();
 +    cx.spawn(async move |_cx| {
@@ -4132,7 +4516,12 @@ index 0000000000..297b6095bf
 +    }
 +}
 +
-+fn change_stage(request: &ProbeRequest, state: &ProbeState, stage: bool, cx: &mut App) -> Value {
++fn change_stage(
++    request: &ProbeRequest,
++    state: &Rc<ProbeState>,
++    stage: bool,
++    cx: &mut App,
++) -> Value {
 +    let thread = match exposed_thread_for_request(request, state, cx) {
 +        Ok(thread) => thread,
 +        Err(code) => return error(&request.request_id, code),
@@ -4218,7 +4607,7 @@ index 0000000000..297b6095bf
 +            state: ChangeOperationState::Running,
 +        },
 +    );
-+    let probe_state = cx.global::<ProbeGlobal>().0.clone();
++    let probe_state = state.clone();
 +    let request_id = request.request_id.clone();
 +    cx.spawn(async move |_cx| {
 +        let next_state = if task.await.is_ok() {
@@ -4374,10 +4763,30 @@ index 0000000000..297b6095bf
 +            previous.queue_entry_id,
 +        );
 +    }
-+    if submissions.len() >= 256 {
-+        return error(&request.request_id, "RATE_LIMITED");
-+    }
 +    drop(submissions);
++    let queued = if state.submissions.borrow().len() >= 256 {
++        loaded_thread_views(&state.project_root, cx)
++            .into_iter()
++            .flat_map(|(_, view)| {
++                view.read(cx)
++                    .message_queue
++                    .iter()
++                    .filter_map(|entry| entry.remote_request_id.clone())
++                    .collect::<Vec<_>>()
++            })
++            .collect::<HashSet<_>>()
++    } else {
++        HashSet::new()
++    };
++    if let Err(code) = reserve_receipt(
++        state,
++        request,
++        &mut state.submissions.borrow_mut(),
++        256,
++        |id, record: &SubmissionRecord| (!queued.contains(id)).then_some(record.recorded_at),
++    ) {
++        return error(&request.request_id, code);
++    }
 +
 +    let Some((thread, view)) = loaded_thread_views(&state.project_root, cx)
 +        .into_iter()
@@ -4470,6 +4879,7 @@ index 0000000000..297b6095bf
 +        state.submissions.borrow_mut().insert(
 +            request.request_id.clone(),
 +            SubmissionRecord {
++                recorded_at: Instant::now(),
 +                thread_id: thread_id.to_string(),
 +                payload_digest,
 +                outcome,
@@ -4530,6 +4940,7 @@ index 0000000000..297b6095bf
 +            state.submissions.borrow_mut().insert(
 +                request.request_id.clone(),
 +                SubmissionRecord {
++                    recorded_at: Instant::now(),
 +                    thread_id: thread_id.to_string(),
 +                    payload_digest,
 +                    outcome: "unknown",
@@ -4601,6 +5012,7 @@ index 0000000000..297b6095bf
 +    state.submissions.borrow_mut().insert(
 +        request.request_id.clone(),
 +        SubmissionRecord {
++            recorded_at: Instant::now(),
 +            thread_id: thread_id.to_string(),
 +            payload_digest,
 +            outcome,
@@ -4659,7 +5071,7 @@ index 0000000000..297b6095bf
 +        .collect()
 +}
 +
-+fn terminal_create(request: &ProbeRequest, state: &ProbeState, cx: &mut App) -> Value {
++fn terminal_create(request: &ProbeRequest, state: &Rc<ProbeState>, cx: &mut App) -> Value {
 +    if !matches_instance(request, state) {
 +        return error(&request.request_id, "INSTANCE_UNAVAILABLE");
 +    }
@@ -4712,7 +5124,7 @@ index 0000000000..297b6095bf
 +        .terminal_creations
 +        .borrow_mut()
 +        .insert(request.request_id.clone(), (digest, response.clone()));
-+    let state = cx.global::<ProbeGlobal>().0.clone();
++    let state = state.clone();
 +    let request_id = request.request_id.clone();
 +    cx.spawn(async move |cx| {
 +        let created = creation.await;
@@ -5580,12 +5992,8 @@ index 0000000000..297b6095bf
 +        .workspaces()
 +        .filter_map(|workspace| workspace.upgrade())
 +        .filter(|workspace| {
-+            workspace
-+                .read(cx)
-+                .project()
-+                .read(cx)
-+                .visible_worktrees(cx)
-+                .any(|worktree| worktree.read(cx).abs_path().as_ref() == project_root)
++            single_local_root(workspace.read(cx).project().read(cx), cx).as_deref()
++                == Some(project_root)
 +        })
 +        .collect()
 +}
@@ -5673,7 +6081,9 @@ index 0000000000..297b6095bf
 +                continue;
 +            };
 +            let thread = view.read(cx).thread.clone();
-+            if thread_belongs_to_project(&thread, project_root, cx) {
++            if thread_belongs_to_project(&thread, project_root, cx)
++                && is_thread_exposed(&thread, cx)
++            {
 +                threads.push((thread, view));
 +            }
 +        }
@@ -5682,11 +6092,7 @@ index 0000000000..297b6095bf
 +}
 +
 +fn thread_belongs_to_project(thread: &Entity<AcpThread>, project_root: &Path, cx: &App) -> bool {
-+    let project = thread.read(cx).project().clone();
-+    project
-+        .read(cx)
-+        .visible_worktrees(cx)
-+        .any(|worktree| worktree.read(cx).abs_path().as_ref() == project_root)
++    single_local_root(thread.read(cx).project().read(cx), cx).as_deref() == Some(project_root)
 +}
 +
 +fn success(request_id: &str, result: Value) -> Value {

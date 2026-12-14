@@ -742,10 +742,11 @@ function identity(result) {
 async function refreshCapabilities() {
   const info = await rpc("instance.info");
   identity(info);
+  state.readOnly = !!info.read_only;
   state.capabilities = Array.isArray(info.capabilities) ? info.capabilities : [];
 }
 function canStopTurn() {
-  return state.live && !!state.threadId && Number.isInteger(state.turnId)
+  return state.live && !state.readOnly && !!state.threadId && Number.isInteger(state.turnId)
     && state.capabilities.includes("thread.cancel");
 }
 function workingStatusLabel(status) {
@@ -792,7 +793,7 @@ function updateComposerAction() {
   button.title = stopping ? `Stop current ${agent.name} turn` : "Send message";
   button.disabled = stopping
     ? state.stoppingTurn
-    : !state.threadId || !!state.pending || !state.token || !state.live
+    : state.readOnly || !state.threadId || !!state.pending || !state.token || !state.live
       || navigator.onLine === false || state.gatewayReachable === false;
   $("show-actions").disabled = !state.threadId || !state.token || !state.live;
   if ($("show-actions").disabled) closeComposerTools();
@@ -1193,10 +1194,10 @@ function renderTargets() {
     select.append(option);
   }
   select.value = state.targetId || "";
-  $("target-field").classList.toggle("hidden", state.targets.length < 2);
+  $("target-field").classList.toggle("hidden", state.targets.length < 2 && state.targets.some(t => t.target_id === state.targetId));
   const selected = state.targets.find((target) => target.target_id === state.targetId);
   $("target-help").textContent = selected?.available
-    ? "Sessions and sends are routed only to this Zed instance."
+    ? state.readOnly ? "View-only device" : "Sessions and sends are routed only to this Zed instance."
     : "This Zed instance is currently unavailable.";
   $("connection-target").textContent = selected?.label || "Not selected";
 }
@@ -1223,6 +1224,7 @@ function resetTargetSession() {
   agentOptionsRequest += 1;
   closeAgentPicker();
   state.pending = null;
+  $("prompt").value = "";
   state.sequence = 0;
   state.renderedEntries = [];
   state.renderedThreadId = null;
@@ -1252,7 +1254,29 @@ function resetTargetSession() {
   document.body.classList.remove("thread-open", "mobile-sessions");
 }
 
-async function connect() {
+let connectGeneration = 0;
+let lastOverviewAt = 0;
+async function refreshOverview() {
+  if (Date.now() - lastOverviewAt < 5000) return;
+  lastOverviewAt = Date.now();
+  const generation = connectGeneration;
+  const gateway = state.gatewayId;
+  try {
+    const registry = await rpc("instance.list", { include_sessions: true });
+    if (generation !== connectGeneration || gateway !== state.gatewayId || !state.token || !Array.isArray(registry.targets)) return;
+    state.targets = registry.targets;
+    state.readOnly = !!registry.read_only;
+    renderTargets();
+    renderThreads();
+  } catch {
+    if (generation !== connectGeneration || gateway !== state.gatewayId) return;
+    state.targets = state.targets.map(({threads, ...target}) => target);
+    renderThreads();
+  }
+}
+
+async function connect(destination = null) {
+  const generation = ++connectGeneration;
   if (!state.token) return;
   connection("Connecting…");
   document.body.classList.remove("pairing");
@@ -1261,28 +1285,42 @@ async function connect() {
   $("sessions-panel").classList.toggle("hidden", !$("settings-panel").classList.contains("hidden"));
   refreshNotifications().catch(() => renderNotificationState("unavailable"));
   try {
-    const registry = await rpc("instance.list");
+    const registry = await rpc("instance.list", { include_sessions: true });
+    if (generation !== connectGeneration) return;
+    lastOverviewAt = Date.now();
     if (!Array.isArray(registry.targets) || !registry.targets.length) {
       throw new Error("This gateway has no configured Zed targets.");
     }
+    state.readOnly = !!registry.read_only;
     state.targets = registry.targets.filter((target) => typeof target.target_id === "string" && typeof target.label === "string");
     const requestedTarget = new URLSearchParams(location.search).get("target");
     const savedTarget = safeStore.read(targetKey());
     const preferred = requestedTarget || state.targetId || savedTarget || registry.default_target_id;
-    const selected = state.targets.find((target) => target.target_id === preferred)
-      || state.targets.find((target) => target.available)
-      || state.targets[0];
+    const selected = preferred ? state.targets.find((target) => target.target_id === preferred) : state.targets[0];
+    if (!selected) {
+      resetTargetSession();
+      state.targetId = preferred;
+      renderTargets();
+      renderThreads();
+      throw new Error("Saved workspace removed. Choose a workspace in Connections.");
+    }
     if (state.targetId && state.targetId !== selected.target_id) resetTargetSession();
     state.targetId = selected.target_id;
     safeStore.write(targetKey(), state.targetId);
     renderTargets();
+    renderThreads();
     const info = await rpc("instance.info");
+    if (generation !== connectGeneration) return;
+    if (destination && (destination.target_id !== selected.target_id || destination.instance_id !== info.instance_id || destination.epoch !== info.epoch)) {
+      throw new Error("Workspace changed. Refresh and choose the session again.");
+    }
     if (typeof info.instance_id !== "string" || typeof info.epoch !== "string") {
       throw new Error("Invalid Zed instance identity.");
     }
     const changed = state.instanceId && (state.instanceId !== info.instance_id || state.epoch !== info.epoch);
     state.instanceId = info.instance_id;
     state.epoch = info.epoch;
+    state.readOnly = !!info.read_only;
     state.capabilities = Array.isArray(info.capabilities) ? info.capabilities : [];
     showCreateAvailability();
     if (changed) {
@@ -1315,11 +1353,16 @@ async function connect() {
       if (state.pending) delivery("A previous message may have reached Zed. Check the conversation before continuing.", true);
     }
     await loadThreads();
-    const requestedThread = new URLSearchParams(location.search).get("thread");
+    if (generation !== connectGeneration) return;
+    const requestedThread = destination?.thread_id || new URLSearchParams(location.search).get("thread");
+    if (requestedThread && !state.threads.some(thread => thread.thread_id === requestedThread)) {
+      throw new Error("Session is no longer exposed. Choose another session.");
+    }
     if (requestedThread && state.threads.some((thread) => thread.thread_id === requestedThread)) {
       await selectThread(requestedThread);
       history.replaceState(null, "", location.pathname);
     }
+    if (generation !== connectGeneration) return;
     if (!state.threadId) {
       const selected = safeStore.read(selectedThreadKey());
       if (selected && state.threads.some((thread) => thread.thread_id === selected)) {
@@ -1330,12 +1373,14 @@ async function connect() {
     if (state.threadId) startEventStream();
     connection(state.eventSocket?.readyState === WebSocket.OPEN ? "Zed connected · live updates" : "Zed connected · polling", "online");
   } catch (error) {
+    if (generation !== connectGeneration) return;
     connection("Zed unavailable", "offline");
     notice(`Pairing is saved. ${error.message} Refresh when desktop Zed is ready.`);
   }
 }
 
 async function loadThreads() {
+  void refreshOverview();
   const scope = JSON.stringify([state.gatewayId, state.targetId, state.instanceId, state.epoch]);
   const result = await rpc("thread.list");
   if (scope !== JSON.stringify([state.gatewayId, state.targetId, state.instanceId, state.epoch])) return;
@@ -1355,7 +1400,9 @@ async function loadThreads() {
     if (scope !== JSON.stringify([state.gatewayId, state.targetId, state.instanceId, state.epoch])) return;
     const key = sessionKey(thread);
     const cached = sessionSummaryCache.get(key);
-    if (cached && Date.now() - cached.at < 5000 && cached.turn === thread.current_turn_id && cached.status === thread.status && cached.epoch === state.epoch) {
+    if (Number.isInteger(thread.approval_count) && Number.isInteger(thread.input_count)) {
+      sessionSummaryCache.delete(key);
+    } else if (cached && Date.now() - cached.at < 5000 && cached.turn === thread.current_turn_id && cached.status === thread.status && cached.epoch === state.epoch) {
       thread.approval_count = cached.approvals; thread.input_count = cached.inputs;
     } else {
       const params = { ...baseInstanceParams(), thread_id: thread.thread_id };
@@ -1371,7 +1418,7 @@ async function loadThreads() {
       }
       sessionSummaryCache.set(key, { at: Date.now(), epoch: state.epoch, turn: thread.current_turn_id, status: thread.status, approvals: thread.approval_count, inputs: thread.input_count });
     }
-    const signature = JSON.stringify([thread.status, thread.current_turn_id, !!thread.had_error, !!validRetryStatus(thread.retry_status), thread.approval_count, thread.input_count]);
+    const signature = sessionStamp(thread, state.epoch);
     if (sessionObserved.has(key) && sessionObserved.get(key) !== signature && state.threadId !== thread.thread_id) sessionUpdated.add(key);
     sessionObserved.set(key, signature);
   }
@@ -1721,9 +1768,13 @@ let sessionFilter = "All";
 const sessionSummaryCache = new Map();
 const sessionObserved = new Map();
 const sessionUpdated = new Set();
+function sessionStamp(thread, epoch) {
+  return JSON.stringify([epoch, thread.last_sequence, thread.status, thread.current_turn_id, !!thread.had_error,
+    !!(thread.retrying || validRetryStatus(thread.retry_status)), thread.approval_count, thread.input_count]);
+}
 function sessionKey(thread) { return JSON.stringify([state.gatewayId, state.targetId, thread.thread_id]); }
-function sessionPins() {
-  try { const saved = JSON.parse(safeStore.read(`zedlink.sessionPins.${targetScope()}`) || "[]"); return new Set(Array.isArray(saved) ? saved.filter((id) => typeof id === "string") : []); }
+function sessionPins(scope = targetScope()) {
+  try { const saved = JSON.parse(safeStore.read(`zedlink.sessionPins.${scope}`) || "[]"); return new Set(Array.isArray(saved) ? saved.filter((id) => typeof id === "string") : []); }
   catch { return new Set(); }
 }
 function sessionTags() {
@@ -1761,7 +1812,7 @@ function renderAttentionInbox() {
 function sessionActivity(thread) {
   if (thread.approval_count > 0) return { label: `Approval needed (${thread.approval_count})`, attention: true };
   if (thread.input_count > 0) return { label: `Input needed (${thread.input_count})`, attention: true };
-  if (validRetryStatus(thread.retry_status)) return { label: "Retrying", running: true };
+  if (thread.retrying || validRetryStatus(thread.retry_status)) return { label: "Retrying", running: true };
   if (thread.status === "Idle" && (thread.had_error || validAgentError(thread.agent_error))) return { label: "Request failed", attention: true };
   if (thread.status === "Generating") return { label: "Generating", running: true };
   return { label: thread.status === "Idle" ? "Ready" : "Unknown" };
@@ -1806,9 +1857,15 @@ function toggleSessionPin(id) {
   renderThreads();
 }
 
+function activityTime(thread) {
+  if (thread.status === "Generating" && Number.isFinite(thread.running_observed_ms)) return " · " + Math.floor(thread.running_observed_ms / 1000) + "s observed";
+  if (thread.last_activity_ms) return " · " + new Date(thread.last_activity_ms).toLocaleTimeString([], {hour:"2-digit",minute:"2-digit"});
+  return "";
+}
+
 function renderThreads() {
   if ($("conversation-search").open && $("conversation-search").dataset.scope !== searchIdentity()) $("conversation-search").close();
-  const signature = JSON.stringify([state.threads.map((thread) => [thread.thread_id, thread.title, thread.agent, thread.status, thread.current_turn_id, thread.had_error, thread.agent_error, thread.retry_status, thread.approval_count, thread.input_count]), state.threadId, state.live, sessionFilter, $("session-search").value, $("session-tag-filter").value, [...sessionPins()], sessionTags(), sessionSeen(), [...sessionUpdated]]);
+  const signature = JSON.stringify([state.targetId, state.targets, state.threads.map((thread) => [thread.thread_id, thread.last_activity_ms, thread.running_observed_ms, thread.title, thread.agent, thread.status, thread.current_turn_id, thread.had_error, thread.agent_error, thread.retry_status, thread.approval_count, thread.input_count]), state.threadId, state.live, sessionFilter, $("session-search").value, $("session-tag-filter").value, [...sessionPins()], sessionTags(), sessionSeen(), [...sessionUpdated]]);
   if (signature === threadsRenderSignature) return;
   threadsRenderSignature = signature;
   const list = $("thread-list"); const scrollTop = list.scrollTop;
@@ -1834,6 +1891,38 @@ function renderThreads() {
     if (activity.running) counts.Running++;
     if (pins.has(thread.thread_id)) counts.Pinned++;
   }
+  const destinations = new Map();
+  const workspaces = [];
+  for (const target of state.targets) {
+    if (target.target_id === state.targetId || !target.available || !Array.isArray(target.threads) || tagSelect.value) continue;
+    const scope = `${state.gatewayId}.${target.target_id}`;
+    const saved = sessionPins(scope);
+    const sessions = [];
+    for (const thread of target.threads) {
+      const agent = normalizeAgent(thread.agent);
+      const activity = sessionActivity(thread);
+      const pinned = saved.has(thread.thread_id);
+      const id = JSON.stringify([state.gatewayId, target.target_id, thread.thread_id]);
+      const stamp = sessionStamp(thread, target.epoch);
+      if (sessionObserved.has(id) && sessionObserved.get(id) !== stamp) sessionUpdated.add(id);
+      sessionObserved.set(id, stamp);
+      if (!`${target.label} ${thread.title || ""} ${agent.name} ${thread.thread_id}`.toLocaleLowerCase().includes(query)) continue;
+      counts.All++;
+      if (activity.attention) counts["Needs attention"]++;
+      if (activity.running) counts.Running++;
+      if (pinned) counts.Pinned++;
+      if (sessionFilter === "Pinned" && !pinned || sessionFilter === "Running" && !activity.running ||
+          sessionFilter === "Needs attention" && !activity.attention) continue;
+      let rowId = "workspace:" + id;
+      while (state.threads.some(item => item.thread_id === rowId) || destinations.has(rowId)) rowId = "_" + rowId;
+      destinations.set(rowId, { ...target, thread_id: thread.thread_id, scope, id });
+      sessions.push({ id: rowId, title: thread.title || "Untitled Agent thread", agent: agent.name, agentImage: agentImage(agent),
+        status: activity.label + activityTime(thread), active: false, pinned, running: !!activity.running, attention: !!activity.attention,
+        updated: sessionUpdated.has(id), tag: "", seenAt: thread.last_activity_ms || 0 });
+    }
+    if (sessions.length) workspaces.push({ label: target.label + (state.targets.filter(t => t.label === target.label).length > 1 ? " · " + target.target_id : ""), sessions: sessions.sort((a,b) =>
+      Number(b.attention) - Number(a.attention) || Number(b.pinned) - Number(a.pinned) || b.seenAt - a.seenAt) });
+  }
   for (const button of $("session-filters").querySelectorAll("button[data-filter]")) {
     const count = counts[button.dataset.filter];
     const badge = button.querySelector(".filter-count");
@@ -1850,7 +1939,7 @@ function renderThreads() {
     return sessionFilter === "All" || sessionFilter === "Needs attention" && activity.attention ||
       sessionFilter === "Running" && activity.running || sessionFilter === "Pinned" && pins.has(thread.thread_id);
   }).sort((a, b) => Number(pins.has(b.thread_id)) - Number(pins.has(a.thread_id)) || (Number(seen[b.thread_id]) || 0) - (Number(seen[a.thread_id]) || 0) || (a.title || "").localeCompare(b.title || ""));
-  $("thread-count").textContent = String(visible.length);
+  $("thread-count").textContent = String(visible.length + destinations.size);
   const groups = ["Needs attention", "Running", "Pinned", "Recently opened", "Other sessions"]
     .map(label => ({ label, sessions: [] }));
   for (const thread of visible) {
@@ -1862,7 +1951,7 @@ function renderThreads() {
     const agent = normalizeAgent(thread.agent);
     groups[group].sessions.push({
       id, title: thread.title || "Untitled Agent thread", agent: agent.name, agentImage: agentImage(agent),
-      status: `${state.live ? "" : "Last known: "}${activity.label}`,
+      status: `${state.live ? "" : "Last known: "}${activity.label}${activityTime(thread)}`,
       running: !!(activity.running && state.live), attention: !!activity.attention,
       active: id === state.threadId, pinned, updated: sessionUpdated.has(sessionKey(thread)),
       tag: tags[id] || "", seenAt,
@@ -1873,11 +1962,27 @@ function renderThreads() {
   filterLabel.closest("summary").classList.toggle("has-filter", filtered);
   filterLabel.textContent = filtered ? "(filters active)" : "";
   window.ZedLinkSessions.render({
-    groups: groups.filter(group => group.sessions.length),
+    groups: [...groups.filter(group => group.sessions.length), ...workspaces],
     emptyMessage: state.threads.length ? "No sessions match this search or filter." : state.live ? "No exposed sessions. Choose /remote-control in desktop Zed or choose New chat." : "Sessions unavailable. Reconnect to refresh the list.",
     canClear: !!(query || tagSelect.value || sessionFilter !== "All"),
-    onSelect: openSessionFromHistory,
-    onPin: toggleSessionPin,
+    onSelect: id => {
+      const destination = destinations.get(id);
+      if (!destination) return openSessionFromHistory(id);
+      resetTargetSession();
+      history.replaceState(null, "", location.pathname);
+      state.targetId = destination.target_id;
+      sessionUpdated.delete(destination.id);
+      connect(destination);
+    },
+    onPin: id => {
+      const destination = destinations.get(id);
+      if (!destination) return toggleSessionPin(id);
+      const saved = sessionPins(destination.scope);
+      if (!saved.delete(destination.thread_id)) saved.add(destination.thread_id);
+      safeStore.write(`zedlink.sessionPins.${destination.scope}`, JSON.stringify([...saved]));
+      threadsRenderSignature = "";
+      renderThreads();
+    },
     onClear: clearSessionSearch,
   });
   list.scrollTop = scrollTop;
@@ -1930,6 +2035,7 @@ async function selectThread(threadId) {
   closeEventStream("connecting");
   state.errorSignature = null;
   state.threadId = threadId;
+  sessionUpdated.delete(sessionKey({thread_id:threadId}));
   resetConversationWorkspace();
   const seen = sessionSeen();
   seen[threadId] = Date.now();
@@ -4716,6 +4822,7 @@ async function reconcilePending() {
   const result = await rpc("request.status", {
     instance_id: pending.instanceId, epoch: pending.epoch, original_request_id: pending.id,
   });
+  if (state.pending !== pending) return;
   if (result.known) {
     settledDelivery("Zed recorded the original request. The conversation will show its progress.");
     if (state.threadId === pending.threadId) await refreshSnapshot();
@@ -4785,7 +4892,7 @@ async function poll() {
 
 async function sendPrompt(event) {
   event.preventDefault();
-  if (!state.threadId || !state.token || state.pending) return;
+  if (state.readOnly || !state.threadId || !state.token || state.pending) return;
   const text = $("prompt").value.trim();
   if (!text) return;
   let localConfirmed = false;
@@ -4822,7 +4929,7 @@ async function sendPrompt(event) {
 }
 async function sendPending() {
   const pending = state.pending;
-  if (!pending?.text || pending.instanceId !== state.instanceId || pending.epoch !== state.epoch) return;
+  if (state.readOnly || !pending?.text || pending.threadId !== state.threadId || pending.instanceId !== state.instanceId || pending.epoch !== state.epoch) return;
   try {
     const result = await rpc("thread.send", {
       instance_id: pending.instanceId, epoch: pending.epoch,
@@ -4831,12 +4938,17 @@ async function sendPending() {
       ...(pending.contextPaths?.length ? { context_paths: pending.contextPaths } : {}),
       ...(pending.uploads?.length ? { uploads: pending.uploads } : {}),
     }, pending.id);
-    $("prompt").value = "";
-    safeStore.remove(promptDraftKey());
-    $("prompt").style.height = "auto";
-    state.contextPaths = [];
-    state.uploads = [];
-    renderAttachmentStrip();
+    if (state.pending !== pending) return;
+    if (state.threadId === pending.threadId) {
+      if ($("prompt").value.trim() === pending.text) {
+        $("prompt").value = "";
+        safeStore.remove(promptDraftKey());
+        $("prompt").style.height = "auto";
+      }
+      state.contextPaths = state.contextPaths.filter(path => !pending.contextPaths.includes(path));
+      state.uploads = state.uploads.filter(upload => !pending.uploads.includes(upload));
+      renderAttachmentStrip();
+    }
     if (result.outcome === "local_completed" || result.outcome === "desktop_review_required") {
       settledDelivery(result.outcome === "desktop_review_required" ? "Complete the feedback form in desktop Zed." : "Desktop action completed.");
       if (pending.text === "/remote-control") { closeEventStream(); await loadThreads(); showMobileView("sessions"); return; }
@@ -4844,6 +4956,7 @@ async function sendPending() {
       ? "Queued in desktop Zed."
       : "Request reached Zed. Watch the native conversation for execution.");
   } catch (error) {
+    if (state.pending !== pending) return;
     if (error.probeRejection || (error.httpStatus >= 400 && error.httpStatus < 500)) {
       clearPending();
       notice(`Zed rejected the message: ${error.message}`);
@@ -4920,6 +5033,7 @@ $("target-select").addEventListener("change", () => {
   const targetId = $("target-select").value;
   if (!targetId || targetId === state.targetId) return;
   resetTargetSession();
+  history.replaceState(null, "", location.pathname);
   state.targetId = targetId;
   safeStore.write(targetKey(), targetId);
   renderTargets();

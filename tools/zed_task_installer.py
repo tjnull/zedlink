@@ -99,6 +99,8 @@ def zedlink_tasks() -> list:
     tasks = [
         {"label": "ZedLink: Set up this project", "command": "python3",
          "args": [manager, "quick-setup", "$ZED_WORKTREE_ROOT"], **common},
+        {"label": "ZedLink: Register this additional project", "command": "python3",
+         "args": [manager, "add-project", "$ZED_WORKTREE_ROOT"], **common},
         {"label": "ZedLink: Guided setup / update", "command": "bash", "args": [setup], **common},
         {"label": "ZedLink: Rebuild patched Zed", "command": "bash", "args": [installer], **common},
     ]

@@ -168,13 +168,46 @@ def main() -> None:
         request.assert_called_once_with(Path(data["state_dir"]), "devices")
 
         validated = manager.validate(data)
-        probe_response = SimpleNamespace(returncode=0)
+        extra = root / "second project"
+        extra.mkdir()
+        with patch.object(manager, "config_path", return_value=root / "private/config.json"):
+            manager.add_project(validated, str(extra))
+            saved_targets = manager.validate(manager.read_config())
+            assert saved_targets["targets"][:1] == validated["targets"]
+            second = saved_targets["targets"][1]
+            assert second["project_root"] == str(extra)
+            assert manager.validate(saved_targets) == saved_targets
+            for directory in (extra, Path(validated["project_root"]), root / "nonexistent"):
+                try:
+                    manager.add_project(saved_targets, str(directory))
+                except (ValueError, FileNotFoundError):
+                    pass
+                else:
+                    raise AssertionError("duplicate or absent project accepted")
+            assert manager.read_config() == saved_targets
+            for invalid in (dict(second, probe=validated["targets"][0]["probe"]),
+                            dict(second, project_root="relative")):
+                try:
+                    manager.validate({**saved_targets, "targets": [invalid]})
+                except ValueError:
+                    pass
+                else:
+                    raise AssertionError("invalid managed target accepted")
+            manifest = manager.write_target_file(saved_targets)
+            assert json.loads(manifest.read_text())["targets"] == saved_targets["targets"]
+            assert Path(second["probe"]).parent.stat().st_mode & 0o077 == 0
+            assert not Path(second["probe"]).exists()
+        probe_response = SimpleNamespace(returncode=0, stdout=json.dumps({"result": {"threads": [
+            {"status": "Idle", "title": "private test title"}, {"status": "Generating"}
+        ]}}))
         with patch.object(manager, "admin", return_value=device_response), \
              patch.object(manager.subprocess, "run", return_value=probe_response):
             status = manager.gateway_status(validated)
         assert status["configured"] is True
         assert status["project_root"] == data["project_root"]
         assert status["targets"][0]["online"] is True
+        assert status["targets"][0]["shared"] == 2 and status["targets"][0]["running"] == 1
+        assert "private test title" not in json.dumps(status)
         assert status["routes"][0]["primary"] is True
         assert status["gateway"]["online"] is True
         assert status["gateway"]["paired_devices"] == 1

@@ -144,6 +144,14 @@
     "use_new_terminal": true
   },
   {
+    "label": "ZedLink: Manage Zed targets",
+    "command": "python3",
+    "args": ["tools/zedlink_manager.py", "manage-targets"],
+    "cwd": "$ZED_WORKTREE_ROOT",
+    "shell": { "program": "/bin/sh" },
+    "use_new_terminal": true
+  },
+  {
     "label": "ZedLink: Check connections",
     "command": "python3",
     "args": ["tools/zedlink_manager.py", "check-routes"],

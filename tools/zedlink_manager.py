@@ -649,6 +649,16 @@ def validate_target(target: dict, state: Path, project: Path) -> dict:
     label = str(target.get("label", "")).strip()
     if not label or len(label) > 80:
         raise ValueError("target label must contain 1 to 80 characters")
+    if "project_root" in target:
+        root = Path(target["project_root"])
+        if not root.is_absolute() or root == project or root.resolve() != root:
+            raise ValueError("additional projects require a distinct canonical absolute path")
+        # A different project must never inherit a running project's socket.
+        digest = hashlib.sha256(os.fsencode(root)).hexdigest()[:16]
+        probe = state / "probes" / digest / "zedlink.sock"
+        if target.get("probe", str(probe)) != str(probe) or len(os.fsencode(probe)) > 103:
+            raise ValueError("managed project socket path is invalid or too long")
+        return {"id": identifier, "label": label, "probe": str(probe), "project_root": str(root)}
     probe_value = target.get("probe") or state / "probe/zedlink.sock"
     probe = Path(probe_value).expanduser().resolve()
     if not probe.is_absolute():
@@ -711,6 +721,8 @@ def validate(data: dict) -> dict:
     target_ids = [target["id"] for target in targets]
     if len(target_ids) != len(set(target_ids)):
         raise ValueError("Zed target ids must be unique")
+    if len({target["probe"] for target in targets}) != len(targets):
+        raise ValueError("Zed targets must use distinct projects and probe sockets")
     return dict(version=2, project_root=str(project), state_dir=str(state),
                 primary_route_id=primary_id, routes=routes, targets=targets,
                 zed_user_data_dir=profile)
@@ -1236,6 +1248,9 @@ def configure() -> None:
         "routes": routes,
         "zed_user_data_dir": answers["zed_user_data_dir"],
     }
+    if (old and old["state_dir"] == str(Path(answers["state_dir"]).expanduser().resolve())
+            and old["project_root"] == str(Path(answers["project_root"]).expanduser().resolve())):
+        data["targets"] = old["targets"]
     save_config(data)
     sync_zed_settings(data)
     enable_certificate_renewal_during_setup(data)
@@ -1520,6 +1535,10 @@ def write_listener_file(data: dict) -> Path:
 
 def write_target_file(data: dict) -> Path:
     state = Path(data["state_dir"])
+    for target in data["targets"]:
+        if "project_root" in target:
+            private_directory(state / "probes")
+            private_directory(Path(target["probe"]).parent)
     directory = state / "gateway"
     private_directory(directory)
     path = directory / "targets.json"
@@ -1538,16 +1557,31 @@ def write_target_file(data: dict) -> Path:
     return path
 
 
+def add_project(data: dict, project_root: str) -> None:
+    root = Path(project_root).expanduser().resolve(strict=True)
+    if not root.is_dir() or root == Path(root.anchor):
+        raise ValueError("choose a project directory")
+    identifier = "project-" + hashlib.sha256(os.fsencode(root)).hexdigest()[:16]
+    target = {"id": identifier, "label": root.name, "project_root": str(root)}
+    updated = validate({**data, "targets": [*data["targets"], target]})
+    save_config(updated)
+    print(f"Added {root.name}. Restart the gateway, then select /remote-control in that project's Agent thread.")
+
+
 def manage_targets(data: dict) -> None:
     print("\nConfigured patched Zed targets")
     for index, target in enumerate(data["targets"], 1):
-        print(f"{index}. {target['label']} [{target['id']}] -> {target['probe']}")
-    print("\na. Add target\nr. Remove target\nEnter. Exit")
+        print(f"{index}. {target['label']} [{target['id']}] -> {target.get('project_root', target['probe'])}")
+    print("\np. Add project for /remote-control\na. Add existing probe socket\nr. Remove target\nEnter. Exit")
     action = input("Action: ").strip().lower()
     if not action:
         return
     updated = dict(data)
     updated["targets"] = [dict(target) for target in data["targets"]]
+    if action == "p":
+        print("Paired devices can use enabled project controls once you share a thread in this project.")
+        add_project(data, prompt_value("Project directory"))
+        return
     if action == "a":
         identifier = prompt_value("Target id (lowercase)")
         label = prompt_value("Target label")
@@ -1658,12 +1692,14 @@ def stop_gateway(state: Path) -> bool:
     raise ValueError("gateway did not stop within five seconds")
 
 
-def admin(state: Path, action: str, identifier: str | None = None) -> dict:
+def admin(state: Path, action: str, identifier: str | None = None, access: str | None = None) -> dict:
     if not GATEWAY.is_file():
         raise ValueError("build the gateway first (ZedLink: Install / build)")
     command = [str(GATEWAY), "admin", str(state / "gateway"), action]
     if identifier:
         command.append(identifier)
+    if access:
+        command.append(access)
     return json.loads(subprocess.check_output(command, text=True, stderr=subprocess.DEVNULL))
 
 
@@ -1782,19 +1818,25 @@ def gateway_status(data: dict) -> dict:
     targets = []
     for target in data["targets"]:
         online = False
+        shared = running = None
         try:
-            subprocess.run(
+            response = subprocess.run(
                 [sys.executable, str(ROOT / "tools/zedlink_probe_client.py"),
-                 "--socket", target["probe"], "info"],
-                check=True, timeout=2, stdout=subprocess.DEVNULL,
+                 "--socket", target["probe"], "list"],
+                check=True, timeout=2, stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL)
+            rows = json.loads(response.stdout)["result"]["threads"]
+            shared = len(rows)
+            running = sum(row.get("status") == "Generating" for row in rows)
             online = True
-        except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
+        except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired, ValueError, KeyError, TypeError):
             pass
         targets.append({
             "label": target["label"],
             "probe": target["probe"],
             "online": online,
+            "shared": shared,
+            "running": running,
         })
 
     paired_devices = 0
@@ -1844,14 +1886,14 @@ def main() -> None:
                                            "tailscale-check", "tailscale-check-json", "tailscale-repair",
                                            "install-renewal", "renewal-status",
                                            "renew-certificates", "remove-renewal",
-                                           "manage-routes", "manage-targets",
+                                           "manage-routes", "manage-targets", "add-project",
                                            "check-routes", "status", "status-json", "start-zed",
                                            "start-gateway", "restart-gateway", "stop-gateway",
                                            "start-gateway-detached", "restart-gateway-detached",
                                            "install-launcher", "remove-launcher",
                                            "install-cli", "remove-cli",
                                            "pair", "pair-browser", "pair-terminal", "pair-primary", "pair-primary-terminal",
-                                           "devices", "devices-json", "revoke",
+                                           "devices", "devices-json", "view-device", "control-device", "revoke",
                                            "revoke-device", "diagnose", "repair",
                                            "save-connection", "select-connection",
                                            "detect-connection", "check-connection"))
@@ -1899,7 +1941,6 @@ def main() -> None:
             raise ValueError("setup is not configured; run 'ZedLink: Configure' first")
         data = validate(read_config())
         state = Path(data["state_dir"])
-        socket_path = state / "probe/zedlink.sock"
         if args.action == "manage-routes":
             manage_routes(data)
         elif args.action == "install-renewal":
@@ -1913,6 +1954,10 @@ def main() -> None:
             remove_certificate_renewal()
         elif args.action == "manage-targets":
             manage_targets(data)
+        elif args.action == "add-project":
+            if not args.project_root:
+                raise ValueError("add-project requires the project directory")
+            add_project(data, args.project_root)
         elif args.action == "detect-connection":
             settings = prepare_connection_settings(data, read_zed_settings(data))
             write_zed_settings(data, settings)
@@ -1942,31 +1987,26 @@ def main() -> None:
         elif args.action == "status":
             print(f"Project: {data['project_root']}")
             print("Zed targets:")
-            for target in data["targets"]:
-                print(f"  {target['label']}: {target['probe']}")
+            status = gateway_status(data)
+            for target, health in zip(data["targets"], status["targets"]):
+                availability = (f"online, {health['shared']} shared, {health['running']} running"
+                                if health["online"] else "offline")
+                print(f"  {target['label']} [{availability}] {target.get('project_root', target['probe'])}")
+                if "project_root" in target and not health["online"]:
+                    print("    Open this project in patched Zed and select /remote-control in its Agent thread.")
             print("Gateway routes:")
             for route in data["routes"]:
                 state_label = "enabled" if route["enabled"] else "disabled"
                 primary_label = ", primary" if route["id"] == data["primary_route_id"] else ""
                 print(f"  {route['label']}: {route['url']} -> {route['bind']} ({state_label}{primary_label})")
-            try:
-                subprocess.run(
-                    [sys.executable, str(ROOT / "tools/zedlink_probe_client.py"),
-                     "--socket", str(socket_path), "info"],
-                    check=True, timeout=3, stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL)
-                print("Patched Zed bridge: online (separate dev-channel instance)")
-            except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
-                print("Patched Zed bridge: offline")
             print(f"Patched Zed: {'built' if ZED.is_file() else 'not built'}")
             print(f"Patched Zed executable: {ZED}")
             print(f"Patched Zed launcher: {'installed' if desktop_launcher_path().is_file() else 'not installed'}")
             print(f"Patched Zed command: {'installed' if cli_launcher_path().is_file() else 'not installed'}")
             print(f"Gateway binary: {'built' if GATEWAY.is_file() else 'not built'}")
-            try:
-                result = admin(state, "devices")
-                print(f"Gateway admin: online; paired devices: {len(result['devices'])}")
-            except (OSError, subprocess.CalledProcessError, ValueError):
+            if status["gateway"]["online"]:
+                print(f"Gateway admin: online; paired devices: {status['gateway']['paired_devices']}")
+            else:
                 print("Gateway admin: offline")
         elif args.action == "status-json":
             print(json.dumps(gateway_status(data)))
@@ -2043,11 +2083,18 @@ def main() -> None:
             subprocess.run([sys.executable, str(ROOT / "tools/pair_phone.py"), route["url"],
                             str(state / "gateway"), "--mode",
                             "terminal" if args.action == "pair-primary-terminal" else "browser"], check=True)
+        elif args.action in ("view-device", "control-device"):
+            identifier = str(uuid.UUID(args.project_root or ""))
+            level = args.action.split("-")[0]
+            if not admin(state, "access", identifier, level).get("updated"):
+                raise ValueError("device is no longer paired")
+            print(f"Device access updated to {level}. Refresh the paired app.")
         elif args.action == "devices":
             result = paired_devices(state)
             print(f"Gateway {result['gateway_id']}")
             for device in result["devices"]:
-                print(f"{device['id']}  {device['name']}")
+                level = "view" if device.get("read_only") else "control"
+                print(f"{device['id']}  {device['name']}  [{level}]")
             if not result["devices"]:
                 print("No paired devices.")
         elif args.action == "devices-json":

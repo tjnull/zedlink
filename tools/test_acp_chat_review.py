@@ -33,6 +33,9 @@ def scripted_agent():
         elif method == "session/prompt":
             prompt_id = request_id
             marker = message["params"]["prompt"][-1]["text"].split()[-1]
+            if marker == "receipt-fixture" and os.environ.get("ZEDLINK_TEST_RECEIPTS") == "1":
+                emit(id=prompt_id, result={"stopReason": "end_turn"})
+                continue
             # Long enough to scroll away from the newest entry before the permission arrives.
             text = "\n\n".join(f"Review fixture paragraph {index}." for index in range(32))
             emit(method="session/update", params={"sessionId": session, "update": {
@@ -153,6 +156,11 @@ def exercise(directory):
             return snapshot if snapshot["pending_approvals"] else None
         snapshot = until(pending)
         assert snapshot["activity"]["phase"] == "waiting_for_approval"
+        target, = paired("instance.list", {"include_sessions": True})["targets"]
+        summary, = target["threads"]
+        assert summary["thread_id"] == thread_id and summary["approval_count"] == 1
+        assert summary["last_sequence"] >= snapshot["last_sequence"]
+        assert "pending_approvals" not in summary and "detail" not in summary["activity"]
         approval, = snapshot["pending_approvals"]
         assert approval["approval_id"] == "fixture-read-" + nonce
         assert any("Status: Waiting for confirmation" in row for row in snapshot["entries_markdown"])
@@ -165,6 +173,7 @@ def exercise(directory):
         for key in ("instance_id", "epoch", "thread_id", "last_sequence", "entries_markdown", "pending_approvals"):
             assert mobile[key] == desktop[key], key
         assert mobile["pending_approvals"] == []
+        assert paired("thread.list")["threads"][0]["approval_count"] == 0
         entries = mobile["entries_markdown"]
         assert sum(marker in row for row in entries) == 1
         assert sum(row.startswith("## Assistant") and f"Fixture decision received {nonce}." in row for row in entries) == 1
@@ -176,6 +185,27 @@ def exercise(directory):
         else:
             raise AssertionError("Resolved permission accepted again")
         print("PASS: paired TLS and desktop agree on the exposed ACP thread, one prompt, pending permission, denial and final reply")
+
+        if os.environ.get("ZEDLINK_TEST_RECEIPTS") == "1":
+            for index in range(256):
+                request_id = f"receipt-{index}"
+                params = {**scope, "text": "receipt-fixture"}
+                try:
+                    response = rpc(endpoint, "thread.send", params, request_id)
+                except RuntimeError as error:
+                    raise AssertionError(f"Could not submit receipt fixture {index}") from error
+                assert response["outcome"] != "queued"
+                until(lambda: rpc(endpoint, "thread.list", {})["threads"][0]["status"] == "Idle")
+                time.sleep(0.03)
+            assert rpc(endpoint, "thread.send", params, request_id) == response
+            assert not paired("request.status", {**scope, "original_request_id": send_id})["known"]
+            try:
+                paired("thread.send", {**scope, "text": marker}, send_id)
+            except RuntimeError as error:
+                assert str(error).endswith("REQUEST_CONFLICT")
+            else:
+                raise AssertionError("Retired request became executable again")
+            print("PASS receipt rollover, latest replay and refusal of an evicted request")
 
 
 if __name__ == "__main__":
