@@ -769,10 +769,10 @@ index 722767b647..b5b218733b 100644
      }
 diff --git a/crates/agent_ui/src/zedlink_probe.rs b/crates/agent_ui/src/zedlink_probe.rs
 new file mode 100644
-index 0000000000..dd2182ed4d
+index 0000000000..4a3d246dc7
 --- /dev/null
 +++ b/crates/agent_ui/src/zedlink_probe.rs
-@@ -0,0 +1,5329 @@
+@@ -0,0 +1,5543 @@
 +use std::{
 +    cell::{Cell, RefCell},
 +    collections::{HashMap, HashSet, VecDeque},
@@ -862,6 +862,7 @@ index 0000000000..dd2182ed4d
 +    retired: RefCell<HashSet<[u8; 32]>>,
 +    submissions: RefCell<HashMap<String, SubmissionRecord>>,
 +    creations: RefCell<HashMap<String, CreationRecord>>,
++    setting_updates: RefCell<HashSet<String>>,
 +    exposed_threads: RefCell<HashSet<String>>,
 +    subscriptions: RefCell<HashMap<String, (gpui::EntityId, Subscription, Subscription)>>,
 +    events: RefCell<HashMap<String, ThreadEvents>>,
@@ -1329,6 +1330,7 @@ index 0000000000..dd2182ed4d
 +                retired: RefCell::default(),
 +                submissions: RefCell::new(HashMap::new()),
 +                creations: RefCell::new(HashMap::new()),
++                setting_updates: RefCell::default(),
 +                exposed_threads: RefCell::new(HashSet::new()),
 +                subscriptions: RefCell::new(HashMap::new()),
 +                events: RefCell::new(HashMap::new()),
@@ -1379,6 +1381,12 @@ index 0000000000..dd2182ed4d
 +
 +    cx.spawn(async move |cx| {
 +        while let Ok(command) = receiver.recv().await {
++            if command.request.method == "thread.settings.update"
++                && command.request.params.get("selector_id").is_some()
++            {
++                cx.update(|cx| change_selector(command, &state, cx));
++                continue;
++            }
 +            let result = cx.update(|cx| handle_request(command.request, &state, cx));
 +            if command.response.send(result).is_err() {
 +                continue;
@@ -3420,6 +3428,174 @@ index 0000000000..dd2182ed4d
 +    )
 +}
 +
++// Only project the two select categories used by Zed's model and effort controls.
++// Never expose mode, permission, arbitrary custom fields or provider metadata.
++fn acp_selectors(provider: &dyn acp_thread::AgentSessionConfigOptions) -> Vec<Value> {
++    let options = provider.config_options();
++    let mut selectors = Vec::new();
++    for option in &options {
++        let category = match option.category.as_ref() {
++            Some(acp::SessionConfigOptionCategory::Model) => "model",
++            Some(acp::SessionConfigOptionCategory::ThoughtLevel) => "thought_level",
++            _ => continue,
++        };
++        let acp::SessionConfigKind::Select(select) = &option.kind else {
++            continue;
++        };
++        if option.config_id.0.is_empty()
++            || options
++                .iter()
++                .filter(|o| o.config_id == option.config_id)
++                .count()
++                != 1
++        {
++            continue;
++        }
++        let mut choices = Vec::new();
++        let mut append = |items: &[acp::SessionConfigSelectOption], group: Option<&str>| {
++            for item in items {
++                choices.push(json!({
++                    "id": item.value.0.as_ref(), "name": item.name,
++                    "description": item.description, "group": group,
++                }));
++            }
++        };
++        match &select.options {
++            acp::SessionConfigSelectOptions::Ungrouped(items) => append(items, None),
++            acp::SessionConfigSelectOptions::Grouped(groups) => {
++                for group in groups {
++                    append(&group.options, Some(&group.name));
++                }
++            }
++            _ => continue,
++        }
++        let mut ids = HashSet::new();
++        if choices
++            .iter()
++            .any(|choice| choice["id"] == "" || !ids.insert(&choice["id"]))
++        {
++            continue;
++        }
++        selectors.push(json!({
++            "id": option.config_id.0.as_ref(), "name": option.name, "category": category,
++            "current": select.current_value.0.as_ref(), "choices": choices,
++            "editable": !provider.is_read_only() && !choices.is_empty(),
++        }));
++    }
++    selectors
++}
++
++fn selector_revision(thread: &Entity<AcpThread>, selectors: &[Value]) -> String {
++    format!(
++        "{:x}",
++        Sha256::digest(json!([thread.entity_id().as_u64(), selectors]).to_string())
++    )
++}
++
++fn change_selector(command: ProbeCommand, state: &Rc<ProbeState>, cx: &mut App) {
++    let ProbeCommand { request, response } = command;
++    let reject = |code| {
++        response.send(error(&request.request_id, code)).ok();
++    };
++    if !state
++        .permissions
++        .get()
++        .allows(&request.method, &request.params)
++    {
++        return reject("UNSUPPORTED_CAPABILITY");
++    }
++    let params = &request.params;
++    let (Some(thread_id), Some(id), Some(value), Some(revision)) = (
++        params["thread_id"].as_str(),
++        params["selector_id"].as_str(),
++        params["value_id"].as_str(),
++        params["selector_revision"].as_str(),
++    ) else {
++        return reject("INVALID_REQUEST");
++    };
++    if params["instance_id"] != state.instance_id || params["epoch"] != state.epoch {
++        return reject("INSTANCE_UNAVAILABLE");
++    }
++    if params.as_object().is_none_or(|fields| fields.len() != 6) {
++        return reject("INVALID_REQUEST");
++    }
++    let Some((thread, view)) = exposed_thread_view(thread_id, state, cx) else {
++        return reject("THREAD_NOT_EXPOSED");
++    };
++    if thread.read(cx).status() != ThreadStatus::Idle
++        || state.setting_updates.borrow().contains(thread_id)
++    {
++        return reject("THREAD_BUSY");
++    }
++    let native = view.read(cx).as_native_thread(cx);
++    let settings = thread_settings_value(thread_id, &thread, &view, native.as_ref(), cx);
++    if settings["selector_revision"] != revision {
++        return reject("STALE_SETTINGS");
++    }
++    let Some(selector) = settings["selectors"]
++        .as_array()
++        .and_then(|items| items.iter().find(|item| item["id"] == id))
++    else {
++        return reject("INVALID_REQUEST");
++    };
++    if selector["editable"] != true {
++        return reject("UNSUPPORTED_CAPABILITY");
++    }
++    if !selector["choices"]
++        .as_array()
++        .is_some_and(|choices| choices.iter().any(|choice| choice["id"] == value))
++    {
++        return reject("INVALID_REQUEST");
++    }
++    if let Some(native) = native {
++        native.update(cx, |native, cx| {
++            native.set_thinking_effort(Some(value.to_owned()), cx)
++        });
++        response.send(thread_settings(&request, state, cx)).ok();
++        return;
++    }
++    let agent = thread.read(cx);
++    let Some(provider) = agent
++        .connection()
++        .session_config_options(agent.session_id(), cx)
++    else {
++        return reject("UNSUPPORTED_CAPABILITY");
++    };
++    if provider.is_read_only() {
++        return reject("UNSUPPORTED_CAPABILITY");
++    }
++    let state = state.clone();
++    let thread_id = thread_id.to_owned();
++    state.setting_updates.borrow_mut().insert(thread_id.clone());
++    let task = provider.set_config_option(
++        acp::SessionConfigId::new(id.to_owned()),
++        acp::SessionConfigOptionValue::id(value.to_owned()),
++        cx,
++    );
++    let entity_id = thread.entity_id();
++    cx.spawn(async move |cx| {
++        let updated = task.await;
++        let result = cx.update(|cx| {
++            state.setting_updates.borrow_mut().remove(&thread_id);
++            if updated.is_err() {
++                return error(&request.request_id, "AGENT_SETTINGS_FAILED");
++            }
++            if !state
++                .permissions
++                .get()
++                .allows(&request.method, &request.params)
++                || exposed_thread_view(&thread_id, &state, cx)
++                    .is_none_or(|(live, _)| live.entity_id() != entity_id)
++            {
++                return error(&request.request_id, "THREAD_NOT_EXPOSED");
++            }
++            thread_settings(&request, &state, cx)
++        });
++        response.send(result).ok();
++    })
++    .detach();
++}
++
 +fn update_thread_settings(request: &ProbeRequest, state: &ProbeState, cx: &mut App) -> Value {
 +    let Some(thread_id) = request.params.get("thread_id").and_then(Value::as_str) else {
 +        return error(&request.request_id, "INVALID_REQUEST");
@@ -3492,7 +3668,12 @@ index 0000000000..dd2182ed4d
 +        let Some(model) = native.model() else {
 +            return error(&request.request_id, "UNSUPPORTED_CAPABILITY");
 +        };
-+        if !model.supports_thinking() || (!enabled && !model.supports_disabling_thinking()) {
++        if !model.supports_thinking()
++            || (!enabled
++                && !model.supports_disabling_thinking_at_effort(
++                    native.thinking_effort().map(String::as_str),
++                ))
++        {
 +            return error(&request.request_id, "UNSUPPORTED_CAPABILITY");
 +        }
 +    }
@@ -3546,10 +3727,18 @@ index 0000000000..dd2182ed4d
 +) -> Value {
 +    let agent = thread_agent_value(view, cx);
 +    let Some(native_thread) = native_thread else {
++        let agent_thread = thread.read(cx);
++        let selectors = agent_thread
++            .connection()
++            .session_config_options(agent_thread.session_id(), cx)
++            .map(|provider| acp_selectors(provider.as_ref()))
++            .unwrap_or_default();
 +        return json!({
 +            "thread_id": thread_id,
 +            "status": format!("{:?}", thread.read(cx).status()),
 +            "agent": agent,
++            "selectors": selectors,
++            "selector_revision": selector_revision(thread, &selectors),
 +            "model": Value::Null,
 +            "profile_id": Value::Null,
 +            "profiles": [],
@@ -3564,6 +3753,26 @@ index 0000000000..dd2182ed4d
 +    };
 +    let native = native_thread.read(cx);
 +    let model = native.model();
++    let mut selectors = Vec::new();
++    let mut can_disable = false;
++    if let Some(model) = model.as_ref().filter(|model| model.supports_thinking()) {
++        let effort = native.thinking_effort().map(String::as_str);
++        can_disable = model.supports_disabling_thinking_at_effort(effort);
++        let levels = model.supported_effort_levels();
++        if !levels.is_empty() {
++            let current = levels
++                .iter()
++                .find(|level| Some(level.value.as_ref()) == effort)
++                .or_else(|| levels.iter().find(|level| level.is_default));
++            selectors.push(json!({
++                "id": format!("effort/{}/{}", model.provider_id().0, model.id().0),
++                "category": "thought_level", "name": "Thinking effort",
++                "current": current.map(|level| level.value.to_string()),
++                "choices": levels.iter().map(|level| json!({"id": level.value.to_string(), "name": level.name.to_string()})).collect::<Vec<_>>(),
++                "editable": native.thinking_enabled() || !can_disable,
++            }));
++        }
++    }
 +    let token_usage = native.latest_token_usage();
 +    let models = LanguageModelRegistry::read_global(cx)
 +        .available_models(cx)
@@ -3590,6 +3799,8 @@ index 0000000000..dd2182ed4d
 +            "name": model.name().0.to_string(),
 +            "provider_id": model.provider_id().0.to_string(),
 +        })),
++        "selectors": selectors,
++        "selector_revision": selector_revision(thread, &selectors),
 +        "models": models,
 +        "context_usage": token_usage.map(|usage| json!({
 +            "used_tokens": usage.used_tokens,
@@ -3600,10 +3811,10 @@ index 0000000000..dd2182ed4d
 +        })),
 +        "profile_id": native.profile().as_str(),
 +        "profiles": profiles,
-+        "thinking_enabled": native.thinking_enabled(),
++        "thinking_enabled": native.thinking_enabled() || (!can_disable && model.is_some_and(|model| model.supports_thinking())),
 +        "supports_images": model.is_some_and(|model| model.supports_images()),
 +        "thinking_supported": model.is_some_and(|model| model.supports_thinking()),
-+        "thinking_can_disable": model.is_some_and(|model| model.supports_disabling_thinking()),
++        "thinking_can_disable": can_disable,
 +        "editable": true,
 +        "configuration_owner": "zed",
 +        "provisional": true,
@@ -4762,6 +4973,9 @@ index 0000000000..dd2182ed4d
 +            previous.outcome,
 +            previous.queue_entry_id,
 +        );
++    }
++    if state.setting_updates.borrow().contains(thread_id) {
++        return error(&request.request_id, "THREAD_BUSY");
 +    }
 +    drop(submissions);
 +    let queued = if state.submissions.borrow().len() >= 256 {

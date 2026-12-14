@@ -19,6 +19,21 @@ def scripted_agent():
         print(json.dumps({"jsonrpc": "2.0", **fields}), flush=True)
 
     session = str(uuid.uuid4())
+    model, effort = "quick", "low"
+
+    def config():
+        levels = ["low"] if model == "quick" else ["low", "high"]
+        return [
+            {"type": "select", "id": "engine", "category": "model", "name": "Model",
+             "currentValue": model, "options": [{"group": "test", "name": "Fixture", "options": [
+                 {"name": "Quick", "value": "quick"}, {"name": "Deep", "value": "deep"},
+                 {"name": "Unavailable", "value": "unavailable"}]}]},
+            {"type": "select", "id": "effort", "category": "thought_level", "name": "Reasoning",
+             "currentValue": effort, "options": [{"name": v.title(), "value": v} for v in levels]},
+            {"type": "select", "id": "mode", "category": "mode", "name": "Mode",
+             "currentValue": "ask", "options": [{"name": "Ask", "value": "ask"}]},
+        ]
+
     prompt_id = None
     marker = ""
     for line in sys.stdin:
@@ -29,7 +44,21 @@ def scripted_agent():
             emit(id=request_id, result={"protocolVersion": 1, "agentCapabilities": {},
                                         "agentInfo": {"name": "Review fixture", "version": "1"}})
         elif method == "session/new":
-            emit(id=request_id, result={"sessionId": session})
+            emit(id=request_id, result={"sessionId": session, "configOptions": config()})
+        elif method == "session/set_config_option":
+            params = message["params"]
+            assert params["sessionId"] == session
+            key, value = params["configId"], params["value"]
+            if key == "engine" and value == "unavailable":
+                emit(id=request_id, error={"code": -32602, "message": "Unavailable"})
+                continue
+            if key == "engine" and value == "deep":
+                model = value
+            elif key == "effort" and value == "high" and model == "deep":
+                effort = value
+            else:
+                raise AssertionError("Unexpected configuration request")
+            emit(id=request_id, result={"configOptions": config()})
         elif method == "session/prompt":
             prompt_id = request_id
             marker = message["params"]["prompt"][-1]["text"].split()[-1]
@@ -83,7 +112,8 @@ def exercise(directory):
     (profile / "config").mkdir(parents=True)
     agent = "zedlink-review-fixture"
     (profile / "config/settings.json").write_text(json.dumps({
-        "zedlink": {"allow_session_creation": True, "allow_approval_decisions": True},
+        "zedlink": {"allow_session_creation": True, "allow_approval_decisions": True,
+                    "allow_agent_settings": True},
         "session": {"trust_all_worktrees": True},
         "agent_servers": {agent: {"type": "custom", "command": sys.executable,
                                   "args": [str(Path(__file__).resolve()), "--scripted-agent"]}},
@@ -132,7 +162,31 @@ def exercise(directory):
         scope["thread_id"] = thread_id
         thread, = paired("thread.list")["threads"]
         assert thread["thread_id"] == thread_id and thread["agent"]["kind"] == "external_acp"
-        assert paired("thread.settings", scope)["configuration_owner"] == "external_agent"
+        initial = paired("thread.settings", scope)
+        assert initial["configuration_owner"] == "external_agent"
+        engine, level = initial["selectors"]
+        assert engine["choices"][0]["group"] == "Fixture" and engine["current"] == "quick"
+        assert level["category"] == "thought_level" and len(level["choices"]) == 1
+
+        def choose(settings, key, value, expected_error=None):
+            try:
+                updated = paired("thread.settings.update", {**scope, "selector_id": key,
+                    "value_id": value, "selector_revision": settings["selector_revision"]})
+            except RuntimeError as error:
+                assert expected_error and str(error).endswith(expected_error), str(error)
+                return
+            assert not expected_error
+            return updated
+
+        choose(initial, "mode", "ask", "INVALID_REQUEST")
+        choose(initial, "effort", "high", "INVALID_REQUEST")
+        choose(initial, "engine", "unavailable", "AGENT_SETTINGS_FAILED")
+        deep = choose(initial, "engine", "deep")
+        assert deep["selectors"][0]["current"] == "deep" and len(deep["selectors"][1]["choices"]) == 2
+        choose(initial, "effort", "high", "STALE_SETTINGS")
+        high = choose(deep, "effort", "high")
+        assert high["selectors"][1]["current"] == "high"
+        assert paired("thread.settings", scope)["selectors"] == high["selectors"]
         try:
             paired("thread.edit_review", scope)
         except RuntimeError as error:
@@ -150,6 +204,7 @@ def exercise(directory):
             return snap["status"] == "Generating" and not snap["pending_approvals"] and any(
                 "Review fixture paragraph" in entry for entry in snap["entries_markdown"])
         until(working)
+        choose(high, "effort", "low", "THREAD_BUSY")
 
         def pending():
             snapshot = paired("thread.snapshot", scope)
