@@ -40,3 +40,7 @@ The [interactive interface walkthrough](../recordings/README.md) uses this same 
 The captures include the explicit DEMO PREVIEW label. Sample conversation navigation was disabled in that build, which dims those rows; real connected session rows remain enabled. Revision **0bcc0f3** preserves normal colors while preventing sample navigation through hit testing. GitHub refused its capture run before starting because of account billing/spending limits ([blocked run](https://github.com/tjnull/zedlink/actions/runs/38340876963)); these images therefore do not claim to show that final preview-only correction.
 
 Regenerate using the manual **iOS build and Sessions preview** workflow once runner access is available. The workflow compiles the app, runs unit and Sessions UI tests, launches `--zedlink-demo`, and captures both appearances using `simctl`. Simulator presentation is not evidence of a physical phone/native-agent round trip.
+
+## Browser overview and reasoning controls
+
+The web-overview, web-mobile-overview and web-mobile-reasoning PNGs show build `2026.12.14.1` using the Chromium presentation fixture in `python3 tools/test_web_agents.py`. The data is synthetic. Quick and Deep are example names. The images use desktop Chromium at 1440 and 390 CSS pixels. The separate paired tests use isolated Zed projects.

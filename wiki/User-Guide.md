@@ -10,6 +10,20 @@ The conversation view renders streamed responses, thinking, tool activity, failu
 
 Use **Load earlier conversation** to page backward. When you scroll away from the bottom, **Latest** returns to live following without moving older rows during polling.
 
+## Monitor multiple projects in a browser
+
+Open **Overview** from the desktop sidebar or the mobile tab bar. Each card groups shared conversations by project, with the agent, current status and observed duration or last activity when available. **Running** shows generating and retrying sessions. **Attention** collects approval requests, input requests and failed turns. The number beside Overview counts sessions needing attention. Projects that cannot be reached are labeled offline.
+
+Select a conversation to return to its chat and draft. On mobile, **Chat** returns to the selected conversation from History or Settings. Overview refreshes automatically while the browser is active. It uses the gateway’s session summaries. Open a chat to review the full transcript or respond to a request.
+
+## Change a model or reasoning level in the browser
+
+Tap the model above the message field or go to **Settings → Session**. Open the model list to search by model name, description or provider. Select a model and wait for Zed to confirm it. The available reasoning levels can change with the model. Choose a level for the next turn. **Refresh choices** reads the current settings again without resending a change.
+
+Only the controls shared by the current agent are available. A view-only device can inspect choices. To change them, use a controlling device and wait for an idle session. Native profile and thinking changes have a separate Apply button. Use **Choose agent** to switch conversations or start one with another agent. Approval modes stay in Zed.
+
+The [desktop overview](../assets/screenshots/web-overview.png), [mobile overview](../assets/screenshots/web-mobile-overview.png) and [mobile reasoning controls](../assets/screenshots/web-mobile-reasoning.png) show sample data from an isolated browser fixture.
+
 ## Send, retry, and rewind
 
 The composer keeps a per-session draft. Review attachments and command arguments before sending. If delivery becomes uncertain, ZedLink preserves the request identity and asks you to reconcile or explicitly retry; reconnecting never creates a second submission automatically.
