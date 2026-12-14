@@ -73,7 +73,7 @@ setTimeout(() => {
  document.getElementById('session-search').blur();
  if (document.querySelector('.sidebar-project')) errors.push('duplicate project tools occupy session list');
  if (getComputedStyle(document.querySelector('.sidebar-footer')).display !== 'none') errors.push('duplicate navigation occupies session list');
- if (document.querySelectorAll('.mobile-tabs .mobile-tab-icon svg').length !== 2) errors.push('mobile tab icons missing');
+ if (document.querySelectorAll('.mobile-tabs .mobile-tab-icon svg').length !== 4) errors.push('mobile tab icons missing');
  if (allocatedHeight >= 500 && document.querySelector('.thread-item').getBoundingClientRect().top > tabs.getBoundingClientRect().top - 75) errors.push('session list starts below visible area');
  if (document.documentElement.scrollWidth > innerWidth + 1) errors.push('sessions overflow viewport horizontally');
  for (const title of document.querySelectorAll('.thread-item strong')) {

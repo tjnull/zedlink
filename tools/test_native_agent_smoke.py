@@ -30,8 +30,8 @@ def until(check, timeout=30):
     raise AssertionError('Native fixture state did not arrive before timeout')
 
 
-def clipboard_browser_round_trip(fixture, socket_path, identity):
-    # This function runs only under the opt-in virtual-display clipboard fixture.
+def browser_round_trip(fixture, socket_path, identity, reasoning, check_clipboard):
+    # All changes are confined to the exposed thread in an isolated Zed fixture.
     import socket
     import ssl
     from selenium import webdriver
@@ -74,6 +74,37 @@ def clipboard_browser_round_trip(fixture, socket_path, identity):
             wait.until(lambda driver: driver.find_element(By.ID, 'prompt').is_enabled())
             wait.until(lambda driver: driver.find_element(By.ID, 'show-actions').is_enabled())
             before = rpc(socket_path, 'thread.snapshot', identity)['entries_markdown']
+            def ready():
+                wait.until(lambda driver: driver.find_element(By.ID, 'refresh-options').is_enabled())
+
+            def pick_model(model_id):
+                ready()
+                browser.find_element(By.CLASS_NAME, 'browse-models').click()
+                button = wait.until(lambda driver: driver.execute_script(
+                    "return [...document.querySelectorAll('#model-results button')].find(b => "
+                    "b.dataset.choice === JSON.stringify(['openai', arguments[0]]))", model_id))
+                button.click()
+                ready()
+                assert rpc(socket_path, 'thread.settings', identity)['model']['id'] == model_id
+
+            browser.find_element(By.ID, 'quick-settings').click()
+            pick_model(reasoning['id'])
+            if not rpc(socket_path, 'thread.settings', identity)['thinking_enabled']:
+                browser.find_element(By.ID, 'zed-thinking').click()
+                browser.find_element(By.ID, 'save-zed-settings').click()
+                ready()
+            alternative = browser.find_element(By.CSS_SELECTOR, '.effort-list button[aria-pressed=false]')
+            chosen = alternative.get_attribute('data-choice')
+            alternative.click()
+            ready()
+            assert rpc(socket_path, 'thread.settings', identity)['selectors'][0]['current'] == chosen
+            pick_model('zedlink-fixture')
+            assert not browser.find_elements(By.CSS_SELECTOR, '.effort-list button')
+            browser.find_element(By.ID, 'settings-back').click()
+            assert rpc(socket_path, 'thread.snapshot', identity)['entries_markdown'] == before
+            print('PASS paired mobile-width Firefox native model, effort, readback and restoration without submissions')
+            if not check_clipboard:
+                return
             browser.find_element(By.ID, 'show-actions').click()
             browser.find_element(By.ID, 'action-clipboard').click()
             browser.find_element(By.ID, 'clipboard-read').click()
@@ -202,7 +233,7 @@ def main():
                     try: rpc(socket_path, method, params, request_id)
                     except RuntimeError as error: assert expected in str(error), str(error)
                     else: raise AssertionError('Clipboard invalid scope/payload was accepted')
-                clipboard_browser_round_trip(fixture, socket_path, identity)
+                browser_round_trip(fixture, socket_path, identity, reasoning, check_clipboard=True)
                 settings['zedlink']['allow_remote_clipboard'] = False
                 config_path.write_text(json.dumps(settings))
                 until(lambda: 'clipboard.read' not in rpc(socket_path, 'instance.info', {})['capabilities'])
@@ -210,6 +241,9 @@ def main():
                 except RuntimeError as error: assert 'UNSUPPORTED_CAPABILITY' in str(error)
                 else: raise AssertionError('Disabled clipboard read was accepted')
                 print('PASS: isolated native clipboard transfers, opt-in/hot-disable, duplicate/conflict, size and scope rejection')
+
+            elif os.environ.get('ZEDLINK_TEST_BROWSER_SETTINGS') == '1':
+                browser_round_trip(fixture, socket_path, identity, reasoning, check_clipboard=False)
 
             root = until(lambda: (result if any(entry['path'] == 'zfolder' for entry in result['entries']) else None)
                          if (result := rpc(socket_path, 'project.directory', {**identity, 'path': ''})) else None)

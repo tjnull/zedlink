@@ -13,6 +13,20 @@ import uuid
 from contextlib import contextmanager
 
 
+def agent_config(model, effort):
+    levels = ["low"] if model == "quick" else ["low", "high"]
+    return [
+        {"type": "select", "id": "engine", "category": "model", "name": "Model",
+         "currentValue": model, "options": [{"group": "test", "name": "Fixture", "options": [
+             {"name": "Quick", "value": "quick"}, {"name": "Deep", "value": "deep"},
+             {"name": "Unavailable", "value": "unavailable"}]}]},
+        {"type": "select", "id": "effort", "category": "thought_level", "name": "Reasoning",
+         "currentValue": effort, "options": [{"name": v.title(), "value": v} for v in levels]},
+        {"type": "select", "id": "mode", "category": "mode", "name": "Mode",
+         "currentValue": "ask", "options": [{"name": "Ask", "value": "ask"}]},
+    ]
+
+
 def scripted_agent():
     """A read-only ACP fixture. Permission is solely an observable choice."""
     def emit(**fields):
@@ -20,19 +34,6 @@ def scripted_agent():
 
     session = str(uuid.uuid4())
     model, effort = "quick", "low"
-
-    def config():
-        levels = ["low"] if model == "quick" else ["low", "high"]
-        return [
-            {"type": "select", "id": "engine", "category": "model", "name": "Model",
-             "currentValue": model, "options": [{"group": "test", "name": "Fixture", "options": [
-                 {"name": "Quick", "value": "quick"}, {"name": "Deep", "value": "deep"},
-                 {"name": "Unavailable", "value": "unavailable"}]}]},
-            {"type": "select", "id": "effort", "category": "thought_level", "name": "Reasoning",
-             "currentValue": effort, "options": [{"name": v.title(), "value": v} for v in levels]},
-            {"type": "select", "id": "mode", "category": "mode", "name": "Mode",
-             "currentValue": "ask", "options": [{"name": "Ask", "value": "ask"}]},
-        ]
 
     prompt_id = None
     marker = ""
@@ -44,7 +45,7 @@ def scripted_agent():
             emit(id=request_id, result={"protocolVersion": 1, "agentCapabilities": {},
                                         "agentInfo": {"name": "Review fixture", "version": "1"}})
         elif method == "session/new":
-            emit(id=request_id, result={"sessionId": session, "configOptions": config()})
+            emit(id=request_id, result={"sessionId": session, "configOptions": agent_config(model, effort)})
         elif method == "session/set_config_option":
             params = message["params"]
             assert params["sessionId"] == session
@@ -58,7 +59,7 @@ def scripted_agent():
                 effort = value
             else:
                 raise AssertionError("Unexpected configuration request")
-            emit(id=request_id, result={"configOptions": config()})
+            emit(id=request_id, result={"configOptions": agent_config(model, effort)})
         elif method == "session/prompt":
             prompt_id = request_id
             marker = message["params"]["prompt"][-1]["text"].split()[-1]

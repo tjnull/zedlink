@@ -254,7 +254,7 @@ with ExitStack() as resources:
 
         if width<=760: js("showMobileView('settings')")
         else: js("document.getElementById('open-settings').click()")
-        until(lambda: js("document.getElementById('zed-model').textContent.includes('Local GLM')"))
+        until(lambda: js("document.querySelector('.browse-models')?.innerText.includes('Local GLM')"))
         assert js("document.querySelector('.workspace').offsetWidth === 0"), ('chat squeezed beside settings',width)
         if width>760:
             assert js("document.querySelector('.settings-content').clientWidth >= 450"), ('settings squeezed',width)

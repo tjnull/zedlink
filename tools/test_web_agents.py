@@ -163,3 +163,66 @@ with ExitStack() as resources:
     assert js("window.retriedCreationId")==pending['requestId']
     assert js("pendingCreation()===null && document.getElementById('composer-model').textContent==='Codex'")
     print('PASS: anchored nonmodal agent dropdown, installed/custom names, current agent, draft-safe switching, fresh chat selection, discovery errors/removal, stale results and idempotent retry across reload')
+
+    # Disconnected presentation fixtures. The paired test uses real Zed in test_acp_project_targets.
+    js("""state.polling = true; closeEventStream(); lastOverviewAt = Date.now() + 60000;
+        window.demoChoices = {
+          ...state.threadSettings, selector_revision: "fixture", selectors: [
+            { id:"model", name:"Model", category:"model", editable:true, current:"deep", choices:[
+              {id:"quick", name:"Quick", group:"Demo provider", description:"Short answers and small edits"},
+              {id:"deep", name:"Deep", group:"Demo provider", description:"Multi-step tasks and code review"},
+              {id:"local", name:"Local", group:"On device"}]},
+            { id:"effort", name:"Reasoning effort", category:"thought_level", editable:true, current:"high",
+              choices:[{id:"low", name:"Low"},{id:"medium", name:"Medium"},{id:"high", name:"High"}]},
+            { id:"hidden", category:"mode", name:"Mode", editable:true, choices:[{id:"unsafe",name:"Do not show"}]}]
+        };
+        state.threadSettings = demoChoices;
+        state.threads = [{thread_id: state.threadId, status:"Generating", title:"Demo · Review project navigation",
+            agent:demoChoices.agent, running_observed_ms:16000}];
+        state.targets = [{target_id:state.targetId,label:"Demo workspace",available:true},
+          {target_id:"two",label:"Sample project",available:true, threads:[
+            {thread_id:state.threadId,title:"Check the release notes",status:"Generating",approval_count:1,agent:{name:"Claude Code",id:"claude-acp",kind:"external_acp"}},
+            {thread_id:"next",title:"Review accessibility changes",status:"Idle"}]},
+          {target_id:"three",label:"Offline fixture",available:false}];
+        state.threadStatus = 'Idle'; state.readOnly = false;
+        rpc = async (method) => {
+          if(method==='thread.settings') return demoChoices;
+          throw Error("Unexpected fixture request");
+        };
+        renderThreadSettings();renderThreads();""")
+    for width in (1440, 390, 320):
+        viewport(width, 844, width <= 760)
+        js("showMobileView('sessions'); document.getElementById(innerWidth>760?'open-monitor':'tab-monitor').click()")
+        assert js("document.querySelectorAll('.project-card').length===3 && document.querySelectorAll('.monitor-session').length===3")
+        assert js("document.querySelectorAll('.monitor-count')[0].textContent==='1'")
+        assert js("document.getElementById('monitor-grid').scrollWidth<=document.getElementById('monitor-grid').clientWidth+1")
+        if width != 320: photo("monitor-" + str(width))
+        js("document.querySelector('[data-status=attention]').click()")
+        assert js("document.querySelectorAll('.monitor-session').length===1 && document.querySelector('.monitor-session').dataset.activity==='attention'")
+        js("document.querySelector('#monitor [data-dismiss]').click();showMobileView('settings')")
+        until(lambda: js("!state.settingsBusy && document.querySelectorAll('.effort-list button').length===3"))
+        assert js("!document.querySelector('[data-choice=unsafe]') && !document.querySelector('#save-zed-settings').offsetWidth")
+        if width != 320: photo("reasoning-" + str(width))
+        js("document.querySelector('.browse-models').click()")
+        assert js("document.activeElement.id==='model-query' && document.querySelectorAll('#model-results h3').length===2")
+        assert js("document.getElementById('model-results').scrollWidth<=document.getElementById('model-results').clientWidth+1")
+        if width != 320: photo("models-" + str(width))
+        js("document.getElementById('model-query').value='on device'; renderModelList()")
+        assert js("document.querySelectorAll('#model-results button').length===1 && document.querySelector('#model-results button').dataset.choice==='local'")
+        js("state.readOnly=true;renderThreadSettings()")
+        assert js("document.querySelector('#model-results button').disabled && !document.querySelector('.effort-list button:enabled')")
+        js("document.getElementById('model-picker').close();state.readOnly=false;renderThreadSettings()")
+    js("""window.sentSettings = 0;
+        rpc = async (method) => {
+          if(method==='thread.settings.update'){sentSettings++;throw Error('Uncertain result');}
+          return demoChoices;
+        };
+        document.querySelector('[data-choice=low]').click()""")
+    until(lambda: js("!state.settingsBusy && sentSettings===1"))
+    assert js("document.getElementById('quick-level').textContent==='High' && document.getElementById('settings-notice').textContent==='Uncertain result'")
+    js("""rpc = () => new Promise(resolve=>window.finishSettings=resolve);
+        loadThreadSettings(); state.targetId='two'; clearThreadSettings();
+        state.threadSettings={...demoChoices,selectors:[]};renderThreadSettings();
+        finishSettings(demoChoices)""")
+    assert js("!state.settingsBusy && state.threadSettings.selectors.length===0 && !document.querySelector('.browse-models')")
+    print('PASS: desktop/mobile overview, attention filtering, grouped model and effort UI, read-only, uncertain write and stale same-ID responses')

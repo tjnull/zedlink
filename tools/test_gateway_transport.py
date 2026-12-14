@@ -1228,7 +1228,10 @@ def main():
                 browser.find_element(By.CSS_SELECTOR, "#queue-review button").click()
                 wait.until(lambda driver: not probe.queued_messages)
                 browser.find_element(By.ID, "open-settings").click()
-                wait.until(lambda driver: "Local GLM fixture" in Select(driver.find_element(By.ID, "zed-model")).first_selected_option.text)
+                wait.until(lambda driver: driver.find_element(By.CLASS_NAME, "browse-models").text == "Local GLM fixture")
+                browser.find_element(By.CLASS_NAME, "browse-models").click()
+                assert browser.find_element(By.CSS_SELECTOR, "#model-results [aria-pressed=true]").text == "Local GLM fixture"
+                browser.find_element(By.CSS_SELECTOR, "#model-picker [data-dismiss]").click()
                 assert browser.execute_script("return document.querySelector('.sidebar').clientWidth === innerWidth && document.querySelector('.settings-content').clientWidth >= 450 && document.querySelector('.workspace').offsetWidth === 0")
                 assert "1,200 / 131,072" in browser.find_element(By.ID, "zed-context-usage").text
                 browser.find_element(By.ID, "settings-tab-appearance").click()
@@ -1922,8 +1925,8 @@ def main():
                 assert browser.find_element(By.CSS_SELECTOR, ".topbar").is_displayed()
                 assert browser.find_element(By.ID, "tab-sessions").is_displayed()
                 mobile_icons = browser.execute_script("return [...document.querySelectorAll('.mobile-tab-icon')].map(icon => { const box=icon.getBoundingClientRect(); const style=getComputedStyle(icon); return {width:box.width,height:box.height,fontSize:style.fontSize,lineHeight:style.lineHeight}; })")
-                assert len(mobile_icons) == 2 and len({tuple(icon.values()) for icon in mobile_icons}) == 1, mobile_icons
-                assert len(browser.find_elements(By.CSS_SELECTOR, ".mobile-tabs .mobile-tab-icon svg")) == 2
+                assert len(mobile_icons) == 4 and len({tuple(icon.values()) for icon in mobile_icons}) == 1, mobile_icons
+                assert len(browser.find_elements(By.CSS_SELECTOR, ".mobile-tabs .mobile-tab-icon svg")) == 4
                 sessions_layout = browser.execute_script("const first=document.querySelector('.thread-item').getBoundingClientRect();const tabs=document.querySelector('.mobile-tabs').getBoundingClientRect();return {filtersClosed:!document.querySelector('.history-options').open,firstTop:first.top,tabsTop:tabs.top,pageWidth:document.documentElement.scrollWidth,viewport:innerWidth,projectTools:document.querySelector('.sidebar-project'),footer:getComputedStyle(document.querySelector('.sidebar-footer')).display}")
                 assert sessions_layout["filtersClosed"], sessions_layout
                 assert sessions_layout["firstTop"] < sessions_layout["tabsTop"] - 75, sessions_layout

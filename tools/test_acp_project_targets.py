@@ -12,7 +12,7 @@ import uuid
 from unittest.mock import patch
 
 import zedlink_manager as manager
-from test_acp_chat_review import running
+from test_acp_chat_review import agent_config, running
 from test_native_agent_smoke import until
 from test_native_fixture import rpc
 from test_zed_settings import configuration
@@ -22,6 +22,7 @@ def peer(profile):
     def emit(**fields):
         print(json.dumps({"jsonrpc": "2.0", **fields}), flush=True)
 
+    model, effort = "quick", "low"
     for line in sys.stdin:
         message = json.loads(line)
         method = message.get("method")
@@ -30,8 +31,23 @@ def peer(profile):
             emit(id=request_id, result={"protocolVersion": 1, "agentCapabilities": {}})
         elif method == "session/new":
             # Deliberately identical IDs in the two projects.
-            emit(id=request_id, result={"sessionId": "shared-fixture-id"})
+            result = {"sessionId": "shared-fixture-id"}
+            if profile.name == "second":
+                result["configOptions"] = agent_config(model, effort)
+            emit(id=request_id, result=result)
             (profile / "ready").touch()
+        elif method == "session/set_config_option":
+            assert profile.name == "second"
+            params = message["params"]
+            assert params["sessionId"] == "shared-fixture-id"
+            if params["configId"] == "engine" and params["value"] in ("quick", "deep"):
+                model, effort = params["value"], "low"
+            elif params["configId"] == "effort" and params["value"] == "high" and model == "deep":
+                effort = "high"
+            else:
+                emit(id=request_id, error={"code": -32602, "message": "Unavailable"})
+                continue
+            emit(id=request_id, result={"configOptions": agent_config(model, effort)})
         elif method in ("session/prompt", "session/cancel"):
             with (profile / "calls").open("a") as calls:
                 print(method, file=calls)
@@ -87,7 +103,7 @@ def command(window, draft, key="Return"):
     time.sleep(0.5)
 
 
-def browser_switch(origin, gateway_state, gateway_id, other_id):
+def browser_switch(origin, gateway_state, gateway_id, other_id, start_turns):
     from selenium import webdriver
     from selenium.webdriver.common.by import By
     from selenium.webdriver.firefox.options import Options
@@ -115,19 +131,66 @@ def browser_switch(origin, gateway_state, gateway_id, other_id):
                 "document.getElementById('history-loading').classList.contains('hidden') && "
                 "document.getElementById('prompt').value === arguments[1]", target, expected))
 
-        def switch(draft):
-            browser.find_element(By.ID, "prompt").send_keys(draft)
-            browser.find_element(By.CSS_SELECTOR, ".thread-item:not(.active)").click()
+        def click(selector):
+            wait.until(lambda driver: (el := driver.find_element(By.CSS_SELECTOR, selector))
+                       and el.is_displayed() and el.is_enabled() and el).click()
+
+        def selected(model, effort):
+            wait.until(lambda driver: driver.execute_script(
+                "return document.getElementById('quick-model').textContent === arguments[0] && document.getElementById('quick-level').textContent === arguments[1] && !document.getElementById('refresh-options').disabled",
+                model, effort))
 
         loaded("default", "")
-        switch("First workspace draft")
+        browser.find_element(By.ID, "prompt").send_keys("First workspace draft")
+        click("#open-monitor")
+        wait.until(lambda driver: len(driver.find_elements(By.CLASS_NAME, "monitor-session")) == 2)
+        click(".monitor-session:not([aria-current])")
         loaded(other_id, "")
-        switch("Second workspace draft")
+        selected("Quick", "Low")
+        browser.find_element(By.ID, "prompt").send_keys("Second workspace draft")
+        click("#quick-settings")
+        assert not browser.find_elements(By.CSS_SELECTOR, "[data-choice=ask], [data-choice=high]")
+        click(".browse-models")
+        browser.find_element(By.ID, "model-query").send_keys("deep")
+        assert not browser.find_elements(By.CSS_SELECTOR, "[data-choice=quick]")
+        click("[data-choice=deep]")
+        selected("Deep", "Low")
+        click("[data-choice=high]")
+        selected("Deep", "High")
+        click("#settings-back")
+        loaded(other_id, "Second workspace draft")
+        browser.set_window_size(440, 850)
+        click("#back-sessions")
+        click("#tab-monitor")
+        click(".monitor-session:not([aria-current])")
         loaded("default", "First workspace draft")
+        selected("Agent settings", "")
+        click("#back-sessions")
+        click(".thread-item:not(.active)")
+        loaded(other_id, "Second workspace draft")
+        selected("Deep", "High")
+        click("#quick-settings")
+        click(".browse-models")
+        click("[data-choice=quick]")
+        selected("Quick", "Low")
+        assert not browser.find_elements(By.CSS_SELECTOR, "[data-choice=high]")
+        click("#tab-chat")
+        loaded(other_id, "Second workspace draft")
+        click("#back-sessions")
+        click("#tab-monitor")
+        click("[data-status=running]")
+        wait.until(lambda driver: "No sessions running" in driver.find_element(By.ID, "monitor-grid").text)
+        receipt = start_turns()
+        wait.until(lambda driver: len(driver.find_elements(By.CSS_SELECTOR, '.monitor-session[data-activity=running]')) == 2)
+        click(".monitor-session[aria-current]")
+        click("#quick-settings")
+        wait.until(lambda driver: not driver.find_element(By.CSS_SELECTOR, "[data-choice=low]").is_enabled())
+        print("PASS paired Firefox desktop and mobile model selection, effort refresh, scoped drafts and two concurrent running sessions")
         browser.get(origin + "/?target=removed-workspace")
         wait.until(lambda driver: "Saved workspace removed" in driver.find_element(By.ID, "notice").get_attribute("textContent"))
         assert not browser.find_elements(By.CSS_SELECTOR, ".thread-item.active")
         print("PASS Firefox paired workspace switching, draft isolation and removed workspace recovery")
+        return receipt
 
 
 def exercise(root):
@@ -232,10 +295,17 @@ def exercise(root):
                         assert paired(other, method, stale)["error"]["code"] == "INSTANCE_UNAVAILABLE"
                 assert paired(other, "thread.send", {**one, "text": "Wrong target"})["error"]["code"] == "INSTANCE_UNAVAILABLE"
                 assert not (second_profile / "calls").exists()
-                browser_switch(origin, state / "gateway", device["gateway_id"], other["id"])
                 send = {**two, "text": "Wait for the fixture"}
                 identifier = str(uuid.uuid4())
-                receipt = paired(other, "thread.send", send, identifier)
+                def start_turns():
+                    assert paired(first, "thread.snapshot", one)["result"]["status"] == "Idle"
+                    assert not (first_profile / "calls").exists()
+                    assert not paired(first, "thread.settings", one)["result"]["selectors"]
+                    assert paired(other, "thread.settings", two)["result"]["selectors"][0]["current"] == "quick"
+                    assert "result" in paired(first, "thread.send", {**one, "text": "Monitor fixture"})
+                    return paired(other, "thread.send", send, identifier)
+
+                receipt = browser_switch(origin, state / "gateway", device["gateway_id"], other["id"], start_turns)
                 assert "result" in receipt and paired(other, "thread.send", send, identifier) == receipt
                 until((second_profile / "calls").exists)
                 row, = overview()[1]["threads"]
@@ -256,9 +326,9 @@ def exercise(root):
                 command(window, "/remote-control")
                 assert paired(other, "thread.events", {**two, "after_sequence": snapshot["last_sequence"]})["error"]["code"] == "RESYNC_REQUIRED"
                 assert snapshot["status"] == "Generating"
-                assert paired(first, "thread.snapshot", one)["result"]["status"] == "Idle"
+                assert paired(first, "thread.snapshot", one)["result"]["status"] == "Generating"
                 assert (second_profile / "calls").read_text().splitlines() == ["session/prompt"]
-                assert not (first_profile / "calls").exists()
+                assert (first_profile / "calls").read_text().splitlines() == ["session/prompt"]
                 print("PASS two desktop ACP threads, target isolation, paired TLS, retry, hide and reshare during a turn")
 
 
