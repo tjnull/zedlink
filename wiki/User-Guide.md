@@ -24,6 +24,16 @@ Only the controls shared by the current agent are available. A view-only device 
 
 The [desktop overview](../assets/screenshots/web-overview.png), [mobile overview](../assets/screenshots/web-mobile-overview.png) and [mobile reasoning controls](../assets/screenshots/web-mobile-reasoning.png) show sample data from an isolated browser fixture.
 
+## View images and screenshots
+
+Open a shared conversation and tap a thumbnail beneath a message or tool result. In a browser, choose **+ → Conversation images** for the gallery. On iOS and Android, choose **Conversation images** from the conversation menu. Use **Load earlier messages** in the gallery to include older images.
+
+Use the zoom controls or pinch and drag to inspect details. On iOS, double-tap to zoom and use the share button to save or share the image. On Android and in the browser, choose **Save** to keep the original file. **Share** appears in browsers that support sharing files.
+
+ZedLink can display PNG, JPEG and WebP images that Zed receives as image content. An agent may report a screenshot as a text path instead. If the file is in the shared project, open it under **Workspace → Files** on a controlling device with project access enabled. ZedLink does not follow arbitrary paths or external links from the conversation. File previews support the same image formats. Each image can be up to 2 MiB, 16 megapixels and 8,192 pixels per side.
+
+Image access requires a matching updated Zed build, gateway and client. Sharing a thread allows paired viewers to see its embedded images, including images you sent. Hiding a thread stops new requests. Copies already saved or shared remain with their recipients.
+
 ## Send, retry, and rewind
 
 The composer keeps a per-session draft. Review attachments and command arguments before sending. If delivery becomes uncertain, ZedLink preserves the request identity and asks you to reconcile or explicitly retry; reconnecting never creates a second submission automatically.

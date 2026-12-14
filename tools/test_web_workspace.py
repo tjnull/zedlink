@@ -149,9 +149,35 @@ with ExitStack() as resources:
     assert js("document.activeElement.id==='context-activity-tab' && document.getElementById('context-activity-tab').getAttribute('aria-selected')==='true'")
     call('Input.dispatchKeyEvent',dict(type='keyDown',key='Escape',code='Escape'))
     assert js("!document.body.classList.contains('context-open') && document.activeElement.id==='show-actions'")
+    # The image response is a local presentation fixture. The paired test covers real ACP bytes.
+    js("""
+        window.demoImage = {mime_type:'image/png', data:document.createElement('canvas').toDataURL().split(',')[1]};
+        rpc=(method,...args)=>method==='project.image'?Promise.resolve(demoImage):workspaceRpc(method,...args);
+        openImage({path:'screen.png',scope:searchIdentity()});
+    """)
+    until(lambda: js("!document.getElementById('viewer-photo').hidden"))
+    for width, height in [(1440, 900), (390, 844), (320, 568)]:
+        viewport(width, height, width <= 760)
+        assert js("""['viewer-in','viewer-out','viewer-fit','viewer-save'].every(id=>{
+            const r=document.getElementById(id).getBoundingClientRect();
+            return r.width>=44 && r.height>=44 && r.left>=0 && r.right<=innerWidth+1 && r.bottom<=innerHeight+1;
+        })"""), ("viewer overflow", width)
+        js("document.getElementById('viewer-in').click()")
+        assert js("imageStage.scrollWidth > imageStage.clientWidth && imageStage.scrollHeight > imageStage.clientHeight")
+        js("document.getElementById('viewer-fit').click()")
+        assert js("imageStage.scrollWidth === imageStage.clientWidth")
+    js("document.getElementById('image-viewer').close()")
+    until(lambda: js("!document.getElementById('viewer-save').hasAttribute('href')"))
+    js("""window.finishImage=null;
+        rpc=(method,...args)=>method==='project.image'?new Promise(resolve=>window.finishImage=resolve):workspaceRpc(method,...args);
+        openImage({path:'late.png',scope:searchIdentity()});
+        rpc=workspaceRpc""")
     # Target reset invalidates a pending debugger request and removes all workspace access.
     js("window.lateDebugger=null;rpc=(method,...args)=>method==='debugger.catalog'?new Promise(resolve=>window.lateDebugger=resolve):workspaceRpc(method,...args);loadDebugger()")
     until(lambda: js("window.lateDebugger!==null"))
     js("resetTargetSession();lateDebugger({scenarios:[{scenario_id:'obsolete-debugger',label:'Obsolete'}]});rpc=workspaceRpc")
+    js("finishImage(demoImage)")
+    assert js("!activeImage && !document.getElementById('image-viewer').open && !document.getElementById('viewer-photo').hasAttribute('src')")
+    print("PASS: Chromium image viewer sizing, zoom, reset and late image rejection")
     assert js("state.debuggerCatalog.length===0 && state.debuggerSessions.length===0 && document.getElementById('show-context').classList.contains('hidden') && document.getElementById('context-panel').classList.contains('hidden')")
     print('PASS: conversation workspace identity, desktop/mobile layout, per-chat tool/folder/drafts, stale-response rejection, history/settings closure, keyboard navigation and return focus')

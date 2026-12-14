@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
 """Drive two isolated patched Zed windows and scripted ACP agents on Xvfb."""
+import base64
 import json
 import os
 from pathlib import Path
 import ssl
+import struct
 import subprocess
 import sys
 import tempfile
 import time
 import uuid
+import zlib
 from unittest.mock import patch
 
 import zedlink_manager as manager
@@ -16,6 +19,15 @@ from test_acp_chat_review import agent_config, running
 from test_native_agent_smoke import until
 from test_native_fixture import rpc
 from test_zed_settings import configuration
+
+
+def sample_png():
+    def chunk(tag, data):
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data))
+
+    size = struct.pack(">IIBBBBB", 640, 320, 8, 2, 0, 0, 0)
+    pixels = (b"\0" + b"\x30\x60\xa0" * 640) * 320
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", size) + chunk(b"IDAT", zlib.compress(pixels)) + chunk(b"IEND", b"")
 
 
 def peer(profile):
@@ -51,6 +63,14 @@ def peer(profile):
         elif method in ("session/prompt", "session/cancel"):
             with (profile / "calls").open("a") as calls:
                 print(method, file=calls)
+            if method == "session/prompt" and profile.name == "second":
+                image = {"type": "image", "mimeType": "image/png", "data": base64.b64encode(sample_png()).decode()}
+                for update in [
+                    {"sessionUpdate": "agent_message_chunk", "content": image},
+                    {"sessionUpdate": "tool_call", "toolCallId": "picture", "kind": "read",
+                     "status": "completed", "title": "Screenshot", "content": [{"type": "content", "content": image}]},
+                ]:
+                    emit(method="session/update", params={"sessionId": "shared-fixture-id", "update": update})
             # Leave the one test prompt running until the desktop process exits.
         elif request_id is not None:
             emit(id=request_id, error={"code": -32601, "message": "Unsupported fixture method"})
@@ -62,7 +82,8 @@ def desktop(profile, project, data):
     agent = "zedlink-fixture"
     (config / "settings.json").write_text(json.dumps({
         "zedlink": {"enabled": True, "state_directory": data["state_dir"],
-                    "project_root": data["project_root"], "start_gateway_on_launch": False},
+                    "project_root": data["project_root"], "start_gateway_on_launch": False,
+                    "allow_project_context": profile.name == "second"},
         "session": {"trust_all_worktrees": True},
         "agent_servers": {agent: {"type": "custom", "command": sys.executable,
                                   "args": [str(Path(__file__).resolve()), "--peer", str(profile)]}},
@@ -105,6 +126,7 @@ def command(window, draft, key="Return"):
 
 def browser_switch(origin, gateway_state, gateway_id, other_id, start_turns):
     from selenium import webdriver
+    from selenium.webdriver.common.action_chains import ActionChains
     from selenium.webdriver.common.by import By
     from selenium.webdriver.firefox.options import Options
     from selenium.webdriver.firefox.service import Service
@@ -114,6 +136,12 @@ def browser_switch(origin, gateway_state, gateway_id, other_id, start_turns):
     options = Options()
     options.add_argument("-headless")
     options.accept_insecure_certs = True  # Only for this disposable localhost certificate.
+    download = gateway_state.parent / "downloads"
+    download.mkdir()
+    options.set_preference("browser.download.folderList", 2)
+    options.set_preference("browser.download.dir", str(download))
+    options.set_preference("browser.download.alwaysOpenPanel", False)
+    options.set_preference("browser.helperApps.neverAsk.saveToDisk", "image/png")
     options.set_preference("network.proxy.type", 0)
     with webdriver.Firefox(service=Service("/usr/bin/geckodriver"), options=options) as browser:
         wait = WebDriverWait(browser, 20)
@@ -186,6 +214,46 @@ def browser_switch(origin, gateway_state, gateway_id, other_id, start_turns):
         click("#quick-settings")
         wait.until(lambda driver: not driver.find_element(By.CSS_SELECTOR, "[data-choice=low]").is_enabled())
         print("PASS paired Firefox desktop and mobile model selection, effort refresh, scoped drafts and two concurrent running sessions")
+        click("#tab-chat")
+
+        def image_visible(save=False):
+            wait.until(lambda driver: driver.execute_script(
+                "return document.querySelector('#viewer-photo').naturalWidth === 640 && "
+                "!document.querySelector('#viewer-photo').hidden"))
+            assert browser.find_element(By.ID, "viewer-save").get_attribute("href").startswith("blob:")
+            if save:
+                click("#viewer-save")
+                saved = download / "zedlink-image.png"
+                wait.until(lambda _: saved.exists() and saved.read_bytes() == sample_png())
+            click("#viewer-in")
+            assert browser.find_element(By.ID, "viewer-fit").text == "200%"
+            stage = browser.find_element(By.ID, "viewer-stage")
+            before = stage.get_property("scrollLeft")
+            ActionChains(browser).move_to_element(stage).click_and_hold().move_by_offset(-45, 0).release().perform()
+            wait.until(lambda _: stage.get_property("scrollLeft") > before)
+            click("#image-viewer [data-dismiss]")
+
+        wait.until(lambda driver: len(driver.find_elements(By.CSS_SELECTOR, ".entry-images button")) == 3)
+        for tile in browser.find_elements(By.CSS_SELECTOR, ".entry-images button"):
+            browser.execute_script("arguments[0].scrollIntoView({block:'center'})", tile)
+            wait.until(lambda driver: driver.execute_script(
+                "return arguments[0].querySelector('img')?.naturalWidth === 384", tile))
+        click(".entry-images button")
+        image_visible(save=True)
+        click("#show-actions")
+        click("#action-images")
+        wait.until(lambda driver: len(driver.find_elements(By.CSS_SELECTOR, "#gallery-grid img")) == 3)
+        click("#gallery-grid button")
+        image_visible()
+        click("#image-gallery [data-dismiss]")
+        browser.set_window_size(1400, 940)
+        click(".entry-images button")
+        image_visible()
+        click("#show-actions")
+        click("#action-file")
+        click('.context-row[data-path="screen.png"]')
+        image_visible()
+        print("PASS desktop and mobile Firefox image thumbnails, gallery, zoom, drag, exact downloaded bytes and project image")
         browser.get(origin + "/?target=removed-workspace")
         wait.until(lambda driver: "Saved workspace removed" in driver.find_element(By.ID, "notice").get_attribute("textContent"))
         assert not browser.find_elements(By.CSS_SELECTOR, ".thread-item.active")
@@ -200,6 +268,11 @@ def exercise(root):
     primary = Path(data["project_root"])
     second = root / "another-folder"
     second.mkdir()
+    (second / "screen.png").write_bytes(sample_png())
+    (second / ".hidden.png").write_bytes(sample_png())
+    (second / "link.png").symlink_to("screen.png")
+    (second / "oversize.png").write_bytes(b"x" * 2097153)
+    (second / "invalid.png").write_text("<svg/>")
     first_profile, second_profile = root / "first", root / "second"
     for project in (primary, second):
         subprocess.run(["git", "init", "-q", project], check=True)
@@ -270,6 +343,8 @@ def exercise(root):
                     return paired(first, "instance.list", {"include_sessions": True})["result"]["targets"]
 
                 one, two = scope(first), scope(other)
+                assert "project.image" not in paired(first, "instance.info")["result"]["capabilities"]
+                assert paired(first, "project.image", {**one, "path": "screen.png"})["error"]["code"] == "UNSUPPORTED_CAPABILITY"
                 assert [item["target_id"] for item in overview()] == [first["id"], other["id"]]
                 for item in overview():
                     row, = item["threads"]
@@ -279,7 +354,7 @@ def exercise(root):
                 assert scope(first) == one
                 assert "thread.send" not in paired(first, "instance.info")["result"]["capabilities"]
                 assert not paired(first, "thread.settings", one)["result"]["selectors"]
-                for action in ("thread.send", "thread.settings.update", "thread.unexpose", "approval.respond", "terminal.input", "clipboard.read"):
+                for action in ("project.image", "thread.send", "thread.settings.update", "thread.unexpose", "approval.respond", "terminal.input", "clipboard.read"):
                     request = {"version": 1, "request_id": str(uuid.uuid4()), "method": action,
                                "params": two, "target_id": other["id"]}
                     status, response = http(origin, context, "/v1/rpc", "POST", request, device["token"])
@@ -295,15 +370,49 @@ def exercise(root):
                         assert paired(other, method, stale)["error"]["code"] == "INSTANCE_UNAVAILABLE"
                 assert paired(other, "thread.send", {**one, "text": "Wrong target"})["error"]["code"] == "INSTANCE_UNAVAILABLE"
                 assert not (second_profile / "calls").exists()
-                send = {**two, "text": "Wait for the fixture"}
+                send = {**two, "text": "Wait for the fixture", "uploads": [
+                    {"name": "fixture.png", "mime_type": "image/png", "data": base64.b64encode(sample_png()).decode()}
+                ]}
                 identifier = str(uuid.uuid4())
+                image_request = {}
+
+                def check_images():
+                    def page():
+                        result = paired(other, "thread.snapshot", two)["result"]
+                        return result if sum(bool(row.get("image_ids")) for row in result["entries_meta"]) == 3 else None
+                    result = until(page)
+                    assert base64.b64encode(sample_png()).decode() not in json.dumps(result)
+                    history = paired(other, "thread.history", two)["result"]
+                    assert history["entries_meta"] == result["entries_meta"]
+                    assert {row["kind"] for row in result["entries_meta"] if row.get("image_ids")} == {"user", "assistant", "tool"}
+                    for index, row in enumerate(result["entries_meta"], result["entry_start_index"]):
+                        if row.get("image_ids"):
+                            image_request.update(two, entry_index=index, image_id=row["image_ids"][0])
+                            full = paired(other, "thread.image", image_request)["result"]
+                            assert base64.b64decode(full["data"]) == sample_png()
+                            thumb = paired(other, "thread.image", {**image_request, "thumbnail": True})["result"]
+                            assert struct.unpack(">II", base64.b64decode(thumb["data"])[16:24]) == (384, 192)
+                    assert paired(first, "thread.image", image_request)["error"]["code"] == "INSTANCE_UNAVAILABLE"
+                    assert paired(other, "thread.image", {**image_request, "image_id": "0"})["error"]["code"] == "RESYNC_REQUIRED"
+                    assert paired(first, "thread.image", {**image_request, **one})["error"]["code"] == "RESYNC_REQUIRED"
+                    assert admin(state / "gateway", "access", device["device_id"], "view")["read_only"]
+                    assert paired(other, "thread.image", image_request)["result"]["mime_type"] == "image/png"
+                    assert admin(state / "gateway", "access", device["device_id"], "control")["updated"]
+                    project = paired(other, "project.image", {**two, "path": "screen.png"})["result"]
+                    assert base64.b64decode(project["data"]) == sample_png()
+                    for name in [".hidden.png", "../screen.png", "link.png", "invalid.png", "oversize.png"]:
+                        assert "error" in paired(other, "project.image", {**two, "path": name})
+                    print("PASS paired image bytes, thumbnails, history, project files and stale image rejection")
+
                 def start_turns():
                     assert paired(first, "thread.snapshot", one)["result"]["status"] == "Idle"
                     assert not (first_profile / "calls").exists()
                     assert not paired(first, "thread.settings", one)["result"]["selectors"]
                     assert paired(other, "thread.settings", two)["result"]["selectors"][0]["current"] == "quick"
                     assert "result" in paired(first, "thread.send", {**one, "text": "Monitor fixture"})
-                    return paired(other, "thread.send", send, identifier)
+                    response = paired(other, "thread.send", send, identifier)
+                    check_images()
+                    return response
 
                 receipt = browser_switch(origin, state / "gateway", device["gateway_id"], other["id"], start_turns)
                 assert "result" in receipt and paired(other, "thread.send", send, identifier) == receipt
@@ -315,6 +424,8 @@ def exercise(root):
                 assert overview()[1]["threads"] == []
                 assert not paired(other, "thread.list")["result"]["threads"]
                 assert paired(other, "thread.snapshot", two)["error"]["code"] == "THREAD_NOT_EXPOSED"
+                assert paired(other, "thread.image", image_request)["error"]["code"] == "THREAD_NOT_EXPOSED"
+                assert paired(other, "project.image", {**two, "path": "screen.png"})["error"]["code"] == "THREAD_NOT_EXPOSED"
                 assert scope(first) == one
                 command(window, "/remote-control")
                 assert scope(other) == two

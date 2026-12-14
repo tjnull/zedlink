@@ -307,7 +307,10 @@ fn application(state: Gateway) -> Router {
         .route("/v1/gateway", get(info))
         .route("/v1/pair", post(pair))
         .route("/v1/pairing-events", get(pairing_events))
-        .route("/v1/rpc", post(rpc))
+        .route(
+            "/v1/rpc",
+            post(rpc).layer(axum::middleware::map_response(no_store)),
+        )
         .route("/v1/events", get(events))
         .route("/v1/notifications/config", get(notification_config))
         .route("/v1/notifications/subscribe", post(notification_subscribe))
@@ -2048,6 +2051,13 @@ fn apply_device_access(info: &mut Value, read_only: bool) {
     }
 }
 
+async fn no_store(mut response: Response) -> Response {
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
 async fn rpc(State(state): State<Gateway>, headers: HeaderMap, body: Bytes) -> impl IntoResponse {
     let Some(device_id) = state.authorize(&headers).await else {
         return (
@@ -2644,6 +2654,8 @@ mod tests {
                 "thread.approvals"
             ])
         );
+        assert!(viewer_method("thread.image"));
+        assert!(!viewer_method("project.image"));
         assert!(!viewer_method("future.action"));
         assert!(!viewer_method("thread.queue.remove"));
     }
