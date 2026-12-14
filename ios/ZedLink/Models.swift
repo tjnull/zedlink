@@ -193,6 +193,8 @@ struct NativeEntryMeta: Equatable {
     let callID: String?
     let elicitationID: String?
 
+    var imageIDs: [String] = []
+
     static func page(_ raw: Any?, count: Int) -> [NativeEntryMeta?] {
         guard let rows = raw as? [[String: Any]], rows.count == count else {
             return Array(repeating: nil, count: count)
@@ -200,7 +202,8 @@ struct NativeEntryMeta: Equatable {
         return rows.map { row in
             NativeEntryMeta(kind: row["kind"] as? String ?? "other",
                             callID: row["call_id"] as? String,
-                            elicitationID: row["elicitation_id"] as? String)
+                            elicitationID: row["elicitation_id"] as? String,
+                            imageIDs: (row["image_ids"] as? [String] ?? []).filter { UInt64($0) != nil })
         }
     }
 }

@@ -26,6 +26,7 @@ targets:
         INFOPLIST_KEY_NSMicrophoneUsageDescription: Dictate a draft message or terminal input. Nothing is sent until you choose Send.
         INFOPLIST_KEY_NSSpeechRecognitionUsageDescription: Convert your voice into editable draft text using on-device recognition.
         INFOPLIST_KEY_NSLocalNetworkUsageDescription: Connect to your paired ZedLink gateway on your private network.
+        INFOPLIST_KEY_NSPhotoLibraryAddUsageDescription: Save images you choose from ZedLink to Photos.
         INFOPLIST_KEY_NSCameraUsageDescription: Scan the ZedLink pairing QR shown on your workstation.
         INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
         TARGETED_DEVICE_FAMILY: "1"

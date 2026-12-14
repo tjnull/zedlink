@@ -769,10 +769,10 @@ index 722767b647..b5b218733b 100644
      }
 diff --git a/crates/agent_ui/src/zedlink_probe.rs b/crates/agent_ui/src/zedlink_probe.rs
 new file mode 100644
-index 0000000000..4a3d246dc7
+index 0000000000..67fb88fbc2
 --- /dev/null
 +++ b/crates/agent_ui/src/zedlink_probe.rs
-@@ -0,0 +1,5543 @@
+@@ -0,0 +1,5719 @@
 +use std::{
 +    cell::{Cell, RefCell},
 +    collections::{HashMap, HashSet, VecDeque},
@@ -965,6 +965,7 @@ index 0000000000..4a3d246dc7
 +            "thread.snapshot",
 +            "thread.snapshot.delta",
 +            "thread.history",
++            "thread.image",
 +            "thread.events",
 +            "thread.commands",
 +            "thread.settings",
@@ -996,6 +997,7 @@ index 0000000000..4a3d246dc7
 +                "project.files",
 +                "project.directory",
 +                "project.file",
++                "project.image",
 +                "project.search",
 +            ]);
 +        }
@@ -1056,9 +1058,8 @@ index 0000000000..4a3d246dc7
 +            {
 +                self.attachments
 +            }
-+            "project.files" | "project.directory" | "project.file" | "project.search" => {
-+                self.project_context
-+            }
++            "project.files" | "project.directory" | "project.file" | "project.image"
++            | "project.search" => self.project_context,
 +            "changes.snapshot" | "changes.diff" | "changes.stage" | "changes.unstage" => {
 +                self.git_changes
 +            }
@@ -1385,6 +1386,38 @@ index 0000000000..4a3d246dc7
 +                && command.request.params.get("selector_id").is_some()
 +            {
 +                cx.update(|cx| change_selector(command, &state, cx));
++                continue;
++            }
++            if matches!(
++                command.request.method.as_str(),
++                "thread.image" | "project.image"
++            ) {
++                let request = &command.request;
++                let source = cx.update(|cx| image_source(request, &state, cx));
++                let result = match source {
++                    Err(code) => error(&request.request_id, code),
++                    Ok(source) => {
++                        let thumbnail = request.params["thumbnail"].as_bool().unwrap_or(false);
++                        let (source, encoded) = cx
++                            .background_executor()
++                            .spawn(async move {
++                                let result = encode_image(&source, thumbnail);
++                                (source, result)
++                            })
++                            .await;
++                        // Exposure, file permissions or the transcript can change during decoding.
++                        match cx.update(|cx| image_source(request, &state, cx)) {
++                            Ok(current) if current == source => match encoded {
++                                Ok(data) => success(&request.request_id, data),
++                                Err(code) => error(&request.request_id, code),
++                            },
++                            _ => error(&request.request_id, "RESYNC_REQUIRED"),
++                        }
++                    }
++                };
++                if command.response.send(result).is_err() {
++                    log::debug!("ZedLink image request expired");
++                }
 +                continue;
 +            }
 +            let result = cx.update(|cx| handle_request(command.request, &state, cx));
@@ -1719,8 +1752,141 @@ index 0000000000..4a3d246dc7
 +    )
 +}
 +
-+fn transcript_entry_meta(entry: &AgentThreadEntry, cx: &App) -> Value {
++const MAX_IMAGE_BYTES: usize = 2 * 1024 * 1024;
++
++fn entry_images(entry: &AgentThreadEntry) -> Vec<&std::sync::Arc<gpui::Image>> {
 +    match entry {
++        AgentThreadEntry::UserMessage(message) => message
++            .content
++            .blocks()
++            .filter_map(|block| block.image().map(|(image, _)| image))
++            .take(32)
++            .collect(),
++        AgentThreadEntry::AssistantMessage(message) => message
++            .chunks
++            .iter()
++            .filter_map(|chunk| match chunk {
++                AssistantMessageChunk::Message { block, .. } => Some(block),
++                AssistantMessageChunk::Thought { .. } => None,
++            })
++            .flat_map(|content| content.blocks())
++            .filter_map(|block| block.image().map(|(image, _)| image))
++            .take(32)
++            .collect(),
++        AgentThreadEntry::ToolCall(tool) => tool
++            .content()
++            .iter()
++            .filter_map(|block| block.image().map(|(image, _)| image))
++            .take(32)
++            .collect(),
++        _ => Vec::new(),
++    }
++}
++
++#[derive(PartialEq)]
++enum ImageSource {
++    Entry(std::sync::Arc<gpui::Image>),
++    Project(PathBuf),
++}
++
++fn image_source(
++    request: &ProbeRequest,
++    state: &ProbeState,
++    cx: &App,
++) -> std::result::Result<ImageSource, &'static str> {
++    if !state
++        .permissions
++        .get()
++        .allows(&request.method, &request.params)
++    {
++        return Err("UNSUPPORTED_CAPABILITY");
++    }
++    if request.method == "project.image" {
++        let path = request.params["path"].as_str().ok_or("INVALID_REQUEST")?;
++        let absolute = safe_project_entry(path, request, state, cx)?;
++        if absolute != state.project_root.join(path) {
++            return Err("FILE_UNAVAILABLE");
++        }
++        return Ok(ImageSource::Project(absolute));
++    }
++    let thread = exposed_thread_for_request(request, state, cx)?;
++    let index = request.params["entry_index"]
++        .as_u64()
++        .and_then(|index| usize::try_from(index).ok())
++        .ok_or("INVALID_REQUEST")?;
++    let id = request.params["image_id"]
++        .as_str()
++        .ok_or("INVALID_REQUEST")?;
++    let entry = thread
++        .read(cx)
++        .entries()
++        .get(index)
++        .ok_or("RESYNC_REQUIRED")?;
++    entry_images(entry)
++        .into_iter()
++        .find(|image| image.id.to_string() == id)
++        .map(|image| ImageSource::Entry(image.clone()))
++        .ok_or("RESYNC_REQUIRED")
++}
++
++fn encode_image(source: &ImageSource, thumbnail: bool) -> std::result::Result<Value, &'static str> {
++    let mut file_data = Vec::new();
++    let bytes = match source {
++        ImageSource::Entry(image) => image.bytes.as_slice(),
++        ImageSource::Project(path) => {
++            fs::File::open(path)
++                .and_then(|file| {
++                    file.take((MAX_IMAGE_BYTES + 1) as u64)
++                        .read_to_end(&mut file_data)
++                })
++                .map_err(|_| "FILE_UNAVAILABLE")?;
++            file_data.as_slice()
++        }
++    };
++    if bytes.len() > MAX_IMAGE_BYTES {
++        return Err("IMAGE_TOO_LARGE");
++    }
++    let format = image::guess_format(bytes).map_err(|_| "UNSUPPORTED_FILE")?;
++    let mime = match format {
++        image::ImageFormat::Png => "image/png",
++        image::ImageFormat::Jpeg => "image/jpeg",
++        image::ImageFormat::WebP => "image/webp",
++        _ => return Err("UNSUPPORTED_FILE"),
++    };
++    let mut reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), format);
++    let mut limits = image::Limits::default();
++    limits.max_image_width = Some(8192);
++    limits.max_image_height = Some(8192);
++    limits.max_alloc = Some(96 * 1024 * 1024);
++    reader.limits(limits);
++    use image::ImageDecoder as _;
++    let mut decoder = reader.into_decoder().map_err(|_| "UNSUPPORTED_FILE")?;
++    let (width, height) = decoder.dimensions();
++    if width == 0
++        || height == 0
++        || width.saturating_mul(height) > 16_000_000
++        || decoder.total_bytes() > 64 * 1024 * 1024
++    {
++        return Err("IMAGE_TOO_LARGE");
++    }
++    let orientation = decoder.orientation().map_err(|_| "UNSUPPORTED_FILE")?;
++    let mut decoded = image::DynamicImage::from_decoder(decoder).map_err(|_| "UNSUPPORTED_FILE")?;
++    let (mime, data) = if thumbnail && (width > 384 || height > 384 || bytes.len() > 128 * 1024) {
++        decoded.apply_orientation(orientation);
++        let mut output = std::io::Cursor::new(Vec::new());
++        decoded
++            .thumbnail(384, 384)
++            .write_to(&mut output, image::ImageFormat::Png)
++            .map_err(|_| "UNSUPPORTED_FILE")?;
++        ("image/png", STANDARD.encode(output.into_inner()))
++    } else {
++        (mime, STANDARD.encode(bytes))
++    };
++    Ok(json!({"mime_type": mime, "data": data, "width": width, "height": height}))
++}
++
++fn transcript_entry_meta(entry: &AgentThreadEntry, cx: &App) -> Value {
++    let mut meta = match entry {
 +        AgentThreadEntry::UserMessage(_) => json!({"kind": "user"}),
 +        AgentThreadEntry::AssistantMessage(message) => json!({
 +            "kind": "assistant",
@@ -1754,7 +1920,17 @@ index 0000000000..4a3d246dc7
 +            "elicitation_id": id.0.as_ref(),
 +        }),
 +        _ => json!({"kind": "other"}),
++    };
++    let images = entry_images(entry);
++    if !images.is_empty() {
++        meta["image_ids"] = json!(
++            images
++                .iter()
++                .map(|image| image.id.to_string())
++                .collect::<Vec<_>>()
++        );
 +    }
++    meta
 +}
 +
 +fn transcript_page(

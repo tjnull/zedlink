@@ -34,6 +34,12 @@ import SwiftUI
             .sheet(isPresented: .constant(ProcessInfo.processInfo.arguments.contains("--zedlink-model-demo"))) {
                 ModelPickerDemo()
             }
+            .sheet(isPresented: .constant(ProcessInfo.processInfo.arguments.contains("--zedlink-image-demo"))) {
+                VStack {
+                    Text("DEMO PREVIEW · Sample image, no live connection")
+                    ImageGrid(images: RemoteImage.entries(["1"], index: 0, scope: session.operationScope))
+                }.padding()
+            }
             #endif
             .environmentObject(profiles)
             .environmentObject(session)
@@ -55,7 +61,8 @@ import SwiftUI
             .task {
                 #if DEBUG
                 if ProcessInfo.processInfo.arguments.contains("--zedlink-demo") ||
-                    ProcessInfo.processInfo.arguments.contains("--zedlink-model-demo") {
+                    ProcessInfo.processInfo.arguments.contains("--zedlink-model-demo") ||
+                    ProcessInfo.processInfo.arguments.contains("--zedlink-image-demo") {
                     session.loadDemoPreview()
                     return
                 }

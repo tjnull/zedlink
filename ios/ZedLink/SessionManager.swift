@@ -1610,6 +1610,22 @@ import Network
         } catch { if request == directoryRequest { issue = error.localizedDescription } }
     }
 
+    func fetchImage(_ source: RemoteImage, thumbnail: Bool) async throws -> Data {
+        let scope = operationScope
+        guard scope == source.scope, state == .live, capabilities.contains(source.method),
+              let client, let instanceID, let epoch, let selectedThreadID else { throw CancellationError() }
+        var params = source.params
+        params["instance_id"] = instanceID
+        params["epoch"] = epoch
+        params["thread_id"] = selectedThreadID
+        params["thumbnail"] = thumbnail
+        let response = try await client.rpc(source.method, params: params)
+        try Task.checkCancellation()
+        guard scope == operationScope, state == .live, capabilities.contains(source.method),
+              let data = RemoteImage.decode(response) else { throw URLError(.cannotDecodeContentData) }
+        return data
+    }
+
     func previewFile(_ path: String) async {
         guard let client, let threadID = selectedThreadID else { return }
         let request = UUID(); previewRequest = request

@@ -5,6 +5,7 @@ struct ProjectFileBrowser: View {
     @State private var directory = ""
     @State private var query = ""
     @State private var reading = false
+    @State private var image: RemoteImage?
     @State private var contentQuery = ""
     @State private var matches: [ProjectSearchMatch] = []
     @State private var searchStatus = ""
@@ -84,6 +85,9 @@ struct ProjectFileBrowser: View {
                             Button {
                                 dismissZedLinkKeyboard()
                                 if entry.kind == "directory" { directory = entry.id; query = "" }
+                                else if session.capabilities.contains("project.image"), RemoteImage.supports(entry.id) {
+                                    image = RemoteImage(scope: session.operationScope, location: .file(entry.id))
+                                }
                                 else { selectedLine = nil; reading = true; Task { await session.previewFile(entry.id) } }
                             } label: {
                                 HStack {
@@ -104,6 +108,7 @@ struct ProjectFileBrowser: View {
                     }
                 }.searchable(text: $query, prompt: "Filter project paths")
                     .navigationTitle("Project files")
+                    .fullScreenCover(item: $image) { ImageViewer(source: $0) }
             }
         }.navigationBarTitleDisplayMode(.inline)
             .task(id: directory) { await session.loadDirectory(directory) }

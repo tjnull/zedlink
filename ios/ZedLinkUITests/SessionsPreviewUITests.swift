@@ -23,6 +23,18 @@ final class SessionsPreviewUITests: XCTestCase {
         image.name = "Sessions-demo-dark"; image.lifetime = .keepAlways; add(image)
     }
 
+    func testOpenAndCloseImage() {
+        let app = XCUIApplication()
+        app.launchArguments = ["--zedlink-image-demo"]
+        app.launch()
+        let thumbnail = app.buttons["Image from message 1"]
+        XCTAssertTrue(thumbnail.waitForExistence(timeout: 10))
+        thumbnail.tap()
+        XCTAssertTrue(app.buttons["Save or share"].waitForExistence(timeout: 5))
+        app.buttons["Done"].tap()
+        XCTAssertTrue(thumbnail.waitForExistence(timeout: 5))
+    }
+
     func testModelSearchAndReasoningChoices() {
         let app = XCUIApplication()
         app.launchArguments = ["--zedlink-model-demo", "-zedlink.appearance", "light"]

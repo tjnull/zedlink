@@ -569,7 +569,7 @@ fn static_response(content_type: &'static str, body: &'static str) -> Response {
     headers.insert(
         HeaderName::from_static("content-security-policy"),
         HeaderValue::from_static(
-            "default-src 'none'; script-src 'self'; worker-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; font-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
+            "default-src 'none'; script-src 'self'; worker-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' blob:; font-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
         ),
     );
     response
@@ -2022,6 +2022,7 @@ fn viewer_method(method: &str) -> bool {
             | "thread.snapshot"
             | "thread.events"
             | "thread.history"
+            | "thread.image"
             | "thread.commands"
             | "thread.settings"
             | "thread.elicitations"
@@ -2088,6 +2089,7 @@ async fn rpc(State(state): State<Gateway>, headers: HeaderMap, body: Bytes) -> i
             | "thread.unexpose"
             | "thread.snapshot"
             | "thread.history"
+            | "thread.image"
             | "thread.events"
             | "thread.commands"
             | "thread.settings"
@@ -2118,6 +2120,7 @@ async fn rpc(State(state): State<Gateway>, headers: HeaderMap, body: Bytes) -> i
             | "project.files"
             | "project.directory"
             | "project.file"
+            | "project.image"
             | "project.search"
             | "changes.snapshot"
             | "changes.diff"

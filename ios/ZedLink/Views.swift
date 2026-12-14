@@ -329,6 +329,7 @@ private struct SessionRow: View {
     @State private var showingModelControls = false
     @State private var selectedElicitationID: String?
     @State private var showingConversationSearch = false
+    @State private var showingImages = false
     @State private var showingAgentErrorDetails = false
     @State private var searchJumpIndex: Int?
     @State private var unreadEntries = 0
@@ -461,6 +462,7 @@ private struct SessionRow: View {
 
     private var conversationNavigation: some View {
         conversationLifecycle
+        .sheet(isPresented: $showingImages) { ConversationImages() }
         .sheet(isPresented: $showingAgentHistory) { SubagentHistoryView() }
         .sheet(isPresented: $showingConversationSearch) {
             ConversationSearchSheet(threadID: threadID) { index in
@@ -741,6 +743,9 @@ private struct SessionRow: View {
                     Task { await session.refreshSessionControls() }
                 }
             }
+            if session.state == .live && session.capabilities.contains("thread.image") {
+                Button("Conversation images", systemImage: "photo.on.rectangle") { showingImages = true }
+            }
             Button("Find in conversation", systemImage: "magnifyingglass") { showingConversationSearch = true }
             if !session.delivery.isEmpty { Menu("Recent delivery status") { Text(session.delivery) } }
             Button("Reconnect and refresh", systemImage: "arrow.clockwise") {
@@ -929,6 +934,10 @@ private struct SessionRow: View {
                 NativeEntryView(markdown: snapshot.entries[offset], index: index,
                                 thinkingLive: live && snapshot.isBusy && !waitingForUser(snapshot) && session.liveActivity.phase != "paused_tool" && index == snapshot.totalEntries - 1)
                     .equatable()
+            }
+            if live, session.capabilities.contains("thread.image"), let meta, !meta.imageIDs.isEmpty {
+                ImageGrid(images: RemoteImage.entries(meta.imageIDs, index: index, scope: session.operationScope))
+                    .padding(.horizontal, 16).padding(.bottom, 10)
             }
             if let question {
                 elicitationRow(question).background { if index == reviewIndex { reviewPosition } }
