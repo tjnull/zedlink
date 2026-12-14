@@ -13,7 +13,7 @@ ZedLink is public development software. Shared protocol support does not prove t
 | iPhone Safari | A physical same-thread round trip over trusted Tailscale HTTPS has been recorded |
 | iOS native app | Source implemented; signing and broader simulator/physical-device validation remain pending |
 | Android native app | Source and development build metadata implemented; current terminal input/layout and speech fixes need fresh device validation |
-| Background native notifications | APNs/FCM are not configured; local alerts depend on received snapshots |
+| Background native notifications | APNs and optional Android FCM integration in source. Provider configuration and physical delivery remain unverified |
 | Apple Watch | iPhone notification mirroring is supported by OS behavior; no dedicated watch app |
 | App-store releases | No stable App Store or Play Store release documented |
 
@@ -27,6 +27,9 @@ ZedLink is public development software. Shared protocol support does not prove t
 - live reasoning, tool activity, errors, and approvals in bounded snapshots;
 - scoped project files, search, changes, terminals, tasks, and debugger bridge tests;
 - configured ACP agent discovery and browser fixture coverage;
+- two separate patched Zed processes with identical scripted ACP session IDs, project switching in paired Firefox, separate drafts and removed-target recovery
+- gateway enforcement of view-only devices and summary isolation across projects
+- forced snapshot recovery across hidden activity and refusal to re-execute retired prompt IDs
 - multiple named Zed targets without cross-target failover; and
 - Web Push registration/service-worker behavior in deterministic tests.
 

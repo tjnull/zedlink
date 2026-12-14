@@ -60,7 +60,15 @@ adb install -r android/app/build/outputs/apk/debug/app-debug.apk
 
 Android rejects an update signed by a different key. Uninstalling clears app data and requires pairing again.
 
-Every Android UI change must increment version/build metadata. When reporting a problem, copy **Settings → Help & about → Version, build, and interface revision**. The current source declares version **0.2.19 (21)** and interface revision **2026.11.30.2**. Local compilation and installation of this revision are pending.
+Every Android UI change must increment version/build metadata. When reporting a problem, copy **Settings → Help & about → Version, build, and interface revision**. The current source declares version **0.2.20 (22)** and interface revision **2026.12.13.1**. Local compilation and installation of this revision are pending.
+
+## Monitoring multiple projects
+
+Rebuild both the gateway and the patched editor. Install a fresh app build, then [share each disposable conversation](Configuration.md#monitor-two-local-projects-with-codex-acp). Sessions lists the selected workspace first and groups the other shared threads by project. If the selected project goes offline, choose an available one explicitly. Pins and drafts follow the selected workspace and conversation.
+
+For a device check, pair with an isolated gateway and open two disposable projects. Leave different unsent drafts in both. Start a harmless turn in one project and keep the other idle. Switch in both directions, verify the correct draft and approval indicator, deny a test permission once, then compare the reply on the phone with the same desktop conversation. Disconnect and reconnect mid-turn. Check that there is still one user entry. Stop sharing on the desktop, confirm the live row disappears, and re-share to check snapshot recovery. A cached iOS copy may remain labeled as saved.
+
+If a send cannot be confirmed, check the desktop before clearing the pending receipt. Android stores the receipt identity before submitting. Returning to the conversation checks the original request on that instance. A recovered receipt has no retry payload after process termination. Local drafts are stored separately.
 
 ## Finding a session and copying a reply
 
@@ -116,7 +124,24 @@ To check mirroring:
 3. lock the iPhone and keep the paired watch unlocked and on your wrist; and
 4. check **Watch app → Notifications → ZedLink** if it remains on the phone.
 
-The operating system chooses whether an alert appears on iPhone or Watch. ZedLink does not include a dedicated watch app. APNs and FCM background push are not configured, so native local alerts cannot be relied on after the app is suspended or terminated.
+The operating system chooses whether an alert appears on iPhone or Watch. ZedLink does not include a dedicated watch app. Local alerts require incoming updates. Background push is optional and needs separate provider configuration and physical validation.
+
+### Optional background push
+
+For iOS, sign the app with Push Notifications enabled for `dev.zedlink.app`. Set `ZEDLINK_APNS_KEY_FILE`, `ZEDLINK_APNS_TEAM_ID` and `ZEDLINK_APNS_KEY_ID` in the private gateway environment. Restrict the signing key to the owner. Restart the gateway, register under Notifications, and use the native push test on a physical phone. Verify both development and production separately.
+
+For Android, the default build uses local notifications only. To build with Firebase Messaging, register the Android app in your own Firebase project. Provide the matching Firebase client configuration as the following Gradle properties in your private user Gradle settings outside this checkout.
+
+| Property | Firebase client configuration |
+| --- | --- |
+| `zedlink.google_app_id` | Android app ID |
+| `zedlink.google_api_key` | Android client API key |
+| `zedlink.project_id` | Firebase project ID |
+| `zedlink.gcm_defaultSenderId` | Sender ID or project number |
+
+Set `ZEDLINK_FCM_ACCOUNT_FILE` in the gateway environment to a private mode-0600 service account JSON file outside the repository with permission to send FCM notifications for that project. Never package this file in the app. Restart the gateway. In the Firebase-enabled app, allow notifications and choose **Register push**. Registration is refreshed on reconnect. **Disable push** removes the registration from the current gateway. Disable push before removing the connection, or revoke the paired device on the gateway.
+
+The Android gateway sends a generic notification through [FCM HTTP v1](https://firebase.google.com/docs/cloud-messaging/send/v1-api) with no transcript or session identifiers. Check a backgrounded phone for an approval alert and a completion alert. Open Sessions to review the request. Registration alone does not establish delivery. See [Firebase Android setup](https://firebase.google.com/docs/android/setup) and [FCM Android client guidance](https://firebase.google.com/docs/cloud-messaging/android/get-started).
 
 ## Device test report
 

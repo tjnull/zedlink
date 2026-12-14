@@ -55,6 +55,8 @@ Phone, tablet, or browser
           └─ Exposed conversation · configured model · tools · project
 ```
 
+For two projects, [register each additional folder](wiki/Configuration.md#monitor-two-local-projects-with-codex-acp). Choose **Share with ZedLink** or type `/remote-control` in each conversation. Sessions shows shared threads from the other workspaces under their project names. This includes Codex ACP threads hosted in Zed. Rebuild the gateway, patched Zed and native apps for the new overview.
+
 Zed must remain open. Disconnecting your phone does not stop the agent. ZedLink does not run a separate model client, and your model credentials remain on the host.
 
 ## What you can do
@@ -65,7 +67,7 @@ Zed must remain open. Disconnecting your phone does not stop the agent. ZedLink 
 | Live work | Read streamed responses, expandable thinking, tool output, errors, and pending approvals; stop a running turn |
 | Workspace | Browse folders, read files, search project text, attach context, and review highlighted code and diffs |
 | Terminal & debugger | Opt-in access to existing Zed terminals, configured tasks, and native debugger controls |
-| Connections | Save gateway profiles, switch configured Zed targets, pair devices, and revoke access |
+| Connections | Save gateway profiles, switch Zed targets, pair devices, [limit a device to viewing](wiki/Configuration.md#device-access), and revoke access |
 | Mobile input | Editable voice drafts, explicit text clipboard transfers, wrapped terminal output, and saved drafts |
 
 Availability follows the selected agent and permissions advertised by the bridge. See [validation and remaining gaps](wiki/Project-Status.md) for limits, including native client parity and approval coverage.

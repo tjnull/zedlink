@@ -24,12 +24,15 @@ If Zed tasks are absent, open the repository as the current worktree and rerun g
 
 ## `/remote-control` is missing
 
-You are using official Zed, an outdated patched build, or a profile that did not load the integration.
+[Zed hosts Codex ACP conversations in its Agent panel](https://zed.dev/docs/ai/external-agents). [ACP commands advertised by the agent](https://agentclientprotocol.com/protocol/v1/slash-commands) travel as prompts. **Remote Control** is a local action supplied by the patched editor. It does not require an additional Codex plugin.
 
-1. Save active work and close the incorrect window.
-2. launch **ZedLink — Patched Zed**;
-3. verify the intended project and Agent conversation; and
-4. rebuild with **ZedLink: Install / build** if the command is still absent.
+Type `/remo` in a top-level conversation in patched Zed's Agent panel and look for **Remote Control**. Stop before sending if the suggestion is absent. Older builds may send the text to the agent. A Codex terminal session or child conversation cannot be shared directly.
+
+- **Only the first window works.** Older builds hide the command when another process owns the primary socket. Let running turns finish before reopening with the rebuilt binary. Follow [Monitor two local projects](Configuration.md#monitor-two-local-projects-with-codex-acp) to register the second directory. Do not delete a live socket.
+- **Add this project** means the current folder has no matching private target. Register it once, restart the gateway and retry the command in the same conversation. Use one local folder per window.
+- **Cannot open this project bridge** can mean another Zed process owns this project's socket. Check `python3 tools/zedlink_manager.py status` and use the owning window. Check that socket directories are private to your user.
+- **No windows show the command.** Verify the patched executable and the ZedLink setting in the selected profile. Enable the bridge and restart patched Zed once it is safe to do so.
+- **The local toast appeared but the phone is empty.** Verify the gateway and selected project on the phone. Selecting the command twice hides the thread again. Pairing and local sharing are separate.
 
 ## Patched Zed shows the wrong model
 

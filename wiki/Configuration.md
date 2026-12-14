@@ -77,16 +77,37 @@ Clients keep authorization and drafts separate for each paired gateway. One gate
 
 An unavailable target remains selected and visibly unavailable. ZedLink does not reroute an uncertain send to another target.
 
-Each patched Zed **process** needs its own private probe socket and an explicit project root. Opening another folder in a second process that inherited the first process's ZedLink settings does not create another target: the first process owns that socket, and the bridge remains scoped to the first project. Start the second process with distinct probe settings:
+### Monitor two local projects with Codex ACP
+
+Use one local project folder per window and the rebuilt patched Zed. Each additional project needs a one-time registration. Each conversation needs its own desktop sharing action.
+
+1. With updated global tasks installed, run **ZedLink: Register this additional project** from the second folder. You can also open **ZedLink: Manage Zed targets** and choose **p. Add project for /remote-control** and enter the second project's directory. Restart the gateway to load the updated target list. The terminal equivalent from the ZedLink checkout is
+
+   ```sh
+   python3 tools/zedlink_manager.py add-project "/absolute/path/to/second-project"
+   python3 tools/zedlink_manager.py restart-gateway-detached
+   ```
+
+2. In each window, open the existing top-level Codex ACP or Zed Agent conversation. Choose **Share with ZedLink**, or type `/remo` and choose **Remote Control**. The sharing button changes to **Shared with ZedLink · Stop sharing**. The exact desktop commands `/remote-control` and `/remote control` also work. This toggles sharing, so repeat only to stop sharing.
+3. Open Sessions on your paired device. Search, filter, pin or open an exposed thread under another project name. The client verifies the workspace, instance, epoch and thread before opening the conversation. The workspace selector is still available when another project has no exposed conversations, its summary is unavailable or you want to create a new session. Run `python3 tools/zedlink_manager.py status` for local bridge availability and the number of shared and generating threads.
+
+The overview uses a paired `instance.list` request with `include_sessions` set to true. It checks four targets at a time. It excludes message bodies and activity details. Each workspace has a 48 KiB summary budget. If a summary exceeds that budget or discovery fails, select that workspace to request its full list. Older gateways only return workspace choices. A duration is measured from observed activity while shared. Reopening a conversation after a sharing gap requires a fresh snapshot.
+
+An additional target stays offline until its first desktop sharing action. That action opens a private project socket in the process hosting the thread, even if another process owns the primary socket. Registration alone never shares an existing conversation. Once online, a target allows the paired devices' enabled project controls, including session creation if enabled. Hiding the last conversation leaves the project bridge running. To disconnect an entire target, remove it in **Manage Zed targets** and restart the gateway. This briefly disconnects clients and leaves the running Agent turns alone.
+
+The gateway accepts up to 16 targets. A project socket has one owning Zed process. Use that process for other threads in the same project. For a manually launched process with its own `ZEDLINK_PROBE_DIR` and `ZEDLINK_PROBE_PROJECT_ROOT`, use **a. Add existing probe socket**. Standalone socket entries have no automatic project mapping. After restarting Zed, explicitly share the intended conversations again.
+
+## Device access
+
+A paired device initially has the controls enabled by desktop Zed. Use the local manager to switch a paired device to viewing only or restore control. Replace `DEVICE_ID` with the identifier from the first command.
 
 ```sh
-mkdir -p -m 700 "$HOME/.local/state/zedlink/probes/second"
-ZEDLINK_PROBE_DIR="$HOME/.local/state/zedlink/probes/second" \
-ZEDLINK_PROBE_PROJECT_ROOT="/absolute/path/to/second-project" \
-  /path/to/patched/zed "/absolute/path/to/second-project"
+python3 tools/zedlink_manager.py devices
+python3 tools/zedlink_manager.py view-device DEVICE_ID
+python3 tools/zedlink_manager.py control-device DEVICE_ID
 ```
 
-In **ZedLink: Manage Zed targets**, add a unique target ID and label with the socket path `~/.local/state/zedlink/probes/second/zedlink.sock` expanded to its absolute path. Restart **only the gateway** to load the target list; running desktop Agent turns continue. Then open the intended Agent conversation in the second patched Zed window and run `/remote-control` there. A new target starts with zero exposed threads. On the phone or browser, select the same paired gateway and switch the **Zed target** to that project. Each target's thread selection and pending sends remain separate.
+The setting applies to every configured target on this gateway. A viewer can read exposed conversations, history, agent settings, approval details, queues, and review information. The gateway blocks sends, changes, approval decisions, project browsing, terminal, debugger, clipboard and task operations. Refresh the client to update its controls. Revoking the device remains the way to end access. If you roll back to an older gateway without device roles, revoke view-only devices first.
 
 ## Models and external agents
 
