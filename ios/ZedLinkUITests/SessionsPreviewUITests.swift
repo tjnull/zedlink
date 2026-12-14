@@ -13,10 +13,7 @@ final class SessionsPreviewUITests: XCTestCase {
         XCTAssertTrue(app.staticTexts["Orbit API · Hermes Agent"].firstMatch.exists)
         XCTAssertTrue(app.staticTexts["Orbit Notes · Claude Code"].firstMatch.exists)
         XCTAssertTrue(app.buttons["inbox-notice-" + String(repeating: "a", count: 64)].exists)
-        let image = XCTAttachment(screenshot: app.screenshot())
-        image.name = "Activity-inbox-demo"
-        image.lifetime = .keepAlways
-        add(image)
+        capture("Activity-inbox-demo", in: app)
         app.buttons["Done"].tap()
         XCTAssertTrue(inbox.waitForExistence(timeout: 5))
     }
@@ -31,10 +28,12 @@ final class SessionsPreviewUITests: XCTestCase {
         let firstSession = app.staticTexts["Review deployment changes"]
         XCTAssertTrue(firstSession.exists)
         XCTAssertLessThan(firstSession.frame.midY, app.frame.maxY)
+        capture("Sessions-demo-light", in: app)
         create.tap()
         XCTAssertTrue(app.navigationBars["New Session"].waitForExistence(timeout: 5))
         XCTAssertTrue(app.descendants(matching: .any)["new-session-workspace"].exists)
         XCTAssertFalse(app.buttons["Create"].isEnabled)
+        capture("New-session-demo-light", in: app)
         app.buttons["Cancel"].tap()
         XCTAssertTrue(create.waitForExistence(timeout: 5))
     }
@@ -70,8 +69,7 @@ final class SessionsPreviewUITests: XCTestCase {
         app.buttons["Show all sessions"].tap()
         XCTAssertTrue(app.staticTexts["Review deployment changes"].exists)
         XCTAssertTrue(app.staticTexts["Improve project navigation"].exists)
-        let image = XCTAttachment(screenshot: app.screenshot())
-        image.name = "Sessions-demo-dark"; image.lifetime = .keepAlways; add(image)
+        capture("Sessions-demo-dark", in: app)
     }
 
     func testOpenAndCloseImage() {
@@ -104,8 +102,12 @@ final class SessionsPreviewUITests: XCTestCase {
         XCTAssertTrue(high.waitForExistence(timeout: 5))
         high.tap()
         XCTAssertTrue(high.isSelected)
+        capture("Model-and-reasoning-demo-light", in: app)
+    }
+
+    private func capture(_ name: String, in app: XCUIApplication) {
         let image = XCTAttachment(screenshot: app.screenshot())
-        image.name = "Model-and-reasoning-demo-light"
+        image.name = name
         image.lifetime = .keepAlways
         add(image)
     }

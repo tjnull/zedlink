@@ -17,7 +17,7 @@ permissions:
 jobs:
   preview:
     runs-on: ${{ inputs.runner }}
-    timeout-minutes: 15
+    timeout-minutes: 24
     steps:
       - uses: actions/checkout@v4
       - name: Generate iOS project
@@ -39,6 +39,7 @@ jobs:
           echo "ZEDLINK_PREVIEW_DEVICE=$device_id" >> "$GITHUB_ENV"
           xcrun simctl boot "$device_id"
           xcrun simctl bootstatus "$device_id" -b
+          xcrun simctl status_bar "$device_id" override --time '9:41' --dataNetwork wifi --wifiMode active --wifiBars 3 --batteryState charged --batteryLevel 100
       - name: Compile and test iOS
         run: |
           xcodebuild -project ios/ZedLink.xcodeproj -scheme ZedLink \
@@ -46,32 +47,18 @@ jobs:
             -derivedDataPath /tmp/zedlink-preview-derived -resultBundlePath /tmp/zedlink-preview-tests.xcresult \
             -parallel-testing-enabled NO -only-testing:ZedLinkTests \
             -only-testing:ZedLinkUITests/SessionsPreviewUITests CODE_SIGNING_ALLOWED=NO test
-      - name: Capture dark and light Sessions previews
-        if: always()
-        run: |
-          test -d /tmp/zedlink-preview-derived/Build/Products/Debug-iphonesimulator/ZedLink.app
-          xcrun simctl install "$ZEDLINK_PREVIEW_DEVICE" /tmp/zedlink-preview-derived/Build/Products/Debug-iphonesimulator/ZedLink.app
-          mkdir -p /tmp/zedlink-preview
-          xcrun simctl status_bar "$ZEDLINK_PREVIEW_DEVICE" override --time '9:41' --dataNetwork wifi --wifiMode active --wifiBars 3 --batteryState charged --batteryLevel 100
-          for theme in dark light; do
-            xcrun simctl terminate "$ZEDLINK_PREVIEW_DEVICE" dev.zedlink.app || true
-            xcrun simctl launch "$ZEDLINK_PREVIEW_DEVICE" dev.zedlink.app --zedlink-demo -zedlink.appearance "$theme"
-            sleep 3
-            xcrun simctl io "$ZEDLINK_PREVIEW_DEVICE" screenshot "/tmp/zedlink-preview/sessions-$theme.png"
-          done
       - name: Export UI test screenshots
         if: always()
         run: |
-          if [ -d /tmp/zedlink-preview-tests.xcresult ]; then
+          if [ -f /tmp/zedlink-preview-tests.xcresult/Info.plist ]; then
             xcrun xcresulttool export attachments --path /tmp/zedlink-preview-tests.xcresult \
-              --output-path /tmp/zedlink-preview/attachments
+              --output-path /tmp/zedlink-preview-attachments
           fi
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: zedlink-ios-sessions-preview
           path: |
-            /tmp/zedlink-preview/*.png
-            /tmp/zedlink-preview/attachments
+            /tmp/zedlink-preview-attachments
             /tmp/zedlink-preview-tests.xcresult
           retention-days: 7
