@@ -215,7 +215,8 @@ def exercise(root):
                 assert admin(state / "gateway", "access", device["device_id"], "view")["read_only"]
                 assert scope(first) == one
                 assert "thread.send" not in paired(first, "instance.info")["result"]["capabilities"]
-                for action in ("thread.send", "thread.unexpose", "approval.respond", "terminal.input", "clipboard.read"):
+                assert not paired(first, "thread.settings", one)["result"]["selectors"]
+                for action in ("thread.send", "thread.settings.update", "thread.unexpose", "approval.respond", "terminal.input", "clipboard.read"):
                     request = {"version": 1, "request_id": str(uuid.uuid4()), "method": action,
                                "params": two, "target_id": other["id"]}
                     status, response = http(origin, context, "/v1/rpc", "POST", request, device["token"])
@@ -227,7 +228,7 @@ def exercise(root):
                 assert one["epoch"] != two["epoch"] and one["instance_id"] != two["instance_id"]
                 for key in ("instance_id", "epoch"):
                     stale = {**two, key: one[key]}
-                    for method in ("thread.list", "thread.snapshot", "thread.history", "thread.events"):
+                    for method in ("thread.list", "thread.snapshot", "thread.history", "thread.events", "thread.settings"):
                         assert paired(other, method, stale)["error"]["code"] == "INSTANCE_UNAVAILABLE"
                 assert paired(other, "thread.send", {**one, "text": "Wrong target"})["error"]["code"] == "INSTANCE_UNAVAILABLE"
                 assert not (second_profile / "calls").exists()

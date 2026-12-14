@@ -156,6 +156,30 @@ def main():
                 return result.get('thread_id')
             thread_id = until(create)
             identity = {**base, 'thread_id': thread_id}
+            # Change a model and level without sending any prompts, then restore the loopback model.
+            initial = rpc(socket_path, 'thread.settings', identity)
+            assert initial['model']['id'] == 'zedlink-fixture' and not initial['selectors']
+            reasoning = next(m for m in initial['models'] if m['provider_id'] == 'openai' and m['supports_thinking'])
+            def change(**fields):
+                return rpc(socket_path, 'thread.settings.update', {**identity, **fields})
+            options = change(provider_id='openai', model_id=reasoning['id'])
+            if not options['thinking_enabled']:
+                options = change(thinking_enabled=True)
+            level, = options['selectors']
+            assert level['category'] == 'thought_level' and level['editable']
+            chosen = next(item['id'] for item in level['choices'] if item['id'] != level['current'])
+            params = dict(selector_id=level['id'], selector_revision=options['selector_revision'], value_id=chosen)
+            assert change(**params)['selectors'][0]['current'] == chosen
+            assert rpc(socket_path, 'thread.settings', identity)['selectors'][0]['current'] == chosen
+            restored = change(provider_id='openai', model_id='zedlink-fixture')
+            assert restored['model'] == initial['model'] and not restored['selectors']
+            try:
+                change(**params)
+            except RuntimeError as error:
+                assert 'STALE_SETTINGS' in str(error)
+            else:
+                raise AssertionError('A previous model’s effort selector remained writable')
+            print('PASS native model selection, effort, restoration and stale rejection')
             if os.environ.get('ZEDLINK_TEST_CLIPBOARD') == '1':
                 assert 'clipboard.read' not in rpc(socket_path, 'instance.info', {})['capabilities']
                 config_path = profile / 'config/settings.json'
