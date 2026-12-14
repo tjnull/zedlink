@@ -207,71 +207,87 @@ struct CodeReviewView: View {
 struct SessionModelControls: View {
     @EnvironmentObject private var session: SessionManager
     @Environment(\.dismiss) private var dismiss
+    private var locked: Bool { session.settingsUnavailable != nil || session.updatingModel }
+
     var body: some View {
         NavigationStack {
             Form {
                 SessionIssueBanner()
-                if let thread = session.threads.first(where: { $0.id == session.selectedThreadID }), thread.isExternalACP {
-                    Text("\(thread.agentName) manages its model and configuration in desktop Zed.")
-                } else if let settings = session.threadSettings {
-                    if !settings.profiles.isEmpty {
-                        Section("Agent profile") {
-                            ForEach(settings.profiles) { profile in
-                                Button { Task { await session.updateAgentSettings(profileID: profile.id) } } label: {
-                                    HStack { Text(profile.name); Spacer(); if profile.id == settings.profileID { Image(systemName: "checkmark") } }
-                                }.disabled(session.state != .live || session.snapshot?.status != "Idle" || session.updatingModel || !session.capabilities.contains("thread.settings.update"))
-                            }
+                if !session.controlsIssue.isEmpty {
+                    Text(session.controlsIssue).font(.footnote).foregroundStyle(ZLTheme.warning)
+                }
+                if let settings = session.threadSettings {
+                    Section {
+                        if let thread = session.threads.first(where: { $0.id == session.selectedThreadID }) {
+                            Label(thread.agentName, systemImage: "bubble.left.and.bubble.right").font(.headline)
                         }
-                    }
-                    if settings.thinkingSupported, let enabled = settings.thinkingEnabled {
-                        Section("Thinking") {
-                            Toggle("Model thinking", isOn: Binding(get: { enabled }, set: { value in Task { await session.updateAgentSettings(thinking: value) } }))
-                                .disabled(session.state != .live || session.snapshot?.status != "Idle" || session.updatingModel || !settings.thinkingCanDisable || !session.capabilities.contains("thread.settings.update"))
-                            if !settings.thinkingCanDisable { Text("This model requires thinking.").font(.caption) }
+                        if session.updatingModel {
+                            ProgressView("Updating in Zed…")
+                        } else if let reason = session.settingsUnavailable {
+                            Label(reason, systemImage: "lock").font(.footnote).foregroundStyle(.secondary)
                         }
+                    } footer: {
+                        Text("Changes apply to this conversation. Start a new session to switch agents.")
                     }
-                    Section("Zed model") {
-                        if settings.models.isEmpty { Text("This Agent does not advertise a remote model selector. Configure it in desktop Zed.").font(.caption) }
-                        ForEach(settings.models) { model in
-                            Button { Task { await session.selectModel(model) } } label: {
-                                HStack {
-                                    VStack(alignment: .leading) { Text(model.name); Text(model.providerID).font(.caption).foregroundStyle(.secondary) }
-                                    Spacer()
-                                    if model.id == "\(settings.providerID ?? "")\n\(settings.modelID ?? "")" { Image(systemName: "checkmark") }
-                                }
-                            }.disabled(session.state != .live || session.snapshot?.status != "Idle" || session.updatingModel || !session.capabilities.contains("thread.settings.update"))
-                        }
+                    ModelSections(settings: settings, locked: locked) { selector, choice in
+                        Task { await session.updateAgentSettings(selection: (selector, choice)) }
                     }
-                    Section("Context · last reported by Zed") {
-                        if let used = settings.usedTokens, let maximum = settings.maxTokens, maximum > 0 {
-                            LabeledContent("Used", value: "\(used.formatted()) / \(maximum.formatted()) tokens")
-                            ProgressView(value: min(Double(used) / Double(maximum), 1))
-                                .tint(Double(used) / Double(maximum) >= 0.8 ? ZLTheme.warning : ZLTheme.focus)
-                            if let input = settings.inputTokens {
-                                LabeledContent { Text("\(input.formatted()) tokens") } label: {
-                                    Label("Input", systemImage: "arrow.down")
-                                }
-                            }
-                            if let output = settings.outputTokens {
-                                LabeledContent { Text("\(output.formatted()) tokens") } label: {
-                                    Label("Output", systemImage: "arrow.up")
-                                }
-                            }
-                            if let remaining = settings.remainingTokens {
-                                LabeledContent("Remaining", value: "\(remaining.formatted()) tokens")
-                            }
-                            if Double(used) / Double(maximum) >= 0.8 {
-                                Text("Context is filling up. Check desktop Zed's compaction state before sending a long prompt.")
-                                    .font(.caption).foregroundStyle(ZLTheme.warning)
-                            }
-                        } else {
-                            Text("Zed has not reported context usage for this thread yet.")
-                                .font(.caption).foregroundStyle(.secondary)
-                        }
+                    if !settings.external { nativeSettings(settings) }
+                } else {
+                    Text("Open a connected session to see model and reasoning choices.")
+                }
+            }
+            .navigationTitle("Agent settings").navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .topBarTrailing) { Button("Done") { dismiss() } } }
+            .refreshable { await session.refreshSessionControls() }
+            .task { await session.refreshSessionControls() }
+        }
+    }
+
+    @ViewBuilder private func nativeSettings(_ settings: NativeThreadSettings) -> some View {
+        if settings.thinkingSupported, let enabled = settings.thinkingEnabled {
+            Section {
+                Toggle("Model thinking", isOn: Binding(get: { enabled }, set: { value in
+                    Task { await session.updateAgentSettings(thinking: value) }
+                })).disabled(locked || !settings.thinkingCanDisable)
+                if !settings.thinkingCanDisable { Text("This model requires thinking at the current level.").font(.caption) }
+            }
+        }
+        if !settings.profiles.isEmpty {
+            Section("Agent profile") {
+                ForEach(settings.profiles) { profile in
+                    Button { Task { await session.updateAgentSettings(profileID: profile.id) } } label: {
+                        HStack { Text(profile.name); Spacer(); if profile.id == settings.profileID { Image(systemName: "checkmark") } }
+                    }.disabled(locked)
+                }
+            }
+        }
+        Section("Context · last reported by Zed") {
+            if let used = settings.usedTokens, let maximum = settings.maxTokens, maximum > 0 {
+                LabeledContent("Used", value: "\(used.formatted()) / \(maximum.formatted()) tokens")
+                ProgressView(value: min(Double(used) / Double(maximum), 1))
+                    .tint(Double(used) / Double(maximum) >= 0.8 ? ZLTheme.warning : ZLTheme.focus)
+                if let input = settings.inputTokens {
+                    LabeledContent { Text("\(input.formatted()) tokens") } label: {
+                        Label("Input", systemImage: "arrow.down")
                     }
-                } else { Text("Model selection is not advertised by this Agent. Its configuration stays in desktop Zed.") }
-            }.navigationTitle("Agent settings").navigationBarTitleDisplayMode(.inline)
-                .toolbar { ToolbarItem(placement: .topBarTrailing) { Button("Done") { dismiss() } } }
+                }
+                if let output = settings.outputTokens {
+                    LabeledContent { Text("\(output.formatted()) tokens") } label: {
+                        Label("Output", systemImage: "arrow.up")
+                    }
+                }
+                if let remaining = settings.remainingTokens {
+                    LabeledContent("Remaining", value: "\(remaining.formatted()) tokens")
+                }
+                if Double(used) / Double(maximum) >= 0.8 {
+                    Text("Context is filling up. Check desktop Zed's compaction state before sending a long prompt.")
+                        .font(.caption).foregroundStyle(ZLTheme.warning)
+                }
+            } else {
+                Text("Zed has not reported context usage for this thread yet.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
         }
     }
 }

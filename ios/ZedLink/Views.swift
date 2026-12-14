@@ -1043,12 +1043,13 @@ private struct SessionRow: View {
             if session.state == .live, session.selectedThreadID == threadID,
                let settings = session.threadSettings {
                 let agent = session.threads.first { $0.id == threadID }?.agentName ?? "Zed Agent"
-                let model = settings.models.first { $0.id == "\(settings.providerID ?? "")\n\(settings.modelID ?? "")" }?.name ?? settings.modelID
-                Button { showingModelControls = true } label: {
-                    Label(agent + (model.map { " · \($0)" } ?? ""), systemImage: "slider.horizontal.3")
-                        .font(.caption).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
-                }.buttonStyle(.plain).accessibilityLabel("Agent settings: " + agent + (model.map { ", model \($0)" } ?? ""))
-                    .padding(.horizontal, 12)
+                Button {
+                    composerFocused = false
+                    showingModelControls = true
+                } label: {
+                    ModelSummary(agent: agent, settings: settings, updating: session.updatingModel)
+                }.buttonStyle(.plain).padding(.horizontal, 12)
+                    .accessibilityIdentifier("composer-model-settings")
             }
             if !session.attachments.isEmpty || !session.contextPaths.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {

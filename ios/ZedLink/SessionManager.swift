@@ -127,7 +127,7 @@ import Network
         error is CancellationError || (error as? URLError)?.code == .cancelled
     }
 
-    var canSend: Bool { !readOnly && state == .live && capabilities.contains("thread.send") && selectedThreadID != nil && snapshot?.threadID == selectedThreadID && pending == nil }
+    var canSend: Bool { !updatingModel && !readOnly && state == .live && capabilities.contains("thread.send") && selectedThreadID != nil && snapshot?.threadID == selectedThreadID && pending == nil }
     func savedTargetID(for profile: ConnectionProfile) -> String? {
         UserDefaults.standard.string(forKey: targetKey(profile))
     }
@@ -1114,27 +1114,12 @@ import Network
             } else { editReview = nil }
         } else { editReview = nil }
         if capabilities.contains("thread.settings") {
+            let version = settingsVersion
             let result = try await client.rpc("thread.settings", params: base)
-            guard scope == operationScope else { return }
-            let selected = result["model"] as? [String: Any]
-            let usage = result["context_usage"] as? [String: Any]
-            let models = (result["models"] as? [[String: Any]] ?? []).compactMap { row -> NativeModelOption? in
-                guard let modelID = row["id"] as? String, let providerID = row["provider_id"] as? String else { return nil }
-                return NativeModelOption(id: "\(providerID)\n\(modelID)", providerID: providerID,
-                                         name: row["name"] as? String ?? modelID)
-            }
+            guard scope == operationScope, version == settingsVersion, !updatingModel,
+                  result["thread_id"] as? String == id else { return }
             supportsImages = result["supports_images"] as? Bool
-            threadSettings = NativeThreadSettings(modelID: selected?["id"] as? String,
-                                                  providerID: selected?["provider_id"] as? String,
-                                                  models: models, usedTokens: usage?["used_tokens"] as? Int,
-                                                  maxTokens: usage?["max_tokens"] as? Int,
-                                                  inputTokens: usage?["input_tokens"] as? Int,
-                                                  outputTokens: usage?["output_tokens"] as? Int,
-                                                  remainingTokens: usage?["remaining_tokens"] as? Int,
-                                                  profileID: result["profile_id"] as? String,
-                                                  profiles: (result["profiles"] as? [[String: Any]] ?? []).compactMap { row in
-                                                      guard let id = row["id"] as? String, let name = row["name"] as? String else { return nil }; return NativeAgentProfile(id: id, name: name)
-                                                  }, thinkingEnabled: result["thinking_enabled"] as? Bool, thinkingSupported: result["thinking_supported"] as? Bool ?? false, thinkingCanDisable: result["thinking_can_disable"] as? Bool ?? false)
+            threadSettings = NativeThreadSettings.parse(result)
         } else { threadSettings = nil }
     }
 
@@ -1260,26 +1245,62 @@ import Network
 
     @Published private(set) var updatingModel = false
 
-    func selectModel(_ option: NativeModelOption) async { await updateAgentSettings(model: option) }
+    private var settingsVersion = UUID()
 
-    func updateAgentSettings(model: NativeModelOption? = nil, profileID: String? = nil, thinking: Bool? = nil) async {
-        guard state == .live, snapshot?.status == "Idle", !updatingModel, capabilities.contains("thread.settings.update"), let client, let threadID = selectedThreadID, snapshot?.threadID == threadID,
+    var settingsUnavailable: String? {
+        if readOnly { return "This device has view-only access." }
+        if state != .live || snapshot?.threadID != selectedThreadID { return "Reconnect to change settings." }
+        if !capabilities.contains("thread.settings.update") { return "Enable allow_agent_settings in ZedLink on your desktop to make changes." }
+        if snapshot?.status != "Idle" { return "You can change settings when this turn finishes." }
+        return nil
+    }
+
+    func updateAgentSettings(selection: (ModelSelector, ModelSelector.Choice)? = nil,
+                             profileID: String? = nil, thinking: Bool? = nil) async {
+        guard settingsUnavailable == nil, !updatingModel, let client, let threadID = selectedThreadID,
               let settings = threadSettings else { return }
-        if let model, !settings.models.contains(where: { $0.id == model.id }) { return }
-        if let profileID, !settings.profiles.contains(where: { $0.id == profileID }) { return }
-        if let thinking, !settings.thinkingSupported || (!thinking && !settings.thinkingCanDisable) { return }
+        var params: [String: Any] = ["instance_id": instanceID ?? "", "epoch": epoch ?? "", "thread_id": threadID]
+        if let (selector, choice) = selection {
+            guard settings.selectors.contains(selector), selector.editable, selector.choices.contains(choice),
+                  selector.current != choice.id else { return }
+            if let revision = selector.revision {
+                params["selector_revision"] = revision
+                params["selector_id"] = selector.id
+                params["value_id"] = choice.id
+            } else {
+                guard !settings.external, selector.category == .model, let provider = choice.group else { return }
+                params["provider_id"] = provider
+                params["model_id"] = String(choice.id.dropFirst(provider.count + 1))
+            }
+        } else if let profileID, !settings.external, settings.profiles.contains(where: { $0.id == profileID }) {
+            params["profile_id"] = profileID
+        } else if let thinking, !settings.external, settings.thinkingSupported && settings.thinkingCanDisable {
+            params["thinking_enabled"] = thinking
+        } else { return }
         updatingModel = true
-        defer { updatingModel = false }
+        settingsVersion = UUID()
+        let version = settingsVersion
+        defer {
+            if version == settingsVersion {
+                updatingModel = false
+                settingsVersion = UUID()
+            }
+        }
         let scope = operationScope
         do {
-            var params: [String: Any] = ["instance_id": instanceID ?? "", "epoch": epoch ?? "", "thread_id": threadID]
-            if let model { params["provider_id"] = model.providerID; params["model_id"] = model.id.split(separator: "\n").last.map(String.init) ?? "" }
-            if let profileID { params["profile_id"] = profileID }
-            if let thinking { params["thinking_enabled"] = thinking }
-            _ = try await client.rpc("thread.settings.update", params: params)
+            let result = try await client.rpc("thread.settings.update", params: params)
             guard scope == operationScope else { return }
-            try await loadAuxiliaryState(threadID)
-        } catch { if scope == operationScope { issue = error.localizedDescription } }
+            guard result["thread_id"] as? String == threadID else { throw GatewayFailure.invalidResponse }
+            supportsImages = result["supports_images"] as? Bool
+            threadSettings = NativeThreadSettings.parse(result)
+            controlsIssue = ""
+        } catch {
+            guard scope == operationScope else { return }
+            issue = error.localizedDescription
+            settingsVersion = UUID()
+            updatingModel = false
+            await refreshSessionControls()
+        }
     }
 
     func loadProjectContext(page: WorkspacePage? = nil) async {

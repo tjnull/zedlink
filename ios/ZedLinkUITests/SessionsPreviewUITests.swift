@@ -22,4 +22,28 @@ final class SessionsPreviewUITests: XCTestCase {
         let image = XCTAttachment(screenshot: app.screenshot())
         image.name = "Sessions-demo-dark"; image.lifetime = .keepAlways; add(image)
     }
+
+    func testModelSearchAndReasoningChoices() {
+        let app = XCUIApplication()
+        app.launchArguments = ["--zedlink-model-demo", "-zedlink.appearance", "light"]
+        app.launch()
+        let model = app.buttons["model-picker"]
+        XCTAssertTrue(model.waitForExistence(timeout: 10))
+        XCTAssertFalse(app.buttons["choice-high"].exists)
+        model.tap()
+        let search = app.searchFields.firstMatch
+        XCTAssertTrue(search.waitForExistence(timeout: 5))
+        search.tap()
+        search.typeText("Deep")
+        XCTAssertTrue(app.buttons["choice-quick"].waitForNonExistence(timeout: 5))
+        app.buttons["choice-deep"].tap()
+        let high = app.buttons["choice-high"]
+        XCTAssertTrue(high.waitForExistence(timeout: 5))
+        high.tap()
+        XCTAssertTrue(high.isSelected)
+        let image = XCTAttachment(screenshot: app.screenshot())
+        image.name = "Model-and-reasoning-demo-light"
+        image.lifetime = .keepAlways
+        add(image)
+    }
 }

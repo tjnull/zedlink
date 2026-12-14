@@ -31,6 +31,9 @@ enum GatewayFailure: LocalizedError {
             case "UNAUTHENTICATED": "Device pairing is missing or revoked."
             case "THREAD_NOT_EXPOSED": "This thread is no longer exposed in desktop Zed."
             case "INSTANCE_UNAVAILABLE": "Desktop Zed is unavailable."
+            case "STALE_SETTINGS": "The choices changed in Zed. Check the updated list before choosing again."
+            case "AGENT_SETTINGS_FAILED": "The agent couldn’t confirm the change. Check the current selection in Zed."
+            case "THREAD_BUSY": "Wait for the current turn or settings change to finish."
             case "RESYNC_REQUIRED": "Event history changed; refreshing the native snapshot."
             default: code
             }

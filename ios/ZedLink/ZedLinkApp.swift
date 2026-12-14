@@ -30,6 +30,11 @@ import SwiftUI
                 SettingsView()
                     .tabItem { Label("Settings", systemImage: "gearshape") }.tag(2)
             }
+            #if DEBUG
+            .sheet(isPresented: .constant(ProcessInfo.processInfo.arguments.contains("--zedlink-model-demo"))) {
+                ModelPickerDemo()
+            }
+            #endif
             .environmentObject(profiles)
             .environmentObject(session)
             .environmentObject(library)
@@ -49,7 +54,11 @@ import SwiftUI
             }
             .task {
                 #if DEBUG
-                if ProcessInfo.processInfo.arguments.contains("--zedlink-demo") { session.loadDemoPreview(); return }
+                if ProcessInfo.processInfo.arguments.contains("--zedlink-demo") ||
+                    ProcessInfo.processInfo.arguments.contains("--zedlink-model-demo") {
+                    session.loadDemoPreview()
+                    return
+                }
                 #endif
                 ApprovalNotifications.shared.configure()
                 await ApprovalNotifications.shared.refreshStatus()

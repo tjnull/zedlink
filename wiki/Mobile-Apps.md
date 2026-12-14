@@ -78,6 +78,14 @@ The November 30 test build passed 26 Android unit tests and 17 tests on an Andro
 
 On an iPhone 16 Pro simulator running iOS 18.5, 40 unit tests and the Sessions UI test passed. The preview archive contains the light and dark screenshots and the Xcode result bundle. Physical iPhone installation requires a signed build. [iOS simulator run](https://github.com/tjnull/zedlink/actions/runs/46541898408) · [Download the previews](https://github.com/tjnull/zedlink/actions/runs/46541898408/artifacts/15436734521)
 
+## Choosing a model and reasoning level on iPhone
+
+Rebuild the iOS app and use a Zed build with the matching ZedLink patch. Open a shared conversation and tap the settings row above the message field. Tap the model to search by name or provider. After Zed confirms the selection, the available reasoning levels refresh. Tap a level to use it for the next turn. Pull down in Agent settings to refresh choices changed on the desktop.
+
+The picker shows what the current agent advertises through [ACP session configuration](https://agentclientprotocol.com/protocol/v1/session-config-options). Some agents offer only a model, some offer separate reasoning levels, and others keep both controls in Zed. To use another agent, start a new session. For native Zed Agent threads the picker uses configured providers and the current model’s supported thinking levels.
+
+Changes require a controlling device, an idle conversation and the desktop setting `zedlink.allow_agent_settings` enabled. Permission modes stay in Zed. If a choice changes while the picker is open, check the refreshed list before selecting again.
+
 ## Following an ACP turn
 
 Both native clients have compact tool rows. Tap a row to read its output. The working indicator pulses during confirmed activity and becomes a static **Waiting for you** when Zed requests input or permission. Scroll back to read earlier messages, then tap **Review pending action** to return to the request. The pending card keeps the options supplied by desktop Zed.

@@ -228,18 +228,57 @@ struct NativeEditReview: Equatable {
     let linesRemoved: Int
 }
 
-struct NativeModelOption: Identifiable, Equatable {
+struct ModelSelector: Identifiable, Equatable {
+    enum Category: String { case model, effort = "thought_level" }
+    struct Choice: Identifiable, Equatable {
+        let id: String
+        let name: String
+        var group: String?
+        var detail: String?
+
+        func matches(_ query: String) -> Bool {
+            let text = query.trimmingCharacters(in: .whitespacesAndNewlines)
+            return text.isEmpty || [name, group, detail, id].compactMap { $0 }.contains { $0.localizedCaseInsensitiveContains(text) }
+        }
+    }
+
     let id: String
-    let providerID: String
+    let category: Category
     let name: String
+    let current: String?
+    let choices: [Choice]
+    let editable: Bool
+    let revision: String?
+    var selectedName: String? { choices.first { $0.id == current }?.name ?? current }
+
+    static func parse(_ row: [String: Any], revision: String?) -> Self? {
+        guard let id = row["id"] as? String, !id.isEmpty,
+              let category = Category(rawValue: row["category"] as? String ?? ""),
+              let name = row["name"] as? String, let entries = row["choices"] as? [[String: Any]] else { return nil }
+        var seen = Set<String>()
+        var choices: [Choice] = []
+        for entry in entries {
+            guard let key = entry["id"] as? String, !key.isEmpty, seen.insert(key).inserted,
+                  let label = entry["name"] as? String else { return nil }
+            choices.append(Choice(id: key, name: label, group: entry["group"] as? String,
+                                  detail: entry["description"] as? String))
+        }
+        return Self(id: id, category: category, name: name, current: row["current"] as? String,
+                    choices: choices, editable: row["editable"] as? Bool == true && !choices.isEmpty && revision?.isEmpty == false,
+                    revision: revision)
+    }
 }
 
 struct NativeAgentProfile: Identifiable, Equatable { let id: String; let name: String }
 
 struct NativeThreadSettings: Equatable {
-    let modelID: String?
-    let providerID: String?
-    let models: [NativeModelOption]
+    let external: Bool
+    let selectors: [ModelSelector]
+    var modelName: String? { selectors.first { $0.category == .model }?.selectedName }
+    var effortName: String? {
+        guard thinkingEnabled != false else { return nil }
+        return selectors.first { $0.category == .effort }?.selectedName
+    }
     let usedTokens: Int?
     let maxTokens: Int?
     let inputTokens: Int?
@@ -250,6 +289,37 @@ struct NativeThreadSettings: Equatable {
     var thinkingEnabled: Bool? = nil
     var thinkingSupported = false
     var thinkingCanDisable = false
+}
+
+extension NativeThreadSettings {
+    static func parse(_ result: [String: Any]) -> Self {
+        let external = result["configuration_owner"] == "external_agent"
+        let revision = result["selector_revision"] as? String
+        let rows = result["selectors"] as? [[String: Any]] ?? []
+        var selectors = rows.compactMap { ModelSelector.parse($0, revision: revision) }
+        if !external {
+            let selected = result["model"] as? [String: Any]
+            let models = (result["models"] as? [[String: Any]] ?? []).compactMap { row -> ModelSelector.Choice? in
+                guard let id = row["id"] as? String, let provider = row["provider_id"] as? String else { return nil }
+                return ModelSelector.Choice(id: "\(provider)\n\(id)", name: row["name"] as? String ?? id, group: provider)
+            }
+            let current = (selected?["id"] as? String).map { "\(selected?["provider_id"] as? String ?? "")\n\($0)" }
+            selectors.insert(ModelSelector(id: "native-model", category: .model, name: "Model", current: current,
+                                           choices: models, editable: !models.isEmpty, revision: nil), at: 0)
+        }
+        let usage = result["context_usage"] as? [String: Any]
+        let profiles = (result["profiles"] as? [[String: Any]] ?? []).compactMap { row -> NativeAgentProfile? in
+            guard let id = row["id"] as? String, let name = row["name"] as? String else { return nil }
+            return NativeAgentProfile(id: id, name: name)
+        }
+        return Self(external: external, selectors: selectors, usedTokens: usage?["used_tokens"] as? Int,
+                    maxTokens: usage?["max_tokens"] as? Int, inputTokens: usage?["input_tokens"] as? Int,
+                    outputTokens: usage?["output_tokens"] as? Int, remainingTokens: usage?["remaining_tokens"] as? Int,
+                    profileID: result["profile_id"] as? String, profiles: profiles,
+                    thinkingEnabled: result["thinking_enabled"] as? Bool,
+                    thinkingSupported: result["thinking_supported"] as? Bool ?? false,
+                    thinkingCanDisable: result["thinking_can_disable"] as? Bool ?? false)
+    }
 }
 
 struct NativeRewindPoint: Identifiable, Equatable {
