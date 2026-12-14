@@ -1479,6 +1479,28 @@ class ZedLinkViewModel(application: Application) : AndroidViewModel(application)
             if (current()) state = state.copy(projectFolderLoading = false, projectFolderError = error.message ?: "Folder unavailable.")
         }
     }
+    private val imageRequests = kotlinx.coroutines.sync.Semaphore(2)
+
+    internal suspend fun fetchImage(source: ImageSource, thumbnail: Boolean): ImagePayload {
+        val transport = checkNotNull(client)
+        fun current() = transport === client && state.live && projectAccessScope(state) == source.scope &&
+            source.method in state.capabilities
+        imageRequests.acquire()
+        try {
+            check(current())
+            val params = JSONObject().put("instance_id", state.instanceId).put("epoch", state.epoch)
+                .put("thread_id", state.selectedThreadId).put("thumbnail", thumbnail)
+            if (source.path != null) params.put("path", source.path)
+            else params.put("entry_index", source.entryIndex).put("image_id", source.id)
+            val result = transport.rpc(source.method, params)
+            val payload = withContext(Dispatchers.Default) { decodeImagePayload(result) }
+            check(current())
+            return payload
+        } finally {
+            imageRequests.release()
+        }
+    }
+
     fun previewFile(path: String) = viewModelScope.launch {
         val scope = projectAccessScope(state)
         val request = ++previewRequest

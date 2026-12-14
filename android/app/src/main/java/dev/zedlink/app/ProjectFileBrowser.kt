@@ -36,6 +36,7 @@ fun ProjectFileBrowser(state: AppState, model: ZedLinkViewModel, close: () -> Un
     val coroutineScope = rememberCoroutineScope()
     var directory by rememberSaveable(scopeKey) { mutableStateOf("") }
     var query by rememberSaveable(scopeKey) { mutableStateOf("") }
+    var imagePath by remember(scopeKey, state.live) { mutableStateOf<String?>(null) }
     var selectedPath by rememberSaveable(scopeKey) { mutableStateOf<String?>(null) }
     var wrap by remember { mutableStateOf(preferences.getBoolean("wrap", true)) }
     var finding by remember(selectedPath) { mutableStateOf(false) }
@@ -135,6 +136,7 @@ fun ProjectFileBrowser(state: AppState, model: ZedLinkViewModel, close: () -> Un
                             TextButton(onClick = {
                                 focus.clearFocus()
                                 if (entry.kind == "directory") { directory = entry.id; query = "" }
+                                else if ("project.image" in state.capabilities && supportsImagePath(entry.id)) imagePath = entry.id
                                 else { selectedPath = entry.id; model.previewFile(entry.id) }
                             }, enabled = state.live && !state.projectFolderLoading && (entry.kind == "directory" || "project.file" in state.capabilities), modifier = Modifier.fillMaxWidth()) {
                                 Icon(if (entry.kind == "directory") Icons.Default.Folder else Icons.Default.Description, null)
@@ -148,6 +150,9 @@ fun ProjectFileBrowser(state: AppState, model: ZedLinkViewModel, close: () -> Un
                 }
             }
         }
+    }
+    imagePath?.let { path ->
+        ImageViewer(ImageSource(scopeKey, path = path), model) { imagePath = null }
     }
 }
 

@@ -353,6 +353,10 @@ private fun ConversationScreen(state: AppState, model: ZedLinkViewModel) {
     val snapshot = state.snapshot?.takeIf { it.threadId == state.selectedThreadId }
     val context = LocalContext.current
     val imageScope = rememberCoroutineScope()
+    var showImages by remember(projectAccessScope(state), state.live) { mutableStateOf(false) }
+    if (showImages && snapshot != null && "thread.image" in state.capabilities) {
+        ConversationImages(snapshot, model) { showImages = false }
+    }
     var imageToReview by remember(state.selectedThreadId) { mutableStateOf<Bitmap?>(null) }
     var imageLoading by remember { mutableStateOf(false) }
     fun reviewImage(uri: android.net.Uri?) {
@@ -430,6 +434,9 @@ private fun ConversationScreen(state: AppState, model: ZedLinkViewModel) {
                 DropdownMenu(expanded = showActions, onDismissRequest = { showActions = false }) {
                     DropdownMenuItem(text = { Text("Find in conversation") }, leadingIcon = { Icon(Icons.Default.Search, null) },
                         enabled = snapshot != null, onClick = { showActions = false; searchOpen = true })
+                    if (state.live && "thread.image" in state.capabilities) {
+                        DropdownMenuItem(text = { Text("Conversation images") }, onClick = { showActions = false; showImages = true })
+                    }
                     DropdownMenuItem(text = { Text("Agent history") }, onClick = { showActions = false; showAgentHistory = true })
                     DropdownMenuItem(text = { Text("Agent settings") }, onClick = { showActions = false; showAgentSettings = true })
                     if (state.pendingReview && !state.sending) {
@@ -813,6 +820,11 @@ private fun Messages(snapshot: ThreadSnapshot, model: ZedLinkViewModel, searchOp
                 val question = model.state.elicitations.firstOrNull { it.id == meta?.elicitationId }
                 if (question != null) ElicitationCard(question, model)
                 else Message(NativeEntry.parse(markdown), activeThinking && index == snapshot.entries.lastIndex)
+                if (model.state.live && "thread.image" in model.state.capabilities) {
+                    meta?.imageIds?.forEach { id ->
+                        ImageThumbnail(ImageSource(projectAccessScope(model.state), absoluteIndex, id), model)
+                    }
+                }
                 snapshot.rewindPoints.firstOrNull { it.entryIndex == absoluteIndex }?.let { point ->
                     if (!snapshot.isBusy && "thread.rewind" in model.state.capabilities) {
                         TextButton(onClick = { rewindPoint = point }) { Text("REWIND CONVERSATION HERE", color = Warning) }

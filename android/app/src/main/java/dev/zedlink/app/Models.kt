@@ -116,14 +116,19 @@ data class NativeSubagent(val id: String, val title: String, val status: String,
 }
 data class NativeProjectFile(val id: String, val kind: String, val size: Int?)
 data class NativeChange(val id: String, val status: String, val staging: String)
-data class NativeEntryMeta(val kind: String, val callId: String?, val elicitationId: String?) {
+data class NativeEntryMeta(val kind: String, val callId: String?, val elicitationId: String?,
+    val imageIds: List<String> = emptyList()) {
     companion object {
         fun page(value: org.json.JSONArray?, count: Int): List<NativeEntryMeta?> {
             if (value == null || value.length() != count) return List(count) { null }
             return (0 until count).map { index ->
                 value.optJSONObject(index)?.let { row ->
                     NativeEntryMeta(row.optString("kind"), row.optString("call_id").takeIf(String::isNotBlank),
-                        row.optString("elicitation_id").takeIf(String::isNotBlank))
+                        row.optString("elicitation_id").takeIf(String::isNotBlank),
+                        row.optJSONArray("image_ids")?.let { ids ->
+                            (0 until ids.length()).mapNotNull { ids.opt(it) as? String }
+                                .filter { it.toULongOrNull() != null }.distinct()
+                        }.orEmpty())
                 }
             }
         }
