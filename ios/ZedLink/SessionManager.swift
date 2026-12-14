@@ -1109,10 +1109,12 @@ import Network
         if snapshotChanged || Date().timeIntervalSince(lastSnapshotAt ?? .distantPast) >= 5 {
             lastSnapshotAt = Date()
         }
-        if noticeInboxSupported == false, let profile, let targetID, let instanceID, let epoch {
+        if let profile, let targetID, let instanceID, let epoch {
+            let useLegacyAlerts = noticeInboxSupported == false
             ApprovalNotifications.shared.update(gateway: profile.gatewayID, target: targetID,
-                instance: instanceID, epoch: epoch, thread: id, approvals: approvals, allowActions: capabilities.contains("approval.respond"),
-                activity: liveActivity, turnID: nativeTurnID, agentError: snapshot?.agentError)
+                instance: instanceID, epoch: epoch, thread: id,
+                approvals: useLegacyAlerts ? approvals : [], allowActions: useLegacyAlerts && capabilities.contains("approval.respond"),
+                activity: liveActivity, turnID: nativeTurnID, agentError: useLegacyAlerts ? snapshot?.agentError : nil)
         }
         lastFastSnapshot = Date()
         if refreshAuxiliary {

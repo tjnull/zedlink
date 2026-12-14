@@ -140,6 +140,10 @@ The operating system chooses whether an alert appears on iPhone or Watch. ZedLin
 
 For iOS, sign the app with Push Notifications enabled for `dev.zedlink.app`. Set `ZEDLINK_APNS_KEY_FILE`, `ZEDLINK_APNS_TEAM_ID` and `ZEDLINK_APNS_KEY_ID` in the private gateway environment. Restrict the signing key to the owner. Restart the gateway, register under Notifications, and use the native push test on a physical phone. Verify both development and production separately.
 
+In iOS Sessions, tap the bell to open **Activity inbox**. **Needs attention** shows current requests and failures from available shared workspaces. **Recent alerts** shows events recorded by the gateway for conversations still exposed. The gateway keeps up to 128 records for seven days. Alerts show a generic event description and routing identifiers. A tap opens the shared conversation after checking the gateway, workspace, editor instance, and session. Review permission requests in the app.
+
+To check a signed build, pair the iPhone over the intended private route, open one disposable conversation in each of two workspaces, and enable **Settings → Notifications → Enable alerts**. Send **Send native push test**, lock the iPhone, and tap the test alert. Then trigger a turn completion and a permission or input request from the other workspace. Confirm one alert per event and that tapping opens the expected thread. Reconnect after an interval offline and check the inbox for missed alerts. Repeat with each configured ACP and record which events the agent actually reports to Zed. A test accepted by APNs is one step in this check.
+
 For Android, the default build uses local notifications only. To build with Firebase Messaging, register the Android app in your own Firebase project. Provide the matching Firebase client configuration as the following Gradle properties in your private user Gradle settings outside this checkout.
 
 | Property | Firebase client configuration |

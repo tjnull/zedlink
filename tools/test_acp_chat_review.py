@@ -92,7 +92,7 @@ def scripted_agent():
 def running(command, **kwargs):
     process = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **kwargs)
     try:
-        yield
+        yield process
     finally:
         process.terminate()
         try:

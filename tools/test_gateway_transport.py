@@ -154,6 +154,8 @@ class ProbeFixture:
                                 "had_error": self.agent_error is not None,
                                 "agent_error": self.agent_error,
                                 "retry_status": self.retry_status}] if self.exposed_primary else [])
+                    if self.elicitations and threads:
+                        threads[0].update(last_sequence=self.sequence, approval_count=0, input_count=len(self.elicitations))
                     if self.extra_thread:
                         threads.append({"thread_id": "fixture-second", "title": "Second synthetic thread",
                                         "agent": {"id": "codex-acp", "name": "Codex", "kind": "external_acp"},
@@ -1207,6 +1209,16 @@ def main():
                     "message": "Choose a release channel", "mode": "form",
                     "requestedSchema": {"type": "object", "required": ["channel"],
                                         "properties": {"channel": {"type": "string", "title": "Channel"}}}}}]
+                browser_token = browser.execute_script("return localStorage.getItem(arguments[0])", "zedlink.token." + info["gateway_id"])
+                assert browser_token
+                def input_notice(_):
+                    request = {"version": 1, "request_id": "input-notice", "method": "notifications.inbox", "params": {}}
+                    status, payload = http(base, context, "/v1/rpc", "POST", request, browser_token)
+                    assert status == 200
+                    return next((notice for notice in payload["result"]["events"] if notice["kind"] == "input"), None)
+
+                notice = wait.until(input_notice)
+                assert notice["thread"] == "fixture-thread" and "release channel" not in json.dumps(notice)
                 probe.queued_messages = [{"index": 0, "preview": "Run the follow-up checks", "steer": False}]
                 probe.edit_review = {"changed_files": 2, "lines_added": 12, "lines_removed": 3}
                 # This fixture mutates auxiliary state without sending a stream event.

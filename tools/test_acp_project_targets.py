@@ -322,7 +322,8 @@ def exercise(root):
             until(Path(other["probe"]).exists, timeout=6)
             print("Second desktop ACP thread exposed")
             gateway_env = {k: v for k, v in os.environ.items() if not k.startswith(("ZEDLINK_APNS_", "ZEDLINK_FCM_"))}
-            with running([manager.GATEWAY, "serve-targets", listeners, manifest, state / "gateway"], env=gateway_env):
+            gateway_command = [manager.GATEWAY, "serve-targets", listeners, manifest, state / "gateway"]
+            with running(gateway_command, env=gateway_env) as gateway:
                 until((state / "gateway/admin.sock").exists)
                 code = admin(state / "gateway", "pair-short-code")["code"]
                 context = ssl.create_default_context(cafile=str(cert))
@@ -481,6 +482,24 @@ def exercise(root):
                 assert paired(other, "thread.unexpose", two)["result"]["outcome"] == "unexposed"
                 until(lambda: inbox() == [completions[first["id"]]])
                 print("PASS authenticated multi-project alert inbox, matching native epochs, deduplication and exposure filtering")
+
+                assert admin(state / "gateway", "shutdown")["stopping"]
+                assert gateway.wait(timeout=10) == 0
+                exact = [completions[first["id"]]]
+                with running(gateway_command, env=gateway_env) as restarted:
+                    def gateway_ready():
+                        assert restarted.poll() is None, "Disposable gateway exited during restart"
+                        try:
+                            status, info = http(origin, context, "/v1/gateway")
+                            return status == 200 and info["gateway_id"] == device["gateway_id"]
+                        except OSError:
+                            return False
+
+                    until(gateway_ready)
+                    until(lambda: inbox() == exact)
+                    time.sleep(2.2)
+                    assert inbox() == exact
+                print("PASS restarting the disposable gateway retained pairings and one visible alert without replay")
 
 
 if __name__ == "__main__":
