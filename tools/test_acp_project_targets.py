@@ -9,6 +9,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
 import zlib
@@ -33,6 +34,10 @@ def sample_png():
 def peer(profile):
     def emit(**fields):
         print(json.dumps({"jsonrpc": "2.0", **fields}), flush=True)
+
+    def finish_on_signal(prompt_id):
+        until((profile / "finish-turn").exists, timeout=300)
+        emit(id=prompt_id, result={"stopReason": "end_turn"})
 
     model, effort = "quick", "low"
     for line in sys.stdin:
@@ -71,7 +76,8 @@ def peer(profile):
                      "status": "completed", "title": "Screenshot", "content": [{"type": "content", "content": image}]},
                 ]:
                     emit(method="session/update", params={"sessionId": "shared-fixture-id", "update": update})
-            # Leave the one test prompt running until the desktop process exits.
+            if method == "session/prompt":
+                threading.Thread(target=finish_on_signal, args=(request_id,), daemon=True).start()
         elif request_id is not None:
             emit(id=request_id, error={"code": -32601, "message": "Unsupported fixture method"})
 
@@ -441,6 +447,40 @@ def exercise(root):
                 assert (second_profile / "calls").read_text().splitlines() == ["session/prompt"]
                 assert (first_profile / "calls").read_text().splitlines() == ["session/prompt"]
                 print("PASS two desktop ACP threads, target isolation, paired TLS, retry, hide and reshare during a turn")
+
+                request = {"version": 1, "request_id": str(uuid.uuid4()), "method": "notifications.inbox", "params": {}}
+                assert http(origin, context, "/v1/rpc", "POST", request)[0] == 401
+
+                def inbox():
+                    result = paired(first, "notifications.inbox")["result"]
+                    assert result["gateway_id"] == device["gateway_id"]
+                    assert result["push_enabled"] is False
+                    return result["events"]
+
+                inbox()
+                for profile in (first_profile, second_profile):
+                    (profile / "finish-turn").touch()
+
+                def completed():
+                    alerts = inbox()
+                    return alerts if {row["target"] for row in alerts if row["kind"] == "completed"} == {first["id"], other["id"]} else None
+
+                alerts = until(completed)
+                completions = {row["target"]: row for row in alerts if row["kind"] == "completed"}
+                assert len(alerts) == len({row["id"] for row in alerts}) == 2
+                for target, identity in [(first, one), (other, two)]:
+                    alert = completions[target["id"]]
+                    assert (alert["instance"], alert["epoch"], alert["thread"]) == (
+                        identity["instance_id"], identity["epoch"], identity["thread_id"])
+                    assert set(alert) == {"id", "kind", "created", "target", "instance", "epoch", "thread"}
+                time.sleep(2.2)
+                assert inbox() == alerts
+                assert admin(state / "gateway", "access", device["device_id"], "view")["read_only"]
+                assert inbox() == alerts
+                assert admin(state / "gateway", "access", device["device_id"], "control")["updated"]
+                assert paired(other, "thread.unexpose", two)["result"]["outcome"] == "unexposed"
+                until(lambda: inbox() == [completions[first["id"]]])
+                print("PASS authenticated multi-project alert inbox, matching native epochs, deduplication and exposure filtering")
 
 
 if __name__ == "__main__":

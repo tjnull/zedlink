@@ -220,10 +220,15 @@ def exercise(directory):
         approval, = snapshot["pending_approvals"]
         assert approval["approval_id"] == "fixture-read-" + nonce
         assert any("Status: Waiting for confirmation" in row for row in snapshot["entries_markdown"])
+        alerts = until(lambda: paired("notifications.inbox")["events"])
+        notice, = alerts
+        assert notice["kind"] == "approval" and notice["thread"] == thread_id and notice["epoch"] == scope["epoch"]
+        assert nonce not in json.dumps(notice)
         choice, = [option for option in approval["permission_options"]["decisions"] if option["option_kind"] == "reject_once"]
         decision = {**scope, "turn_id": approval["turn_id"], "approval_id": approval["approval_id"], "option_id": choice["option_id"]}
         assert paired("approval.respond", decision)["outcome"] == "resolved"
         until(lambda: paired("thread.snapshot", scope)["status"] == "Idle")
+        until(lambda: {row["kind"] for row in paired("notifications.inbox")["events"]} == {"completed", "approval"})
         mobile = paired("thread.snapshot", scope)
         desktop = rpc(endpoint, "thread.snapshot", scope)
         for key in ("instance_id", "epoch", "thread_id", "last_sequence", "entries_markdown", "pending_approvals"):

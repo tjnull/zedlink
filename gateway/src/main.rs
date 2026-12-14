@@ -1,5 +1,8 @@
 mod agent_artwork;
 mod fcm;
+mod notices;
+
+use notices::{MAX_NOTICES, Notice, NoticeKind, Observation, ThreadScope, unix_seconds};
 
 use anyhow::{Context, Result, bail};
 use axum::{
@@ -71,6 +74,7 @@ struct Inner {
     route_origins: Vec<String>,
     tls_identities: Vec<TlsIdentity>,
     persisted: Mutex<Persisted>,
+    visible_notice_scopes: Mutex<HashSet<ThreadScope>>,
     pairing: Mutex<Option<Pairing>>,
     pairing_updates: broadcast::Sender<PairingUpdate>,
     probe_limit: Arc<Semaphore>,
@@ -85,6 +89,7 @@ struct ApnsProvider {
     team_id: String,
     key_id: String,
     key_pem: String,
+    cached_token: std::sync::Mutex<Option<(Instant, String)>>,
     client: HttpClient,
 }
 #[derive(Clone)]
@@ -106,6 +111,8 @@ struct Persisted {
     apns_devices: Vec<ApnsDevice>,
     #[serde(default)]
     fcm_devices: Vec<fcm::Registration>,
+    #[serde(default)]
+    notice_history: Vec<Notice>,
 }
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 struct ApnsDevice {
@@ -173,88 +180,6 @@ struct UnsubscribeRequest {
 #[derive(Deserialize)]
 struct NotificationTestRequest {
     endpoint: String,
-}
-
-#[derive(Clone, Default)]
-struct ThreadObservation {
-    status: String,
-    approvals: HashSet<String>,
-    inputs: HashSet<String>,
-    had_error: bool,
-    last_sequence: u64,
-}
-
-fn thread_notification(
-    previous: &ThreadObservation,
-    current: &ThreadObservation,
-    stop_reason: Option<&str>,
-) -> Option<&'static str> {
-    if current
-        .approvals
-        .iter()
-        .any(|id| !previous.approvals.contains(id))
-    {
-        Some("A Zed Agent session needs your approval.")
-    } else if current
-        .inputs
-        .iter()
-        .any(|id| !previous.inputs.contains(id))
-    {
-        Some("A Zed Agent session needs your input.")
-    } else if let Some(reason) = stop_reason {
-        match reason {
-            "completed" if current.had_error => Some("A Zed Agent session failed."),
-            "completed" => Some("A Zed Agent session completed."),
-            "cancelled" => Some("A Zed Agent session was cancelled."),
-            "max_turn_requests" => Some("A Zed Agent session reached its turn request limit."),
-            "max_tokens" => Some("A Zed Agent session reached its output limit."),
-            "refusal" => Some("A Zed Agent request was refused."),
-            "error" => Some("A Zed Agent session stopped with an error."),
-            _ => Some("A Zed Agent session stopped. Open it to review the reason."),
-        }
-    } else if !previous.had_error && current.had_error {
-        Some("A Zed Agent session failed.")
-    } else if previous.status == "Generating" && current.status == "Idle" {
-        Some("A Zed Agent session stopped. Open it to review the result.")
-    } else {
-        None
-    }
-}
-
-fn pending_approval_keys(snapshot: &Value) -> HashSet<String> {
-    let mut keys = HashSet::new();
-    let mut add = |rows: Option<&Vec<Value>>, child: &str| {
-        for row in rows.into_iter().flatten() {
-            if let Some(id) = row["approval_id"].as_str() {
-                keys.insert(format!(
-                    "{}:{child}:{}:{id}",
-                    snapshot["epoch"], row["turn_id"]
-                ));
-            }
-        }
-    };
-    add(snapshot["pending_approvals"].as_array(), "");
-    for child in snapshot["subagents"].as_array().into_iter().flatten() {
-        add(
-            child["pending_approvals"].as_array(),
-            child["session_id"].as_str().unwrap_or(""),
-        );
-    }
-    keys
-}
-
-fn latest_stop_reason(events: &Value, through_sequence: u64) -> Option<&str> {
-    events
-        .as_array()?
-        .iter()
-        .rev()
-        .find(|event| {
-            event["kind"] == "turn.stopped"
-                && event["sequence"]
-                    .as_u64()
-                    .is_some_and(|sequence| sequence <= through_sequence)
-        })
-        .and_then(|event| event["stop_reason"].as_str())
 }
 
 enum PushOutcome {
@@ -711,17 +636,29 @@ impl ApnsProvider {
             team_id,
             key_id,
             key_pem,
+            cached_token: std::sync::Mutex::new(None),
             client,
         }))
     }
 
     fn provider_token(&self) -> Result<String> {
+        let mut cache = self
+            .cached_token
+            .lock()
+            .map_err(|_| anyhow::anyhow!("APNs token cache unavailable"))?;
+        if let Some((signed_at, token)) = cache.as_ref()
+            && signed_at.elapsed() < Duration::from_secs(45 * 60)
+        {
+            return Ok(token.clone());
+        }
         let key = ES256KeyPair::from_pem(&self.key_pem)?;
         let mut claims =
             Claims::create(jwt_simple::prelude::Duration::from_mins(50)).with_issuer(&self.team_id);
         claims.expires_at = None;
         claims.invalid_before = None;
-        Ok(key.with_key_id(&self.key_id).sign(claims)?)
+        let token = key.with_key_id(&self.key_id).sign(claims)?;
+        *cache = Some((Instant::now(), token.clone()));
+        Ok(token)
     }
 
     async fn send(
@@ -729,8 +666,7 @@ impl ApnsProvider {
         registration: &ApnsDevice,
         body: &str,
         gateway_id: &str,
-        target_id: Option<&str>,
-        thread_id: Option<&str>,
+        notice: Option<&Notice>,
     ) -> PushOutcome {
         if !valid_apns_token(&registration.token) {
             return PushOutcome::Failed;
@@ -743,18 +679,18 @@ impl ApnsProvider {
         } else {
             "api.push.apple.com"
         };
-        let payload = json!({"aps": {"alert": {"title": "ZedLink", "body": body},
-            "sound": "default", "category": "ZEDLINK_REVIEW"},
-            "gateway": gateway_id, "target": target_id, "thread": thread_id,
-            "type": if thread_id.is_some() { "push" } else { "push_test" }});
-        let request =
+        let (payload, expiration, collapse_id) = apns_payload(body, gateway_id, notice);
+        let mut request =
             isahc::Request::post(format!("https://{host}/3/device/{}", registration.token))
                 .header("authorization", format!("bearer {token}"))
                 .header("apns-topic", "dev.zedlink.app")
                 .header("apns-push-type", "alert")
-                .header("apns-expiration", "0")
-                .header("content-type", "application/json")
-                .body(payload.to_string());
+                .header("apns-expiration", expiration.to_string())
+                .header("content-type", "application/json");
+        if let Some(id) = collapse_id {
+            request = request.header("apns-collapse-id", id);
+        }
+        let request = request.body(payload.to_string());
         let Ok(request) = request else {
             return PushOutcome::Failed;
         };
@@ -764,6 +700,38 @@ impl ApnsProvider {
             _ => PushOutcome::Failed,
         }
     }
+}
+
+fn apns_payload<'a>(
+    body: &str,
+    gateway_id: &str,
+    notice: Option<&'a Notice>,
+) -> (Value, u64, Option<&'a str>) {
+    let mut payload = json!({
+        "aps": {"alert": {"title": "ZedLink", "body": body}, "sound": "default", "category": "ZEDLINK_REVIEW"},
+        "gateway": gateway_id, "type": "push_test",
+    });
+    let Some(notice) = notice else {
+        return (payload, 0, None);
+    };
+    let scope = &notice.scope;
+    payload["aps"]["thread-id"] = json!(format!(
+        "zedlink:{gateway_id}:{}:{}",
+        scope.target, scope.thread
+    ));
+    payload["type"] = json!("push");
+    payload["event"] = json!(notice.id);
+    payload["kind"] = json!(notice.kind);
+    payload["created"] = json!(notice.created.to_string());
+    payload["instance"] = json!(scope.instance);
+    payload["epoch"] = json!(scope.epoch);
+    payload["target"] = json!(scope.target);
+    payload["thread"] = json!(scope.thread);
+    (
+        payload,
+        notice.created + notice.kind.push_lifetime(),
+        Some(&notice.id),
+    )
 }
 
 fn valid_subscription(subscription: &SubscriptionInfo) -> bool {
@@ -867,6 +835,7 @@ impl Gateway {
                 push_subscriptions: vec![],
                 apns_devices: vec![],
                 fcm_devices: vec![],
+                notice_history: vec![],
             };
             save(&directory, &initial)?;
             initial
@@ -884,6 +853,7 @@ impl Gateway {
             route_origins,
             tls_identities,
             persisted: Mutex::new(persisted),
+            visible_notice_scopes: Mutex::new(HashSet::new()),
             pairing: Mutex::new(None),
             pairing_updates,
             probe_limit: Arc::new(Semaphore::new(16)),
@@ -1234,7 +1204,7 @@ impl Gateway {
             "tag": thread_id.map_or_else(|| "zedlink-test".to_owned(), |id| format!("zedlink-thread-{id}")),
             "thread_id": thread_id,
             "target_id": target_id,
-            "kind": if body == "A Zed Agent session needs your approval." { "approval" } else { "status" },
+            "kind": if body == NoticeKind::Approval.body() { "approval" } else { "status" },
         });
         let encoded = match serde_json::to_vec(&payload) {
             Ok(encoded) => encoded,
@@ -1243,7 +1213,7 @@ impl Gateway {
         let mut builder = WebPushMessageBuilder::new(&record.subscription);
         builder.set_payload(ContentEncoding::Aes128Gcm, &encoded);
         builder.set_ttl(300);
-        builder.set_urgency(if body == "A Zed Agent session needs your approval." {
+        builder.set_urgency(if body == NoticeKind::Approval.body() {
             Urgency::High
         } else {
             Urgency::Normal
@@ -1262,7 +1232,10 @@ impl Gateway {
         }
     }
 
-    async fn notify_all(&self, body: &'static str, target_id: &str, thread_id: &str) {
+    async fn notify_all(&self, notice: &Notice) {
+        let body = notice.kind.body();
+        let target_id = &notice.scope.target;
+        let thread_id = &notice.scope.thread;
         let persisted = self.0.persisted.lock().await;
         let subscriptions = persisted.push_subscriptions.clone();
         let apns_devices = persisted.apns_devices.clone();
@@ -1310,13 +1283,7 @@ impl Gateway {
             for registration in apns_devices {
                 if matches!(
                     provider
-                        .send(
-                            &registration,
-                            body,
-                            &gateway_id,
-                            Some(target_id),
-                            Some(thread_id)
-                        )
+                        .send(&registration, body, &gateway_id, Some(notice))
                         .await,
                     PushOutcome::Stale
                 ) {
@@ -1335,135 +1302,282 @@ impl Gateway {
         }
     }
 
-    async fn notification_monitor(&self) {
-        let mut prior = HashMap::<String, ThreadObservation>::new();
-        let mut interval = tokio::time::interval(NOTIFICATION_POLL);
-        loop {
-            interval.tick().await;
-            let persisted = self.0.persisted.lock().await;
-            let no_subscribers = persisted.push_subscriptions.is_empty()
-                && (self.0.fcm.is_none() || persisted.fcm_devices.is_empty())
-                && (self.0.apns.is_none() || persisted.apns_devices.is_empty());
-            drop(persisted);
-            if no_subscribers {
-                prior.clear();
+    async fn notice_inbox(&self, device_id: Uuid) -> Value {
+        let visible = self.0.visible_notice_scopes.lock().await;
+        let persisted = self.0.persisted.lock().await;
+        let now = unix_seconds();
+        let events = persisted
+            .notice_history
+            .iter()
+            .rev()
+            .filter(|notice| !notice.expired(now) && visible.contains(&notice.scope))
+            .collect::<Vec<_>>();
+        json!({
+            "gateway_id": persisted.gateway_id,
+            "push_enabled": self.0.apns.is_some() && persisted.apns_devices.iter().any(|row| row.device_id == device_id),
+            "events": events,
+        })
+    }
+
+    async fn scan_notices(
+        &self,
+        target: &ProbeTarget,
+        previous: &HashMap<ThreadScope, Observation>,
+    ) -> (
+        HashSet<ThreadScope>,
+        HashMap<ThreadScope, Observation>,
+        Vec<Notice>,
+    ) {
+        let mut observed = HashMap::new();
+        let mut visible = HashSet::new();
+        let mut notices = Vec::new();
+        let Some(list) = self
+            .notice_probe(&target.id, "thread.list", json!({}))
+            .await
+        else {
+            // Keep cursors across transport failures. Hide those rows until exposure is verified again.
+            observed.extend(
+                previous
+                    .iter()
+                    .filter(|(scope, _)| scope.target == target.id)
+                    .map(|(scope, row)| (scope.clone(), row.clone())),
+            );
+            return (visible, observed, notices);
+        };
+        let (Some(instance), Some(epoch), Some(threads)) = (
+            list["instance_id"].as_str(),
+            list["epoch"].as_str(),
+            list["threads"].as_array(),
+        ) else {
+            observed.extend(
+                previous
+                    .iter()
+                    .filter(|(scope, _)| scope.target == target.id)
+                    .map(|(scope, row)| (scope.clone(), row.clone())),
+            );
+            return (visible, observed, notices);
+        };
+        for thread in threads {
+            let Some(id) = thread["thread_id"].as_str() else {
                 continue;
+            };
+            let scope = ThreadScope {
+                target: target.id.clone(),
+                instance: instance.to_owned(),
+                epoch: epoch.to_owned(),
+                thread: id.to_owned(),
+            };
+            visible.insert(scope.clone());
+            let old = previous.get(&scope);
+            if let Some((observation, events)) = self.observe_notices(&scope, thread, old).await {
+                notices.extend(notices::changes(
+                    &scope,
+                    old,
+                    &observation,
+                    &events,
+                    unix_seconds(),
+                ));
+                observed.insert(scope, observation);
+            } else if let Some(old) = old {
+                observed.insert(scope, old.clone());
             }
-            let mut current = prior.clone();
-            for target in &self.0.targets {
-                let request = json!({
-                    "version": 1,
-                    "request_id": Uuid::new_v4().to_string(),
-                    "method": "thread.list",
-                    "params": {},
-                });
-                let Ok(response) = self.probe(Some(&target.id), &request).await else {
+        }
+        (visible, observed, notices)
+    }
+
+    async fn notice_probe(&self, target: &str, method: &str, params: Value) -> Option<Value> {
+        let request =
+            json!({"version": 1, "method": method, "params": params, "request_id": Uuid::new_v4()});
+        tokio::time::timeout(Duration::from_secs(2), self.probe(Some(target), &request))
+            .await
+            .ok()?
+            .ok()?
+            .get("result")
+            .cloned()
+    }
+
+    async fn observe_notices(
+        &self,
+        scope: &ThreadScope,
+        thread: &Value,
+        previous: Option<&Observation>,
+    ) -> Option<(Observation, Vec<Value>)> {
+        let mut observation = Observation {
+            status: thread["status"].as_str()?.to_owned(),
+            had_error: thread["had_error"].as_bool().unwrap_or(false),
+            sequence: thread["last_sequence"].as_u64()?,
+            ..Observation::default()
+        };
+        let params =
+            json!({"instance_id": scope.instance, "epoch": scope.epoch, "thread_id": scope.thread});
+        let matches_scope = |value: &Value| {
+            value["instance_id"] == scope.instance
+                && value["epoch"] == scope.epoch
+                && value["thread_id"] == scope.thread
+        };
+        if thread["approval_count"].as_u64() != Some(0) {
+            let mut bounded = params.clone();
+            bounded["tail_entry_count"] = json!(1);
+            let result = self
+                .notice_probe(&scope.target, "thread.snapshot", bounded)
+                .await?;
+            if !matches_scope(&result) || !result["pending_approvals"].is_array() {
+                return None;
+            }
+            observation.approvals = notices::pending_approval_keys(&result);
+        }
+        if thread["input_count"].as_u64() != Some(0) {
+            let result = self
+                .notice_probe(&scope.target, "thread.elicitations", params.clone())
+                .await?;
+            // Older probes validate the request scope but only echo the thread ID.
+            if result["thread_id"] != scope.thread {
+                return None;
+            }
+            observation.inputs = result["elicitations"]
+                .as_array()?
+                .iter()
+                .filter(|row| row["status"] == "pending")
+                .filter_map(|row| row["elicitation_id"].as_str().map(str::to_owned))
+                .collect();
+        }
+        let mut events = Vec::new();
+        let after = previous.map(|row| row.sequence).or_else(|| {
+            // A short turn can finish before its first listing. Only replay recent native
+            // activity on initial discovery, and still deduplicate by its native sequence.
+            thread["last_activity_ms"]
+                .as_u64()
+                .filter(|last| (unix_seconds() * 1000).saturating_sub(*last) <= 15_000)
+                .map(|_| 0)
+        });
+        if let Some(after) = after.filter(|sequence| *sequence < observation.sequence) {
+            let mut cursor = params;
+            cursor["after_sequence"] = json!(after);
+            let request = json!({
+                "version": 1, "method": "thread.events", "params": cursor, "request_id": Uuid::new_v4()
+            });
+            let reply = tokio::time::timeout(
+                Duration::from_secs(2),
+                self.probe(Some(&scope.target), &request),
+            )
+            .await
+            .ok()?
+            .ok()?;
+            if let Some(result) = reply.get("result") {
+                if !matches_scope(result) {
+                    return None;
+                }
+                events = result["events"].as_array()?.clone();
+            } else if reply["error"]["code"] != "RESYNC_REQUIRED" {
+                return None;
+            }
+        }
+        Some((observation, events))
+    }
+
+    async fn notification_monitor(&self) {
+        let (sender, mut receiver) = tokio::sync::mpsc::channel::<Notice>(MAX_NOTICES);
+        let gateway = self.clone();
+        tokio::spawn(async move {
+            while let Some(notice) = receiver.recv().await {
+                let now = unix_seconds();
+                if now < notice.created || now - notice.created >= notice.kind.push_lifetime() {
+                    continue;
+                }
+                let scope = &notice.scope;
+                let params = json!({"instance_id":scope.instance, "epoch":scope.epoch});
+                let Some(list) = gateway
+                    .notice_probe(&scope.target, "thread.list", params)
+                    .await
+                else {
                     continue;
                 };
-                let Some(threads) = response["result"]["threads"].as_array() else {
-                    continue;
-                };
-                let (Some(instance), Some(epoch)) = (
-                    response["result"]["instance_id"].as_str(),
-                    response["result"]["epoch"].as_str(),
-                ) else {
-                    continue;
-                };
-                current.retain(|key, _| !key.starts_with(&format!("{}:", target.id)));
-                for thread in threads {
-                    let Some(thread_id) = thread["thread_id"].as_str() else {
-                        continue;
-                    };
-                    let snapshot_request = json!({
-                        "version": 1,
-                        "request_id": Uuid::new_v4().to_string(),
-                        "method": "thread.snapshot",
-                        "params": {"thread_id": thread_id},
-                    });
-                    let key = format!("{}:{instance}:{epoch}:{thread_id}", target.id);
-                    let (approvals, last_sequence, status, had_error) =
-                        match self.probe(Some(&target.id), &snapshot_request).await {
-                            Ok(snapshot) => {
-                                let Some(result) = snapshot.get("result").filter(|result| {
-                                    result["pending_approvals"].is_array()
-                                        && result["instance_id"].as_str() == Some(instance)
-                                        && result["epoch"].as_str() == Some(epoch)
-                                }) else {
-                                    if let Some(previous) = prior.get(&key) {
-                                        current.insert(key, previous.clone());
-                                    }
-                                    continue;
-                                };
-                                (
-                                    pending_approval_keys(result),
-                                    result["last_sequence"].as_u64().unwrap_or(0),
-                                    result["status"].as_str().unwrap_or("Unknown").to_owned(),
-                                    result["had_error"].as_bool().unwrap_or(false),
-                                )
-                            }
-                            Err(_) => {
-                                if let Some(previous) = prior.get(&key) {
-                                    current.insert(key, previous.clone());
-                                }
-                                continue;
-                            }
-                        };
-                    let inputs = self.probe(Some(&target.id), &json!({
-                            "version": 1,
-                            "request_id": Uuid::new_v4().to_string(),
-                            "method": "thread.elicitations",
-                            "params": {"thread_id": thread_id, "instance_id": instance, "epoch": epoch},
-                        })).await.ok()
-                        .and_then(|response| response["result"]["elicitations"].as_array().map(|rows| rows.iter()
-                                .take(128)
-                                .filter(|row| row["status"] == "pending")
-                                .filter_map(|row| row["elicitation_id"].as_str().map(str::to_owned))
-                                .collect::<HashSet<_>>()))
-                        .unwrap_or_else(|| prior.get(&key).map(|previous| previous.inputs.clone()).unwrap_or_default());
-                    let observation = ThreadObservation {
-                        status,
-                        approvals,
-                        inputs,
-                        had_error,
-                        last_sequence,
-                    };
-                    let stop_reason = if let Some(previous) = prior
-                        .get(&key)
-                        .filter(|old| old.last_sequence != last_sequence)
-                    {
-                        let events_request = json!({
-                            "version": 1,
-                            "request_id": Uuid::new_v4().to_string(),
-                            "method": "thread.events",
-                            "params": {"thread_id": thread_id, "after_sequence": previous.last_sequence, "instance_id":instance, "epoch":epoch},
-                        });
-                        self.probe(Some(&target.id), &events_request)
-                            .await
-                            .ok()
-                            .filter(|events| {
-                                events["result"]["instance_id"].as_str() == Some(instance)
-                                    && events["result"]["epoch"].as_str() == Some(epoch)
-                            })
-                            .and_then(|events| {
-                                latest_stop_reason(&events["result"]["events"], last_sequence)
-                                    .map(str::to_owned)
-                            })
-                    } else {
-                        None
-                    };
-                    let initial = ThreadObservation::default();
-                    if let Some(body) = thread_notification(
-                        prior.get(&key).unwrap_or(&initial),
-                        &observation,
-                        stop_reason.as_deref(),
-                    ) {
-                        self.notify_all(body, &target.id, thread_id).await;
-                    }
-                    current.insert(key, observation);
+                if list["instance_id"] == scope.instance
+                    && list["epoch"] == scope.epoch
+                    && list["threads"].as_array().is_some_and(|threads| {
+                        threads
+                            .iter()
+                            .any(|thread| thread["thread_id"] == scope.thread)
+                    })
+                {
+                    gateway.notify_all(&notice).await;
                 }
             }
-            prior = current;
+        });
+        let mut previous = HashMap::new();
+        let mut interval = tokio::time::interval(NOTIFICATION_POLL);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            interval.tick().await;
+            if self.0.persisted.lock().await.devices.is_empty() {
+                previous.clear();
+                self.0.visible_notice_scopes.lock().await.clear();
+                continue;
+            }
+            let mut scans = stream::iter(self.0.targets.clone())
+                .map(|target| {
+                    let previous = &previous;
+                    async move { self.scan_notices(&target, previous).await }
+                })
+                .buffer_unordered(4);
+            let mut visible = HashSet::new();
+            let mut next = HashMap::new();
+            let mut notices = Vec::new();
+            while let Some((scopes, observations, batch)) = scans.next().await {
+                visible.extend(scopes);
+                next.extend(observations);
+                notices.extend(batch);
+            }
+            drop(scans);
+            *self.0.visible_notice_scopes.lock().await = visible;
+            match self.record_notices(notices).await {
+                Ok(recorded) => {
+                    previous = next;
+                    for notice in recorded {
+                        // The inbox retains notices when the push queue is full or delivery fails.
+                        if sender.try_send(notice).is_err() {
+                            eprintln!("ZedLink push queue full; saved alert in inbox");
+                            break;
+                        }
+                    }
+                }
+                Err(_) => eprintln!("ZedLink could not save the notification inbox"),
+            }
         }
+    }
+
+    async fn record_notices(&self, notices: Vec<Notice>) -> Result<Vec<Notice>> {
+        let mut persisted = self.0.persisted.lock().await;
+        let mut ids = persisted
+            .notice_history
+            .iter()
+            .map(|notice| notice.id.clone())
+            .collect::<HashSet<_>>();
+        let new = notices
+            .into_iter()
+            .filter(|notice| ids.insert(notice.id.clone()))
+            .collect::<Vec<_>>();
+        let now = unix_seconds();
+        let prune = persisted
+            .notice_history
+            .first()
+            .is_some_and(|notice| notice.expired(now));
+        if new.is_empty() && !prune {
+            return Ok(vec![]);
+        }
+        let mut next = persisted.clone();
+        next.notice_history.retain(|notice| !notice.expired(now));
+        next.notice_history.extend(new.iter().cloned());
+        if next.notice_history.len() > MAX_NOTICES {
+            next.notice_history
+                .drain(..next.notice_history.len() - MAX_NOTICES);
+        }
+        save(&self.0.directory, &next)?;
+        let has_delivery = !next.push_subscriptions.is_empty()
+            || (self.0.apns.is_some() && !next.apns_devices.is_empty())
+            || (self.0.fcm.is_some() && !next.fcm_devices.is_empty());
+        *persisted = next;
+        Ok(if has_delivery { new } else { vec![] })
     }
 }
 
@@ -1999,7 +2113,6 @@ async fn apns_test(State(state): State<Gateway>, headers: HeaderMap) -> impl Int
             "Native push is ready for this device.",
             &gateway_id,
             None,
-            None,
         )
         .await
     {
@@ -2020,6 +2133,7 @@ fn viewer_method(method: &str) -> bool {
         method,
         "instance.list"
             | "instance.info"
+            | "notifications.inbox"
             | "session.resume"
             | "thread.list"
             | "thread.snapshot"
@@ -2089,6 +2203,7 @@ async fn rpc(State(state): State<Gateway>, headers: HeaderMap, body: Bytes) -> i
     if !matches!(
         method.as_str(),
         "instance.list"
+            | "notifications.inbox"
             | "session.resume"
             | "diagram.render"
             | "instance.info"
@@ -2250,6 +2365,13 @@ async fn rpc(State(state): State<Gateway>, headers: HeaderMap, body: Bytes) -> i
         return (
             StatusCode::OK,
             Json(json!({"version":1,"request_id":original_request_id,"result":result})),
+        );
+    }
+    if method == "notifications.inbox" {
+        let result = state.notice_inbox(device_id).await;
+        return (
+            StatusCode::OK,
+            Json(json!({"version": 1, "request_id": original_request_id, "result": result})),
         );
     }
     if method == "session.resume" {
@@ -2718,9 +2840,11 @@ mod tests {
             team_id: "ABCDEFGHIJ".into(),
             key_id: "KLMNOPQRST".into(),
             key_pem: ES256KeyPair::generate().to_pem()?,
+            cached_token: std::sync::Mutex::new(None),
             client: HttpClient::new()?,
         };
         let signed = provider.provider_token()?;
+        assert_eq!(signed, provider.provider_token()?);
         let parts = signed.split('.').collect::<Vec<_>>();
         assert_eq!(parts.len(), 3);
         let header: Value = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(parts[0])?)?;
@@ -2731,6 +2855,32 @@ mod tests {
         assert!(claims["iat"].is_number());
         assert!(claims.get("exp").is_none());
         Ok(())
+    }
+
+    #[test]
+    fn apns_events_route_by_epoch_and_expire_without_content() {
+        let notice = Notice {
+            id: "c".repeat(64),
+            scope: ThreadScope {
+                target: "second".into(),
+                instance: "instance".into(),
+                epoch: "epoch".into(),
+                thread: "thread".into(),
+            },
+            kind: NoticeKind::Approval,
+            created: 100,
+        };
+        let (payload, expiration, collapse) =
+            apns_payload(notice.kind.body(), "gateway", Some(&notice));
+        assert_eq!(expiration, 400);
+        assert_eq!(collapse, Some(notice.id.as_str()));
+        assert_eq!(payload["epoch"], "epoch");
+        assert_eq!(payload["target"], "second");
+        assert_eq!(payload["created"], "100");
+        assert_eq!(payload["event"], notice.id);
+        assert_eq!(payload["aps"]["category"], "ZEDLINK_REVIEW");
+        assert!(payload.get("approval").is_none() && payload.get("arguments").is_none());
+        assert_eq!(apns_payload("test", "gateway", None).0["type"], "push_test");
     }
 
     #[test]
@@ -2745,108 +2895,5 @@ mod tests {
         assert!(state.vapid_private_key.is_empty());
         assert!(state.push_subscriptions.is_empty());
         assert!(state.apns_devices.is_empty());
-    }
-
-    #[test]
-    fn detects_replaced_and_child_approvals_without_count_changes() {
-        let before = json!({"epoch":"a", "pending_approvals":[{"approval_id":"old","turn_id":1}]});
-        let after = json!({"epoch":"a", "subagents":[{"session_id":"child","pending_approvals":[{"approval_id":"new","turn_id":2}]}]});
-        let previous = ThreadObservation {
-            approvals: pending_approval_keys(&before),
-            ..Default::default()
-        };
-        let current = ThreadObservation {
-            approvals: pending_approval_keys(&after),
-            ..Default::default()
-        };
-        assert_eq!(previous.approvals.len(), current.approvals.len());
-        assert_eq!(
-            thread_notification(&previous, &current, None),
-            Some("A Zed Agent session needs your approval.")
-        );
-        assert_eq!(thread_notification(&current, &current, None), None);
-        assert_eq!(
-            thread_notification(&ThreadObservation::default(), &current, None),
-            Some("A Zed Agent session needs your approval.")
-        );
-    }
-
-    #[test]
-    fn chooses_failure_notification_before_generic_completion() {
-        let generating = ThreadObservation {
-            status: "Generating".into(),
-            approvals: HashSet::new(),
-            inputs: HashSet::new(),
-            had_error: false,
-            last_sequence: 1,
-        };
-        let failed = ThreadObservation {
-            status: "Idle".into(),
-            approvals: HashSet::new(),
-            inputs: HashSet::new(),
-            had_error: true,
-            last_sequence: 2,
-        };
-        assert_eq!(
-            thread_notification(&generating, &failed, Some("error")),
-            Some("A Zed Agent session stopped with an error.")
-        );
-        assert_eq!(thread_notification(&failed, &failed, None), None);
-    }
-
-    #[test]
-    fn distinguishes_native_completion_cancellation_and_unknown_stop() {
-        let running = ThreadObservation {
-            status: "Generating".into(),
-            last_sequence: 4,
-            ..Default::default()
-        };
-        let idle = ThreadObservation {
-            status: "Idle".into(),
-            last_sequence: 5,
-            ..Default::default()
-        };
-        assert_eq!(
-            thread_notification(&running, &idle, Some("completed")),
-            Some("A Zed Agent session completed.")
-        );
-        assert_eq!(
-            thread_notification(&running, &idle, Some("cancelled")),
-            Some("A Zed Agent session was cancelled.")
-        );
-        assert_eq!(
-            thread_notification(&running, &idle, Some("max_turn_requests")),
-            Some("A Zed Agent session reached its turn request limit.")
-        );
-        assert_eq!(
-            thread_notification(&running, &idle, None),
-            Some("A Zed Agent session stopped. Open it to review the result.")
-        );
-        assert_eq!(thread_notification(&idle, &idle, None), None);
-    }
-
-    #[test]
-    fn detects_new_input_without_repeating_existing_request() {
-        let waiting = ThreadObservation {
-            inputs: HashSet::from(["request-a".into()]),
-            ..Default::default()
-        };
-        assert_eq!(
-            thread_notification(&ThreadObservation::default(), &waiting, None),
-            Some("A Zed Agent session needs your input.")
-        );
-        assert_eq!(thread_notification(&waiting, &waiting, None), None);
-    }
-
-    #[test]
-    fn stop_reason_is_bounded_by_authoritative_snapshot_sequence() {
-        let events = json!([
-            {"sequence": 4, "kind": "turn.stopped", "stop_reason": "completed"},
-            {"sequence": 5, "kind": "status.changed"},
-            {"sequence": 6, "kind": "turn.stopped", "stop_reason": "cancelled"},
-        ]);
-        assert_eq!(latest_stop_reason(&events, 5), Some("completed"));
-        assert_eq!(latest_stop_reason(&events, 6), Some("cancelled"));
-        assert_eq!(latest_stop_reason(&events, 3), None);
     }
 }
