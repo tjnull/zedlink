@@ -6846,7 +6846,7 @@ index 62865a2a2a..3d3c1bbb26 100644
 +task.workspace = true
  telemetry.workspace = true
 diff --git a/crates/settings_ui/src/page_data.rs b/crates/settings_ui/src/page_data.rs
-index 82bdbbec38..478084574a 100644
+index 82bdbbec38..21b7e50c6b 100644
 --- a/crates/settings_ui/src/page_data.rs
 +++ b/crates/settings_ui/src/page_data.rs
 @@ -1,11 +1,20 @@
@@ -6874,7 +6874,7 @@ index 82bdbbec38..478084574a 100644
 +};
 +use util::ResultExt as _;
 
-@@ -25,2 +34,76 @@ const DEFAULT_STRING: String = String::new();
+@@ -25,2 +34,80 @@ const DEFAULT_STRING: String = String::new();
  const DEFAULT_EMPTY_STRING: Option<&String> = Some(&DEFAULT_STRING);
 +const TAILSCALE_DNS_ADMIN_URL: &str = "https://login.tailscale.com/admin/dns";
 +
@@ -6917,6 +6917,10 @@ index 82bdbbec38..478084574a 100644
 +#[derive(Clone, Deserialize)]
 +struct ZedLinkGatewayProcessStatus {
 +    online: bool,
++    #[serde(default)]
++    admin_state: String,
++    #[serde(default)]
++    https_state: String,
 +    built: bool,
 +    paired_devices: usize,
 +}
@@ -6951,11 +6955,11 @@ index 82bdbbec38..478084574a 100644
 +    }
 +}
 
-@@ -79,2 +162,3 @@ pub(crate) fn settings_data(cx: &App) -> Vec<SettingsPage> {
+@@ -79,2 +166,3 @@ pub(crate) fn settings_data(cx: &App) -> Vec<SettingsPage> {
          ai_page(cx),
 +        zedlink_page(),
          network_page(),
-@@ -84,2 +168,1753 @@ pub(crate) fn settings_data(cx: &App) -> Vec<SettingsPage> {
+@@ -84,2 +172,1838 @@ pub(crate) fn settings_data(cx: &App) -> Vec<SettingsPage> {
 
 +fn run_zedlink_in_terminal(
 +    action: &'static str,
@@ -7206,22 +7210,10 @@ index 82bdbbec38..478084574a 100644
 +                            .chars()
 +                            .take(600)
 +                            .collect::<String>();
-+                        let mut dashboard = zedlink_gateway_dashboard_state();
-+                        dashboard.loading = false;
-+                        dashboard.operation = None;
-+                        dashboard.message = Some((false, detail));
-+                        drop(dashboard);
-+                        settings_window.update(cx, |_, cx| cx.notify()).log_err();
-+                        return anyhow::Ok(());
++                        action_message = Some((false, detail));
 +                    }
 +                    Err(error) => {
-+                        let mut dashboard = zedlink_gateway_dashboard_state();
-+                        dashboard.loading = false;
-+                        dashboard.operation = None;
-+                        dashboard.message = Some((false, error.to_string()));
-+                        drop(dashboard);
-+                        settings_window.update(cx, |_, cx| cx.notify()).log_err();
-+                        return anyhow::Ok(());
++                        action_message = Some((false, error.to_string()));
 +                    }
 +                }
 +            }
@@ -7303,22 +7295,46 @@ index 82bdbbec38..478084574a 100644
 +    window: &mut Window,
 +    cx: &mut Context<crate::SettingsWindow>,
 +) -> AnyElement {
++    // The page can remain idle while a different editor starts or stops the shared gateway.
++    // Only the rendered page retains the timer's weakly referenced entity.
++    let opened = window.use_state(cx, |_, cx| {
++        cx.spawn(async move |page, cx| {
++            loop {
++                cx.background_executor()
++                    .timer(std::time::Duration::from_secs(5))
++                    .await;
++                if page.update(cx, |_, cx| cx.notify()).is_err() {
++                    break;
++                }
++            }
++        })
++        .detach();
++        std::time::Instant::now()
++    });
 +    let should_load = {
 +        let dashboard = zedlink_gateway_dashboard_state();
 +        !dashboard.loading
 +            && dashboard
 +                .checked_at
-+                .is_none_or(|last| last.elapsed().as_secs() >= 15)
++                .is_none_or(|last| last < *opened.read(cx) || last.elapsed().as_secs() >= 8)
 +    };
 +    if should_load {
 +        update_zedlink_gateway_dashboard(None, window, cx);
 +    }
 +    let dashboard = zedlink_gateway_dashboard_state().clone();
-+    let gateway_online = dashboard
++    let gateway = dashboard
 +        .status
 +        .as_ref()
 +        .and_then(|status| status.as_ref().ok())
-+        .is_some_and(|status| status.gateway.online);
++        .filter(|status| status.configured)
++        .map(|status| &status.gateway);
++    let can_start = gateway.is_some_and(|gateway| {
++        gateway.built
++            && !gateway.online
++            && gateway.admin_state == "unavailable"
++            && gateway.https_state != "unverified"
++    });
++    let can_manage = gateway.is_some_and(|gateway| gateway.built && gateway.online);
 +
 +    let controls = h_flex()
 +        .flex_wrap()
@@ -7336,7 +7352,7 @@ index 82bdbbec38..478084574a 100644
 +            Button::new("zedlink-gateway-start", "Start")
 +                .style(ButtonStyle::Filled)
 +                .size(ButtonSize::Medium)
-+                .disabled(dashboard.loading || gateway_online)
++                .disabled(dashboard.loading || !can_start)
 +                .on_click(cx.listener(|_, _, window, cx| {
 +                    update_zedlink_gateway_dashboard(Some("start-gateway-detached"), window, cx)
 +                })),
@@ -7345,7 +7361,7 @@ index 82bdbbec38..478084574a 100644
 +            Button::new("zedlink-gateway-restart", "Restart")
 +                .style(ButtonStyle::Outlined)
 +                .size(ButtonSize::Medium)
-+                .disabled(dashboard.loading || !gateway_online)
++                .disabled(dashboard.loading || !can_manage)
 +                .on_click(cx.listener(|_, _, window, cx| {
 +                    update_zedlink_gateway_dashboard(Some("restart-gateway-detached"), window, cx)
 +                })),
@@ -7354,7 +7370,7 @@ index 82bdbbec38..478084574a 100644
 +            Button::new("zedlink-gateway-stop", "Stop")
 +                .style(ButtonStyle::Tinted(TintColor::Error))
 +                .size(ButtonSize::Medium)
-+                .disabled(dashboard.loading || !gateway_online)
++                .disabled(dashboard.loading || !can_manage)
 +                .on_click(cx.listener(|_, _, window, cx| {
 +                    update_zedlink_gateway_dashboard(Some("stop-gateway"), window, cx)
 +                })),
@@ -7387,7 +7403,7 @@ index 82bdbbec38..478084574a 100644
 +        )
 +        .child(controls);
 +
-+    if dashboard.loading {
++    if dashboard.loading && (dashboard.operation.is_some() || dashboard.status.is_none()) {
 +        let operation = dashboard.operation.unwrap_or("refresh");
 +        content = content.child(
 +            Label::new(format!("{}…", operation.replace('-', " ")))
@@ -7433,12 +7449,81 @@ index 82bdbbec38..478084574a 100644
 +                }
 +            }
 +            let online = status.targets.iter().filter(|target| target.online).count();
++            let (local_label, local_color) = if status.gateway.online {
++                ("Gateway running", Color::Success)
++            } else if status.gateway.admin_state == "unavailable" {
++                ("Local gateway unavailable", Color::Warning)
++            } else {
++                ("Local gateway status unknown", Color::Warning)
++            };
++            let (route_label, route_color) = match status.gateway.https_state.as_str() {
++                "verified" => ("HTTPS verified", Color::Success),
++                "unverified" => (
++                    "HTTPS responding · local identity unavailable",
++                    Color::Warning,
++                ),
++                "mismatch" => ("HTTPS identity mismatch", Color::Error),
++                "tls_error" => ("HTTPS certificate check failed", Color::Error),
++                "unreachable" => ("HTTPS unreachable from this computer", Color::Warning),
++                "invalid" => ("Invalid gateway response", Color::Warning),
++                _ => ("HTTPS unchecked", Color::Muted),
++            };
++            content = content.child(
++                h_flex()
++                    .flex_wrap()
++                    .gap_3()
++                    .child(Label::new(local_label).color(local_color))
++                    .child(Label::new(route_label).color(route_color))
++                    .child(
++                        Label::new("Auto-refresh on")
++                            .size(LabelSize::Small)
++                            .color(Color::Muted),
++                    ),
++            );
++            let hint = match status.gateway.https_state.as_str() {
++                "unverified" => Some(
++                    "The primary route responds. Check the private state directory and local admin socket before starting another gateway.",
++                ),
++                "mismatch" => Some(
++                    "The primary route points to a different gateway. Check Connection Providers before pairing.",
++                ),
++                "tls_error" => Some(
++                    "Check the host name, certificate and trust settings for the primary route.",
++                ),
++                "unreachable" if status.gateway.online => {
++                    Some("Check the primary route and VPN. The local gateway is responding.")
++                }
++                _ if status.gateway.admin_state == "unknown" => Some(
++                    "The local status check failed. Run Diagnostics and check access to the private state directory.",
++                ),
++                _ => None,
++            };
++            if let Some(hint) = hint {
++                content = content.child(
++                    Label::new(hint)
++                        .size(LabelSize::Small)
++                        .color(Color::Warning),
++                );
++            }
 +            content = content.child(Label::new(format!(
-+                "Gateway {}  ·  {}/{} bridges online  ·  {} shared  ·  {} running  ·  {} need attention",
-+                if gateway_online { "running" } else { "stopped" }, online, status.targets.len(),
-+                status.targets.iter().filter_map(|target| target.shared).sum::<usize>(),
-+                status.targets.iter().filter_map(|target| target.running).sum::<usize>(),
-+                status.targets.iter().filter_map(|target| target.attention).sum::<usize>(),
++                "{}/{} bridges online  ·  {} shared  ·  {} running  ·  {} need attention",
++                online,
++                status.targets.len(),
++                status
++                    .targets
++                    .iter()
++                    .filter_map(|target| target.shared)
++                    .sum::<usize>(),
++                status
++                    .targets
++                    .iter()
++                    .filter_map(|target| target.running)
++                    .sum::<usize>(),
++                status
++                    .targets
++                    .iter()
++                    .filter_map(|target| target.attention)
++                    .sum::<usize>(),
 +            )));
 +            if status.projects_pending {
 +                content = content.child(
@@ -7584,18 +7669,18 @@ index 82bdbbec38..478084574a 100644
 +            content = content
 +                .child(Divider::horizontal().my_3())
 +                .child(zedlink_status_row(
-+                    "Gateway",
++                    "Local gateway controls",
 +                    if status.gateway.built {
-+                        "Gateway binary is built"
++                        "Uses the private admin socket on this computer"
 +                    } else {
-+                        "Gateway binary is missing"
++                        "Build the gateway to restore management commands"
 +                    },
-+                    if status.gateway.online {
-+                        "RUNNING"
++                    if can_manage {
++                        "AVAILABLE"
 +                    } else {
-+                        "STOPPED"
++                        "UNAVAILABLE"
 +                    },
-+                    Some(status.gateway.online),
++                    can_manage.then_some(true),
 +                ))
 +                .child(zedlink_status_row(
 +                    "Active connection",
@@ -7615,7 +7700,11 @@ index 82bdbbec38..478084574a 100644
 +                .child(zedlink_status_row(
 +                    "Paired devices",
 +                    "Browsers and installed apps authorized by this gateway",
-+                    status.gateway.paired_devices.to_string(),
++                    if status.gateway.online {
++                        status.gateway.paired_devices.to_string()
++                    } else {
++                        "Unknown".to_string()
++                    },
 +                    None,
 +                ))
 +                .child(zedlink_status_row(

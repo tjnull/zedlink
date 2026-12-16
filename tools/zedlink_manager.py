@@ -853,10 +853,10 @@ def select_connection_from_settings(data: dict, settings: dict) -> dict:
     return validate(updated)
 
 
-def launch_gateway_detached(action: str) -> None:
+def launch_gateway_detached(action: str) -> subprocess.Popen:
     if action not in ("start-gateway", "restart-gateway"):
         raise ValueError(f"unsupported detached gateway action: {action}")
-    subprocess.Popen(
+    return subprocess.Popen(
         [sys.executable, str(Path(__file__).resolve()), action],
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
@@ -1702,17 +1702,18 @@ def check_selected_connection(data: dict, settings: dict) -> str:
 
 
 def stop_gateway(state: Path) -> bool:
-    try:
-        result = admin(state, "shutdown")
-    except (OSError, subprocess.CalledProcessError, ValueError):
+    status, _, _ = local_gateway_status(state)
+    if status == "unavailable":
         return False
+    if status != "online":
+        raise ValueError("Local gateway status unknown. Check the admin socket before stopping.")
+    result = admin(state, "shutdown")
     if result.get("stopping") is not True:
         raise ValueError("gateway rejected the shutdown request")
-    for _ in range(50):
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
         time.sleep(0.1)
-        try:
-            admin(state, "devices")
-        except (OSError, subprocess.CalledProcessError, ValueError):
+        if local_gateway_status(state)[0] == "unavailable":
             return True
     raise ValueError("gateway did not stop within five seconds")
 
@@ -1725,7 +1726,10 @@ def admin(state: Path, action: str, identifier: str | None = None, access: str |
         command.append(identifier)
     if access:
         command.append(access)
-    return json.loads(subprocess.check_output(command, text=True, stderr=subprocess.DEVNULL))
+    try:
+        return json.loads(subprocess.check_output(command, text=True, stderr=subprocess.DEVNULL, timeout=8))
+    except subprocess.TimeoutExpired as error:
+        raise ValueError("Gateway management request timed out. Refresh status before retrying.") from error
 
 
 def paired_devices(state: Path) -> dict:
@@ -1838,6 +1842,81 @@ def repair(data: dict) -> None:
     print("Restart patched Zed once if it was open so the updated bridge settings take effect.")
 
 
+def local_gateway_status(state: Path) -> tuple[str, str | None, int]:
+    """Read the gateway's existing devices response without requiring a matching CLI build."""
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as stream:
+            stream.settimeout(2)
+            try:
+                stream.connect(str(state / "gateway/admin.sock"))
+            except (FileNotFoundError, ConnectionRefusedError):
+                return "unavailable", None, 0
+            stream.sendall(b'{"method":"devices"}\n')
+            with stream.makefile("rb") as reader:
+                line = reader.readline(1024 * 1024)
+            if not line.endswith(b"\n"):
+                raise ValueError("Incomplete status")
+            payload = json.loads(line)
+            if not isinstance(payload, dict) or not isinstance(payload.get("devices"), list):
+                raise ValueError("Invalid status")
+            identifier = str(uuid.UUID(str(payload.get("gateway_id"))))
+            return "online", identifier, len(payload["devices"])
+    except (OSError, ValueError):
+        # A timeout, permission error or malformed reply is not evidence of a stopped process.
+        return "unknown", None, 0
+
+
+def primary_https_status(route: dict, expected: str | None) -> str:
+    if not route["enabled"]:
+        return "unchecked"
+    try:
+        result = subprocess.run(
+            ["curl", "-q", "--silent", "--fail", "--proto", "=https", "--max-time", "3",
+             "--max-filesize", "65536", f"{route['url']}/v1/gateway"],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=4)
+    except subprocess.TimeoutExpired:
+        return "unreachable"
+    except OSError:
+        return "unchecked"
+    if result.returncode in (51, 60, 77, 83, 90, 91):
+        return "tls_error"
+    if result.returncode:
+        return "unreachable"
+    try:
+        response = json.loads(result.stdout)
+        if not isinstance(response, dict):
+            return "invalid"
+        identity = str(uuid.UUID(str(response.get("gateway_id"))))
+    except ValueError:
+        return "invalid"
+    if expected is None:
+        return "unverified"
+    return "verified" if identity == expected else "mismatch"
+
+
+def request_gateway_start(state: Path, action: str) -> None:
+    # An old listener may still be responding while a detached restart is in flight.
+    path = state / "gateway/admin.sock"
+    try:
+        previous = path.stat().st_ctime_ns if action == "restart-gateway" else None
+    except FileNotFoundError:
+        previous = None
+    process = launch_gateway_detached(action)
+    deadline = time.monotonic() + 8
+    while time.monotonic() < deadline:
+        time.sleep(0.15)
+        if process.poll() not in (None, 0):
+            raise ValueError("Gateway launch failed. Run Diagnostics and check the configured listener.")
+        try:
+            if previous is not None and path.stat().st_ctime_ns == previous:
+                continue
+        except FileNotFoundError:
+            continue
+        if local_gateway_status(state)[0] == "online":
+            return
+    raise ValueError("Gateway launch was requested but readiness is unconfirmed. Refresh before retrying.")
+
+
 def gateway_status(data: dict) -> dict:
     state = Path(data["state_dir"])
 
@@ -1871,22 +1950,16 @@ def gateway_status(data: dict) -> dict:
             "attention": attention,
         }
 
-    with ThreadPoolExecutor(max_workers=4) as pool:
+    admin_state, gateway_id, paired_devices = local_gateway_status(state)
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        route_check = pool.submit(primary_https_status, primary_route(data), gateway_id)
         targets = list(pool.map(inspect_target, data["targets"]))
+        https_state = route_check.result()
     try:
         loaded = json.loads((state / "gateway/targets.json").read_text(encoding="utf-8"))
         projects_pending = loaded != {"version": 1, "targets": data["targets"]}
     except (OSError, ValueError):
         projects_pending = True
-
-    paired_devices = 0
-    gateway_online = False
-    try:
-        devices = admin(state, "devices")["devices"]
-        paired_devices = len(devices)
-        gateway_online = True
-    except (OSError, subprocess.CalledProcessError, ValueError, KeyError):
-        pass
 
     routes = []
     for route in data["routes"]:
@@ -1908,7 +1981,9 @@ def gateway_status(data: dict) -> dict:
         "targets": targets,
         "routes": routes,
         "gateway": {
-            "online": gateway_online,
+            "online": admin_state == "online",
+            "admin_state": admin_state,
+            "https_state": https_state,
             "built": GATEWAY.is_file(),
             "paired_devices": paired_devices,
         },
@@ -2053,7 +2128,8 @@ def main() -> None:
             if status["gateway"]["online"]:
                 print(f"Gateway admin: online; paired devices: {status['gateway']['paired_devices']}")
             else:
-                print("Gateway admin: offline")
+                print(f"Gateway admin: {status['gateway']['admin_state']}")
+            print(f"Primary HTTPS route: {status['gateway']['https_state']}")
         elif args.action == "status-json":
             print(json.dumps(gateway_status(data)))
         elif args.action == "install-launcher":
@@ -2097,26 +2173,26 @@ def main() -> None:
                 private_directory(directory)
             if args.action == "restart-gateway" and stop_gateway(state):
                 print("Stopped the existing ZedLink gateway.")
-            try:
-                existing = admin(state, "devices")
-                print(f"ZedLink gateway is already running with {len(existing['devices'])} paired devices.")
-                print("Stop its existing Zed task before restarting it to apply route changes.")
+            status, _, paired = local_gateway_status(state)
+            if status == "online":
+                print(f"ZedLink gateway is already running with {paired} paired devices.")
+                print("Restart the gateway to apply route changes.")
                 return
-            except (OSError, subprocess.CalledProcessError, ValueError, KeyError):
-                pass
+            if status == "unknown":
+                raise ValueError("Local gateway status unknown. Check the admin socket before starting.")
             listener_file = write_listener_file(data)
             target_file = write_target_file(data)
             os.execv(str(GATEWAY), [str(GATEWAY), "serve-targets", str(listener_file),
                                     str(target_file), str(state / "gateway")])
         elif args.action in ("start-gateway-detached", "restart-gateway-detached"):
             foreground_action = args.action.removesuffix("-detached")
-            launch_gateway_detached(foreground_action)
-            print(f"ZedLink gateway {foreground_action.removesuffix('-gateway')} requested.")
+            request_gateway_start(state, foreground_action)
+            print("The local ZedLink gateway is responding.")
         elif args.action == "stop-gateway":
             if stop_gateway(state):
                 print("ZedLink gateway stopped.")
             else:
-                print("ZedLink gateway is not running.")
+                print("Local gateway control socket is unavailable. Check the primary HTTPS route.")
         elif args.action in ("pair", "pair-browser", "pair-terminal"):
             route = choose_route(data) if args.action == "pair-terminal" else primary_route(data)
             command = [sys.executable, str(ROOT / "tools/pair_phone.py"), route["url"],

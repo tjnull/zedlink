@@ -217,7 +217,7 @@ def main() -> None:
                 assert registered["project_root"] == data["project_root"]
                 assert registered["targets"][:2] == saved_targets["targets"]
                 assert registered["targets"][2]["id"] != second["id"]
-                with patch.object(manager, "admin", return_value=device_response), patch.object(
+                with patch.object(manager, "local_gateway_status", return_value=("unavailable", None, 0)), patch.object(
                         manager.subprocess, "run", side_effect=OSError("offline")):
                     pending = manager.gateway_status(registered)
                     assert pending["projects_pending"]
@@ -238,7 +238,7 @@ def main() -> None:
         probe_response = SimpleNamespace(returncode=0, stdout=json.dumps({"result": {"threads": [
             {"status": "Idle", "title": "private test title"}, {"status": "Generating", "approval_count": 1}
         ]}}))
-        with patch.object(manager, "admin", return_value=device_response), \
+        with patch.object(manager, "local_gateway_status", return_value=("online", device_id, 1)), \
              patch.object(manager.subprocess, "run", return_value=probe_response):
             status = manager.gateway_status(validated)
         assert status["configured"] is True
@@ -250,7 +250,17 @@ def main() -> None:
         assert status["routes"][0]["primary"] is True
         assert status["gateway"]["online"] is True
         assert status["gateway"]["paired_devices"] == 1
+        assert status["gateway"]["https_state"] == "invalid"
         json.dumps(status)
+
+        with patch.object(manager, "local_gateway_status", return_value=("unknown", None, 0)), \
+             patch.object(manager, "admin", side_effect=AssertionError("unexpected shutdown")):
+            try:
+                manager.stop_gateway(root)
+            except ValueError as error:
+                assert "unknown" in str(error)
+            else:
+                raise AssertionError("unconfirmed socket treated as stopped")
 
         with patch.object(manager, "admin", return_value={"revoked": True}) as request:
             manager.revoke_device(Path(data["state_dir"]), device_id)
@@ -289,7 +299,8 @@ def main() -> None:
 
         settings_source = (manager.ROOT / "zed-source/crates/settings_ui/src/page_data.rs").read_text()
         for control in ("Projects and Windows", "Register project", "Default Project Root",
-                        "remove-project", "bridges online", "Active connection",
+                        "remove-project", "bridges online", "Active connection", "HTTPS verified",
+                        "Local gateway status unknown", "Auto-refresh on",
                         "Run Diagnostics", "Paired Devices", "Pair New Device",
                         "Show Terminal QR", "Open Browser QR",
                         "View or Revoke Paired Devices", "Tailscale HTTPS",

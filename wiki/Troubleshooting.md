@@ -62,6 +62,21 @@ Record the local time, exit status, whether the same existing conversation or a 
 
 For an isolated native Agent check, run `env -u WAYLAND_DISPLAY xvfb-run -a python3 tools/test_native_agent_smoke.py` on Linux with a virtual display. It creates and removes a disposable project/profile and uses a deterministic loopback model. A pass proves the bridge's native send, replay, cancellation, and approval paths on that build; it cannot reproduce a failure specific to a saved conversation, production model, or desktop session.
 
+## Zed and the phone disagree about gateway status
+
+Open **Settings → ZedLink → Projects and Windows**. The page refreshes while open. Use **Refresh** for an immediate check after a change in another window.
+
+| What you see | What to check |
+| --- | --- |
+| **Gateway running** and **HTTPS verified** | The local gateway responded and the primary HTTPS route returned the same gateway identity. Check each project's shared count. A phone still needs its own VPN route and pairing. |
+| **Gateway running** and an HTTPS error | The local controls work. Check the primary connection profile, DNS, VPN and certificate on the workstation. A phone using a different route may still connect. |
+| **HTTPS responding · local identity unavailable** | Check the private state directory and local admin socket. Avoid starting another gateway until the identity is confirmed. |
+| **Local gateway status unknown** | A status request failed or timed out. Run Diagnostics before restarting. |
+| **HTTPS identity mismatch** | The primary URL reaches a different gateway. Check the profile and endpoint before pairing. |
+| **Offline** beside one project | Open the registered folder in patched Zed. Share the intended conversation once with `/remote-control`. Repeating the command hides it. |
+
+If one window still shows an older dashboard after rebuilding Zed, let active work finish and relaunch that patched editor process. Existing windows keep the executable they started with. A gateway restart does not update the editor.
+
 ## Gateway will not start
 
 Run **ZedLink: Diagnose setup** and check:
