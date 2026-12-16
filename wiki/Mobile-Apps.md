@@ -11,7 +11,7 @@ The [UI assessment below](#ui-assessment-of-zed-mobile) compares ZedLink with an
 | Client | Install path | Current boundary |
 | --- | --- | --- |
 | Browser / PWA | Open the trusted HTTPS origin; optionally add it to the home screen | Most complete and easiest path |
-| iOS | Build and sign locally with macOS and Xcode | Source available; wider simulator and physical-device coverage pending |
+| iOS | Build and sign locally with macOS and Xcode | [Simulator tests passed](https://github.com/tjnull/zedlink/actions/runs/49683131397) with demo UI fixtures. Physical-device coverage pending. |
 | Android | Build a development APK with JDK 17, Android SDK, and Gradle | Source available; terminal and speech reports still need physical-device validation |
 
 There is no documented stable App Store or Play Store release. Treat native packages as development builds.
@@ -140,7 +140,13 @@ The operating system chooses whether an alert appears on iPhone or Watch. ZedLin
 
 For iOS, sign the app with Push Notifications enabled for `dev.zedlink.app`. Set `ZEDLINK_APNS_KEY_FILE`, `ZEDLINK_APNS_TEAM_ID` and `ZEDLINK_APNS_KEY_ID` in the private gateway environment. Restrict the signing key to the owner. Restart the gateway, register under Notifications, and use the native push test on a physical phone. Verify both development and production separately.
 
-In iOS Sessions, tap the bell to open **Activity inbox**. **Needs attention** shows current requests and failures from available shared workspaces. **Recent alerts** shows events recorded by the gateway for conversations still exposed. The gateway keeps up to 128 records for seven days. Alerts show a generic event description and routing identifiers. A tap opens the shared conversation after checking the gateway, workspace, editor instance, and session. Review permission requests in the app.
+### Review activity across projects
+
+On iOS, choose **Activity** or tap the bell in Sessions. On Android, choose **Activity**. In a browser, open **Overview → Activity inbox**. Search by workspace, agent, session title or event. Open an event to read it or use **Mark all as read**. Events are shared through the paired gateway. Each paired device keeps its own read status and alert preferences.
+
+**Alert preferences** lets you silence a workspace, an agent within a workspace, or a single session. Quiet hours use whole hours in UTC, can cross midnight and are off when both hours match. **Requests and failures only** suppresses routine completions, cancellations and stops. Muted events remain in the inbox. These preferences apply to gateway delivery. Older clients and local device features such as compaction reminders can behave differently. Failed attempts count provider errors for this device since the last gateway startup. A zero count does not confirm delivery.
+
+On iOS, **Needs attention** shows current requests and failures from available shared workspaces. **Recent alerts** shows events recorded by the gateway for conversations still exposed. The gateway keeps up to 128 records for seven days. Alerts show a generic event description and routing identifiers. A tap opens the shared conversation after checking the gateway, workspace, editor instance, and session. Review permission requests in the app.
 
 To check a signed build, pair the iPhone over the intended private route, open one disposable conversation in each of two workspaces, and enable **Settings → Notifications → Enable alerts**. Send **Send native push test**, lock the iPhone, and tap the test alert. Then trigger a turn completion and a permission or input request from the other workspace. Confirm one alert per event and that tapping opens the expected thread. Reconnect after an interval offline and check the inbox for missed alerts. Repeat with each configured ACP and record which events the agent actually reports to Zed. A test accepted by APNs is one step in this check.
 
@@ -155,7 +161,15 @@ For Android, the default build uses local notifications only. To build with Fire
 
 Set `ZEDLINK_FCM_ACCOUNT_FILE` in the gateway environment to a private mode-0600 service account JSON file outside the repository with permission to send FCM notifications for that project. Never package this file in the app. Restart the gateway. In the Firebase-enabled app, allow notifications and choose **Register push**. Registration is refreshed on reconnect. **Disable push** removes the registration from the current gateway. Disable push before removing the connection, or revoke the paired device on the gateway.
 
-The Android gateway sends a generic notification through [FCM HTTP v1](https://firebase.google.com/docs/cloud-messaging/send/v1-api) with no transcript or session identifiers. Check a backgrounded phone for an approval alert and a completion alert. Open Sessions to review the request. Registration alone does not establish delivery. See [Firebase Android setup](https://firebase.google.com/docs/android/setup) and [FCM Android client guidance](https://firebase.google.com/docs/cloud-messaging/android/get-started).
+The Android gateway sends a generic notification through [FCM HTTP v1](https://firebase.google.com/docs/cloud-messaging/send/v1-api) with an opaque event ID. The app checks that ID against the current paired inbox before opening a session. Check a backgrounded phone for an approval alert and a completion alert. Open Sessions to review the request. Registration alone does not establish delivery. See [Firebase Android setup](https://firebase.google.com/docs/android/setup) and [FCM Android client guidance](https://firebase.google.com/docs/cloud-messaging/android/get-started).
+
+### Find the right session
+
+In New Session or New chat, choose the workspace before choosing the agent. Switching workspace changes the active workspace, even if you then cancel creation. The selected Zed instance supplies the available agents. Model and reasoning choices depend on what the agent reports and what desktop Zed allows. An unknown image or token limit means the agent did not report it.
+
+Use the workspace overview to distinguish an offline editor from a live editor with no exposed sessions. Reopen the intended workspace in patched Zed and run `/remote-control` in the conversation if needed. A last-known entry can be stale. Wait for fresh workspace details before opening it. On iOS, archiving a session hides it locally. It stays shared in Zed, and it can reappear while running or waiting for attention.
+
+Update the gateway, reload the browser and rebuild both native apps for the current controls. Android source is 0.2.22 (24), UI revision 2026.12.15.1. The gateway advertises `notifications.inbox` and `notifications.update` at `/v1/gateway`. A paired device is required to read or change the inbox.
 
 ## Device test report
 

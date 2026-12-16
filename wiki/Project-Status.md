@@ -11,7 +11,7 @@ ZedLink is public development software. Shared protocol support does not prove t
 | Linux host and browser/PWA | Most complete path; authenticated gateway fixtures and isolated native Zed tests exist |
 | Same-thread remote control | Demonstrated for explicitly exposed native Agent threads; Zed remains authoritative |
 | iPhone Safari | A physical same-thread round trip over trusted Tailscale HTTPS has been recorded |
-| iOS native app | Source implemented; signing and broader simulator/physical-device validation remain pending |
+| iOS native app | [iPhone 16 Pro simulator run](https://github.com/tjnull/zedlink/actions/runs/49683131397) passed 49 unit tests and 6 demo UI tests. Signed device and live integration checks remain pending. |
 | Android native app | Source and development build metadata implemented; current terminal input/layout and speech fixes need fresh device validation |
 | Background native notifications | APNs and optional Android FCM integration in source. Provider configuration and physical delivery remain unverified |
 | Apple Watch | iPhone notification mirroring is supported by OS behavior; no dedicated watch app |
@@ -28,6 +28,7 @@ ZedLink is public development software. Shared protocol support does not prove t
 - scoped project files, search, changes, terminals, tasks, and debugger bridge tests;
 - configured ACP agent discovery and browser fixture coverage;
 - two separate patched Zed processes with identical scripted ACP session IDs, project switching in paired Firefox, separate drafts and removed-target recovery
+- per-device read status, alert muting, filtered history after unsharing, restart recovery, and exact browser alert routing across identical ACP thread IDs
 - gateway enforcement of view-only devices and summary isolation across projects
 - forced snapshot recovery across hidden activity and refusal to re-execute retired prompt IDs
 - multiple named Zed targets without cross-target failover; and
@@ -36,7 +37,7 @@ ZedLink is public development software. Shared protocol support does not prove t
 ## Remaining release gates
 
 - signed native app distribution;
-- fresh iOS and Android compilation for the current source;
+- Android compilation and tests for the current source, and a signed iOS build connected to a live desktop;
 - physical-device terminal, keyboard, dictation, camera, image annotation, and notification tests;
 - APNs/FCM background delivery;
 - a real external Codex or Claude Code end-to-end conversation for every advertised control;
