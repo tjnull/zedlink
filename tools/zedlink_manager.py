@@ -2,6 +2,8 @@
 """Local, terminal-backed setup actions for Zed's task picker."""
 
 import argparse
+from contextlib import contextmanager
+import fcntl
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import ipaddress
@@ -1546,7 +1548,7 @@ def write_listener_file(data: dict) -> Path:
     return path
 
 
-def write_target_file(data: dict) -> Path:
+def write_target_file(data: dict, *, stage=False) -> Path:
     state = Path(data["state_dir"])
     for target in data["targets"]:
         if "project_root" in target:
@@ -1554,20 +1556,98 @@ def write_target_file(data: dict) -> Path:
             private_directory(Path(target["probe"]).parent)
     directory = state / "gateway"
     private_directory(directory)
-    path = directory / "targets.json"
-    payload = {"version": 1, "targets": data["targets"]}
-    descriptor, name = tempfile.mkstemp(prefix="targets-", dir=directory)
-    temporary = Path(name)
-    try:
-        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
-            json.dump(payload, stream, indent=2)
-            stream.write("\n")
-        os.chmod(temporary, 0o600)
-        temporary.replace(path)
-    finally:
-        if temporary.exists():
-            temporary.unlink()
+    path = directory / ("targets.next" if stage else "targets.json")
+    write_private_text(path, json.dumps({"version": 1, "targets": data["targets"]}, indent=2) + "\n")
     return path
+
+
+AUTOMATION_ACTIONS = ("discovery-on", "discovery-off", "reconnect-on", "reconnect-off",
+                      "include-project", "exclude-project", "share-new", "manual-share")
+
+
+@contextmanager
+def project_update(state: Path):
+    # Two editor processes can approve different folders at the same time.
+    private_directory(state)
+    descriptor = os.open(state, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(descriptor)
+
+
+def read_automation(state: Path) -> dict:
+    path = state / "automation.json"
+    try:
+        metadata = path.lstat()
+    except FileNotFoundError:
+        return dict(version=1, discover=True, reconnect=True, excluded=[], share_new=[])
+    if path.is_symlink() or not path.is_file() or metadata.st_mode & 0o077 or metadata.st_size > 131072:
+        raise ValueError("Automation settings must be a private local file.")
+    policy = json.loads(path.read_text(encoding="utf-8"))
+    if (not isinstance(policy, dict) or policy.get("version") != 1
+            or any(type(policy.get(key)) is not bool for key in ("discover", "reconnect"))
+            or any(not isinstance(policy.get(key), list)
+                   or any(not isinstance(item, str) or not Path(item).is_absolute() for item in policy[key])
+                   for key in ("excluded", "share_new"))):
+        raise ValueError("Invalid project automation settings.")
+    return policy
+
+
+def project_path(data: dict, target: dict) -> str | None:
+    if target["probe"] == str(Path(data["state_dir"]) / "probe/zedlink.sock"):
+        return data["project_root"]
+    return target.get("project_root")
+
+
+def update_automation(data: dict, action: str, identifier: str | None) -> None:
+    state = Path(data["state_dir"])
+    policy = read_automation(state)
+    if action in ("discovery-on", "discovery-off"):
+        policy["discover"] = action == "discovery-on"
+    elif action in ("reconnect-on", "reconnect-off"):
+        policy["reconnect"] = action == "reconnect-on"
+    else:
+        target = next((item for item in data["targets"] if item["id"] == identifier), None)
+        root = project_path(data, target) if target else None
+        if not root or action not in AUTOMATION_ACTIONS:
+            raise ValueError("Select a registered local project.")
+        excluded, share_new = set(policy["excluded"]), set(policy["share_new"])
+        if action == "exclude-project":
+            excluded.add(root)
+            share_new.discard(root)
+        elif action == "include-project":
+            excluded.discard(root)
+        elif action == "share-new":
+            if root in excluded or not policy["reconnect"]:
+                raise ValueError("Enable project reconnection before automatic sharing.")
+            share_new.add(root)
+        else:
+            share_new.discard(root)
+        policy.update(excluded=sorted(excluded), share_new=sorted(share_new))
+    write_private_text(state / "automation.json", json.dumps(policy))
+    print("Automation settings saved.")
+
+
+def apply_projects(data: dict) -> None:
+    state = Path(data["state_dir"])
+    status, _, _ = local_gateway_status(state)
+    if status == "unavailable":
+        write_target_file(data)
+        print("Saved. The gateway will use these projects on startup.")
+        return
+    if status == "online":
+        staged = write_target_file(data, stage=True)
+        try:
+            if admin(state, "reload-targets").get("reloaded") is True:
+                print("Project list updated. Other connections stayed open.")
+                return
+        except (ValueError, OSError, subprocess.CalledProcessError):
+            pass
+        finally:
+            staged.unlink(missing_ok=True)
+    print("Saved. Live update unconfirmed. Restart the updated gateway to apply pending changes.")
 
 
 def add_project(data: dict, project_root: str) -> None:
@@ -1578,7 +1658,7 @@ def add_project(data: dict, project_root: str) -> None:
     target = {"id": identifier, "label": root.name, "project_root": str(root)}
     updated = validate({**data, "targets": [*data["targets"], target]})
     save_config(updated)
-    print(f"Added {root.name}. Restart the gateway, then select /remote-control in that project's Agent thread.")
+    apply_projects(updated)
 
 
 def remove_project(data: dict, identifier: str) -> None:
@@ -1586,8 +1666,12 @@ def remove_project(data: dict, identifier: str) -> None:
     if not target or not target.get("project_root"):
         raise ValueError("Choose a registered additional project. Refresh the list and try again.")
     updated = validate({**data, "targets": [item for item in data["targets"] if item["id"] != identifier]})
+    policy = read_automation(Path(data["state_dir"]))
+    for key in ("excluded", "share_new"):
+        policy[key] = [root for root in policy[key] if root != target["project_root"]]
     save_config(updated)
-    print(f"Removed {target['label']} from setup. Restart the gateway to finish removing remote access.")
+    write_private_text(Path(data["state_dir"]) / "automation.json", json.dumps(policy))
+    apply_projects(updated)
 
 
 def manage_targets(data: dict) -> None:
@@ -1601,7 +1685,7 @@ def manage_targets(data: dict) -> None:
     updated = dict(data)
     updated["targets"] = [dict(target) for target in data["targets"]]
     if action == "p":
-        print("Paired devices can use enabled project controls once you share a thread in this project.")
+        print("Registered projects reconnect automatically on open unless disabled. Existing conversations stay private until shared.")
         add_project(data, prompt_value("Project directory"))
         return
     if action == "a":
@@ -1618,12 +1702,15 @@ def manage_targets(data: dict) -> None:
         selected = updated["targets"][int(choice) - 1]
         if selected["probe"] == str(Path(data["state_dir"]) / "probe/zedlink.sock"):
             raise ValueError("Keep the default project registered. Choose an additional project.")
+        if selected.get("project_root"):
+            remove_project(data, selected["id"])
+            return
         updated["targets"].pop(int(choice) - 1)
     else:
         raise ValueError("invalid target action")
     updated = validate(updated)
     save_config(updated)
-    print("Zed target configuration updated. Restart the gateway to apply it.")
+    apply_projects(updated)
 
 
 def choose_route(data: dict) -> dict:
@@ -1917,8 +2004,48 @@ def request_gateway_start(state: Path, action: str) -> None:
     raise ValueError("Gateway launch was requested but readiness is unconfirmed. Refresh before retrying.")
 
 
+def open_projects(state: Path, policy: dict) -> list[str]:
+    directory = state / "windows"
+    if not policy["discover"]:
+        return []
+    try:
+        if (state.is_symlink() or state.stat().st_mode & 0o077 or directory.is_symlink()
+                or directory.stat().st_mode & 0o077):
+            return []
+        candidates = list(directory.glob("*.sock"))
+    except OSError:
+        return []
+    roots = set()
+    deadline = time.monotonic() + 1.5
+    for path in candidates:
+        if time.monotonic() >= deadline:
+            break
+        try:
+            if not path.stem.isdecimal() or path.is_symlink() or not path.is_socket() or path.stat().st_mode & 0o077:
+                continue
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as stream:
+                stream.settimeout(0.35)
+                try:
+                    stream.connect(str(path))
+                except ConnectionRefusedError:
+                    # The editor exited without an opportunity to remove its discovery socket.
+                    if not Path("/proc", path.stem).exists() and Path("/proc/self").exists():
+                        path.unlink(missing_ok=True)
+                    continue
+                with stream.makefile("rb") as reader:
+                    paths = json.loads(reader.readline(262144))
+            if isinstance(paths, list):
+                roots.update(root for root in paths if isinstance(root, str) and Path(root).is_absolute()
+                             and root not in policy["excluded"])
+        except (OSError, ValueError):
+            continue
+    return sorted(roots)
+
+
 def gateway_status(data: dict) -> dict:
     state = Path(data["state_dir"])
+
+    policy = read_automation(state)
 
     def inspect_target(target: dict) -> dict:
         primary = target["probe"] == str(state / "probe/zedlink.sock")
@@ -1941,7 +2068,9 @@ def gateway_status(data: dict) -> dict:
         return {
             "id": target["id"],
             "primary": primary,
-            "project_root": data["project_root"] if primary else target.get("project_root"),
+            "project_root": project_path(data, target),
+            "excluded": project_path(data, target) in policy["excluded"],
+            "share_new": project_path(data, target) in policy["share_new"],
             "label": target["label"],
             "probe": target["probe"],
             "online": online,
@@ -1976,6 +2105,9 @@ def gateway_status(data: dict) -> dict:
     return {
         "configured": True,
         "projects_pending": projects_pending,
+        "discover": policy["discover"],
+        "open_projects": open_projects(state, policy),
+        "reconnect": policy["reconnect"],
         "project_root": data["project_root"],
         "state_dir": data["state_dir"],
         "targets": targets,
@@ -2002,7 +2134,7 @@ def main() -> None:
                                            "tailscale-check", "tailscale-check-json", "tailscale-repair",
                                            "install-renewal", "renewal-status",
                                            "renew-certificates", "remove-renewal",
-                                           "manage-routes", "manage-targets", "add-project", "remove-project",
+                                           "manage-routes", "manage-targets", "add-project", "remove-project", *AUTOMATION_ACTIONS,
                                            "check-routes", "status", "status-json", "start-zed",
                                            "start-gateway", "restart-gateway", "stop-gateway",
                                            "start-gateway-detached", "restart-gateway-detached",
@@ -2070,12 +2202,17 @@ def main() -> None:
             remove_certificate_renewal()
         elif args.action == "manage-targets":
             manage_targets(data)
-        elif args.action == "add-project":
-            if not args.project_root:
-                raise ValueError("add-project requires the project directory")
-            add_project(data, args.project_root)
-        elif args.action == "remove-project":
-            remove_project(data, args.project_root or "")
+        elif args.action in ("add-project", "remove-project", *AUTOMATION_ACTIONS):
+            with project_update(state):
+                data = validate(read_config())
+                if args.action == "add-project":
+                    if not args.project_root:
+                        raise ValueError("add-project requires the project directory")
+                    add_project(data, args.project_root)
+                elif args.action == "remove-project":
+                    remove_project(data, args.project_root or "")
+                else:
+                    update_automation(data, args.action, args.project_root)
         elif args.action == "detect-connection":
             settings = prepare_connection_settings(data, read_zed_settings(data))
             write_zed_settings(data, settings)

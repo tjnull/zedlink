@@ -66,6 +66,29 @@ def exercise(root):
             current = manager.gateway_status(data)["gateway"]
             assert current["online"] and not current["built"] and current["https_state"] == "verified"
         print("PASS admin, HTTPS, trust, wrong identity, missing executable and offline project isolation")
+        # Independent approvals from two settings windows must not overwrite each other.
+        folders = [root / "windows" / name / "same-label" for name in ("one", "two")]
+        for folder in folders:
+            folder.mkdir(parents=True)
+        processes = [subprocess.Popen([sys.executable, manager.__file__, "add-project", folder],
+                                      stdout=subprocess.DEVNULL) for folder in folders]
+        assert all(process.wait(timeout=20) == 0 for process in processes)
+        updated = manager.validate(manager.read_config())
+        assert {target["project_root"] for target in updated["targets"][1:]} == set(map(str, folders))
+        assert not manager.gateway_status(updated)["projects_pending"]
+        active = state / "gateway/targets.json"
+        previous = active.read_bytes()
+        invalid = manager.write_target_file({**updated, "targets": list(reversed(updated["targets"]))}, stage=True)
+        try:
+            manager.admin(state, "reload-targets")
+        except (subprocess.CalledProcessError, ValueError):
+            pass
+        else:
+            raise AssertionError("live replacement changed the default project")
+        assert active.read_bytes() == previous
+        invalid.unlink()
+        assert manager.local_gateway_status(state) == old
+        print("PASS concurrent registration, same-name folders, invalid replacement rejected")
         stamp = (state / "gateway/admin.sock").stat().st_ctime_ns
         run("restart-gateway-detached")
         assert (state / "gateway/admin.sock").stat().st_ctime_ns != stamp

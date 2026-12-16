@@ -48,6 +48,8 @@ def exercise(root):
     with desktop(profile, other, data) as process:
         window = start_agent(profile, other)
         assert not Path(primary).exists()
+        assert reachable(secondary)
+        assert not rpc(secondary, "thread.list", {})["threads"]
         rows = share(window, secondary)
         secondary_info = reachable(secondary)
         print("PASS secondary folder opens and shares alone")

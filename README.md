@@ -55,7 +55,7 @@ Phone, tablet, or browser
           └─ Exposed conversation · configured model · tools · project
 ```
 
-For two projects, [register each additional folder](wiki/Configuration.md#monitor-two-local-projects-with-codex-acp). Choose **Share with ZedLink** or type `/remote-control` in each conversation. Sessions shows shared threads from the other workspaces under their project names. This includes Codex ACP threads hosted in Zed. Rebuild the gateway, patched Zed and native apps for the new overview. Open [Activity](wiki/Mobile-Apps.md#review-activity-across-projects) to review recent requests and completions across shared workspaces or adjust alert preferences for this device.
+For multiple windows, [register each additional folder once](wiki/Configuration.md#monitor-two-local-projects-with-codex-acp). Authorized projects reconnect on open. Choose **Share with ZedLink** or type `/remote-control` in an existing conversation. Optionally [auto-share new sessions](wiki/Configuration.md#window-automation) in a specific project after the first user message. Sessions shows shared threads from the other workspaces under their project names. This includes Codex ACP threads hosted in Zed. Rebuild the gateway, patched Zed and native apps for the new overview. Open [Activity](wiki/Mobile-Apps.md#review-activity-across-projects) to review recent requests and completions across shared workspaces or adjust alert preferences for this device.
 
 Zed must remain open. Disconnecting your phone does not stop the agent. ZedLink does not run a separate model client, and your model credentials remain on the host.
 

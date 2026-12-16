@@ -177,6 +177,19 @@ def main() -> None:
             second = saved_targets["targets"][1]
             assert second["project_root"] == str(extra)
             assert manager.validate(saved_targets) == saved_targets
+            state = Path(saved_targets["state_dir"])
+            assert manager.read_automation(state)["share_new"] == []
+            for action in ("discovery-off", "reconnect-off"):
+                manager.update_automation(saved_targets, action, None)
+            assert not manager.read_automation(state)["discover"]
+            assert not manager.read_automation(state)["reconnect"]
+            for action in ("discovery-on", "reconnect-on"):
+                manager.update_automation(saved_targets, action, None)
+            manager.update_automation(saved_targets, "share-new", second["id"])
+            assert manager.read_automation(state)["share_new"] == [str(extra)]
+            assert (state / "automation.json").stat().st_mode & 0o077 == 0
+            manager.update_automation(saved_targets, "manual-share", second["id"])
+            assert manager.read_automation(state)["share_new"] == []
             for directory in (extra, Path(validated["project_root"]), root / "nonexistent"):
                 try:
                     manager.add_project(saved_targets, str(directory))
@@ -212,7 +225,10 @@ def main() -> None:
                             raise AssertionError("missing default folder replaced the existing profile")
                 third = root / "third" / extra.name
                 third.mkdir(parents=True)
-                manager.quick_setup(str(third))
+                with patch.object(manager, "local_gateway_status", return_value=("online", "gateway", 1)), \
+                     patch.object(manager, "admin", return_value={"error": "INVALID_REQUEST"}):
+                    manager.quick_setup(str(third))
+                assert not (manifest.parent / "targets.next").exists()
                 registered = manager.validate(manager.read_config())
                 assert registered["project_root"] == data["project_root"]
                 assert registered["targets"][:2] == saved_targets["targets"]

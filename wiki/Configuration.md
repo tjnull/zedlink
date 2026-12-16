@@ -80,21 +80,28 @@ An unavailable target remains selected and visibly unavailable. ZedLink does not
 
 ### Monitor two local projects with Codex ACP
 
-Use one local project folder per window and the rebuilt patched Zed. Each additional project needs a one-time registration. Each conversation needs its own desktop sharing action.
+Use one local project folder per window. After upgrading, restart the gateway once and relaunch each patched Zed process when your work is safe. The updated gateway applies project registrations live. Older gateways show a pending change until restarted.
 
-1. Open **Settings → ZedLink → Projects and Windows**. Check the full paths and select **Register project** next to an unregistered folder. Keep **Default Project Root** unchanged. The open-folder list covers this editor process. If a folder is open in a separate process, register it from its own window or use **Manage other folders in terminal**. Start or restart the shared gateway once after adding folders, then refresh. This briefly disconnects paired devices across projects. The terminal equivalent is
-
-   ```sh
-   python3 tools/zedlink_manager.py add-project "/absolute/path/to/second-project"
-   python3 tools/zedlink_manager.py restart-gateway-detached
-   ```
-
+1. Open **Settings → ZedLink → Projects and Windows**. Check the full paths and choose **Register project** once for each additional folder. This authorizes the project's enabled controls for paired devices. Keep **Default Project Root** unchanged. Registration also works from the ZedLink checkout with `python3 tools/zedlink_manager.py add-project "/absolute/path/to/second-project"`.
 2. In each window, open the existing top-level Codex ACP or Zed Agent conversation. Choose **Share with ZedLink**, or type `/remo` and choose **Remote Control**. The sharing button changes to **Shared with ZedLink · Stop sharing**. The exact desktop commands `/remote-control` and `/remote control` also work. This toggles sharing, so repeat only to stop sharing.
 3. Open Sessions on your paired device. Search, filter, pin or open an exposed thread under another project name. The client verifies the workspace, instance, epoch and thread before opening the conversation. The workspace selector is still available when another project has no exposed conversations, its summary is unavailable or you want to create a new session. Run `python3 tools/zedlink_manager.py status` for local bridge availability and the number of shared and generating threads.
 
 The overview uses a paired `instance.list` request with `include_sessions` set to true. It checks four targets at a time. It excludes message bodies and activity details. Each workspace has a 48 KiB summary budget. If a summary exceeds that budget or discovery fails, select that workspace to request its full list. Older gateways only return workspace choices. A duration is measured from observed activity while shared. Reopening a conversation after a sharing gap requires a fresh snapshot.
 
-The default bridge starts when its folder opens. An additional target stays offline until its first desktop sharing action. Closing the last window for a folder ends that bridge. When you reopen the folder, share the desired conversations again. That action opens a private project socket in the process hosting the thread, even if another process owns the primary socket. Registration alone never shares an existing conversation. Once online, a target allows the paired devices' enabled project controls, including session creation if enabled. Hiding the last conversation leaves the project bridge running. To disconnect an entire target, use **Remove** next to the additional project in **Projects and Windows** and restart the gateway. This briefly disconnects clients and leaves the running Agent turns alone.
+### Window automation
+
+The **Automation** section in **Projects and Windows** controls the following behavior.
+
+| Control | Behavior |
+| --- | --- |
+| **Discovery on** | Lists open, single-folder local projects across patched Zed processes using the same private state directory. Unregistered paths stay local to the workstation. Switch off to hide suggestions. |
+| **Reconnect on** | Opens the bridge when a registered project appears. A registration made while the window is open takes effect within a few seconds. Switching it off leaves existing connections alone. Use `/remote-control` to start a bridge manually. |
+| **Auto-share new sessions** | Off by default. Confirm once per project. New top-level Agent and ACP sessions created after opting in become visible to paired devices on their first user message. Empty drafts, existing conversations, restored history and child sessions are excluded. |
+| **Stop auto-sharing new sessions** | Stops future automatic sharing. To hide a currently shared conversation, select **Stop sharing** in its desktop thread. |
+| **Exclude** | Disconnects the project and clears its automatic sharing preference. **Include project** restores eligibility, with conversations private until shared. |
+| **Forget project** | Removes an additional folder's registration and sharing preference. Project files and Zed history stay in place. |
+
+**Start Gateway on Launch** uses the saved route when patched Zed starts. Keep it enabled for automatic startup. Closing the last window for a project removes its bridge and its shared list. The registration remains until forgotten. Reopening creates a new instance and epoch. Use **Share with ZedLink** on a restored conversation if you want to resume it on a phone. Project registration and automatic sharing do not approve agent requests.
 
 The gateway accepts up to 16 targets. A project socket has one owning Zed process. Use that process for other threads in the same project. For a manually launched process with its own `ZEDLINK_PROBE_DIR` and `ZEDLINK_PROBE_PROJECT_ROOT`, use **a. Add existing probe socket**. Standalone socket entries have no automatic project mapping. After restarting Zed, explicitly share the intended conversations again.
 

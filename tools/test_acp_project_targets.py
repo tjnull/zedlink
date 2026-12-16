@@ -82,13 +82,13 @@ def peer(profile):
             emit(id=request_id, error={"code": -32601, "message": "Unsupported fixture method"})
 
 
-def desktop(profile, project, data):
+def desktop(profile, project, data, *, auto_start=False):
     config = profile / "config"
     config.mkdir(parents=True)
     agent = "zedlink-fixture"
     (config / "settings.json").write_text(json.dumps({
         "zedlink": {"enabled": True, "state_directory": data["state_dir"],
-                    "project_root": data["project_root"], "start_gateway_on_launch": False,
+                    "project_root": data["project_root"], "start_gateway_on_launch": auto_start,
                     "manager_path": str(Path(manager.__file__).resolve()),
                     "allow_project_context": profile.name == "second"},
         "session": {"trust_all_worktrees": True},
@@ -325,6 +325,8 @@ def exercise(root):
     manifest = manager.write_target_file(data)
     assert manifest.stat().st_mode & 0o077 == 0
     assert Path(other["probe"]).parent.stat().st_mode & 0o077 == 0
+    contents = manifest.read_text()
+    manifest.write_text(json.dumps({"version": 1, "targets": [first]}))
     print("Starting the additional project before the default editor")
     with desktop(second_profile, second, data):
         second_window = start_agent(second_profile, second)
@@ -338,13 +340,11 @@ def exercise(root):
             print("PASS default window owns the default bridge regardless of launch order")
             window = second_window
             assert not Path(other["probe"]).exists()
-            contents = manifest.read_text()
-            manifest.write_text(json.dumps({"version": 1, "targets": [first]}))
             command(window, "/remote control")
             assert not Path(other["probe"]).exists()
             assert not (second_profile / "calls").exists()
-            manifest.write_text(contents)
             manifest.chmod(0o644)
+            manifest.write_text(contents)
             command(window, "/remote-control")
             assert not Path(other["probe"]).exists()
             assert not (second_profile / "calls").exists()

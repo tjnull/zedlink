@@ -27,6 +27,8 @@ ZedLink is public development software. Shared protocol support does not prove t
 - live reasoning, tool activity, errors, and approvals in bounded snapshots;
 - scoped project files, search, changes, terminals, tasks, and debugger bridge tests;
 - configured ACP agent discovery and browser fixture coverage;
+- local discovery across separate patched Zed processes, one-time registration, live removal and project exclusion with an unchanged gateway identity and an existing pairing
+- opt-in first-message sharing of new native Agent and scripted ACP conversations with empty drafts kept private
 - two windows in one patched Zed process with separate shared sessions, including closing and reopening one project while the other stays available
 - two separate patched Zed processes started in reverse order with identical scripted ACP session IDs, project switching in paired Firefox, separate drafts and removed-target recovery
 - per-device read status, alert muting, filtered history after unsharing, restart recovery, and exact browser alert routing across identical ACP thread IDs

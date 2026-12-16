@@ -71,7 +71,7 @@ const PUSH_TIMEOUT: Duration = Duration::from_secs(12);
 struct Gateway(Arc<Inner>);
 struct Inner {
     directory: PathBuf,
-    targets: Vec<ProbeTarget>,
+    targets: std::sync::RwLock<Vec<ProbeTarget>>,
     route_origins: Vec<String>,
     tls_identities: Vec<TlsIdentity>,
     persisted: Mutex<Persisted>,
@@ -462,11 +462,12 @@ async fn main() -> Result<()> {
                     json!({"method":"access","device_id":args[3],"read_only":args[4]=="view"})
                 }
                 "devices" if args.len() == 3 => json!({"method":"devices"}),
+                "reload-targets" if args.len() == 3 => json!({"method":"reload-targets"}),
                 "reload-tls" if args.len() == 3 => json!({"method":"reload-tls"}),
                 "shutdown" if args.len() == 3 => json!({"method":"shutdown"}),
                 "revoke" if args.len() == 4 => json!({"method":"revoke","device_id":args[3]}),
                 _ => bail!(
-                    "admin STATE_DIR pair-code|pair-short-code|devices|reload-tls|shutdown|revoke DEVICE_ID|access DEVICE_ID view|control"
+                    "admin STATE_DIR pair-code|pair-short-code|devices|reload-targets|reload-tls|shutdown|revoke DEVICE_ID|access DEVICE_ID view|control"
                 ),
             };
             let mut stream = UnixStream::connect(Path::new(&args[1]).join("admin.sock")).await?;
@@ -480,7 +481,7 @@ async fn main() -> Result<()> {
             Ok(())
         }
         _ => bail!(
-            "serve PRIVATE_IP:PORT CERT_PEM KEY_PEM PROBE_SOCKET STATE_DIR | serve-routes LISTENERS_JSON PROBE_SOCKET STATE_DIR | serve-targets LISTENERS_JSON TARGETS_JSON STATE_DIR | admin STATE_DIR pair-code|pair-short-code|devices|reload-tls|shutdown|revoke DEVICE_ID|access DEVICE_ID view|control"
+            "serve PRIVATE_IP:PORT CERT_PEM KEY_PEM PROBE_SOCKET STATE_DIR | serve-routes LISTENERS_JSON PROBE_SOCKET STATE_DIR | serve-targets LISTENERS_JSON TARGETS_JSON STATE_DIR | admin STATE_DIR pair-code|pair-short-code|devices|reload-targets|reload-tls|shutdown|revoke DEVICE_ID|access DEVICE_ID view|control"
         ),
     }
 }
@@ -790,17 +791,13 @@ fn save(directory: &Path, state: &Persisted) -> Result<()> {
     Ok(())
 }
 impl Gateway {
-    fn load(
-        directory: PathBuf,
-        targets: Vec<ProbeTarget>,
-        route_origins: Vec<String>,
-        tls_identities: Vec<TlsIdentity>,
-    ) -> Result<Self> {
+    fn validate_targets(targets: &[ProbeTarget]) -> Result<()> {
         if targets.is_empty() || targets.len() > 16 {
             bail!("configure between 1 and 16 Zed targets");
         }
         let mut target_ids = HashSet::new();
-        for target in &targets {
+        let mut probes = HashSet::new();
+        for target in targets {
             if target.id.is_empty()
                 || target.id.len() > 64
                 || !target
@@ -810,6 +807,7 @@ impl Gateway {
                 || target.label.trim().is_empty()
                 || target.label.len() > 80
                 || !target_ids.insert(target.id.clone())
+                || !probes.insert(&target.probe)
                 || !target.probe.is_absolute()
             {
                 bail!("invalid or duplicate Zed target");
@@ -825,6 +823,58 @@ impl Gateway {
                 validate_probe_socket(&target.probe)?;
             }
         }
+        Ok(())
+    }
+
+    fn targets(&self) -> std::sync::RwLockReadGuard<'_, Vec<ProbeTarget>> {
+        self.0
+            .targets
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+    }
+
+    fn reload_targets(&self) -> Result<()> {
+        // Only the local manager can stage this file in the private gateway directory.
+        let path = self.0.directory.join("targets.next");
+        let metadata = fs::symlink_metadata(&path)?;
+        if !metadata.is_file()
+            || metadata.permissions().mode() & 0o077 != 0
+            || metadata.len() > 131072
+        {
+            bail!("invalid staged project list");
+        }
+        let next: TargetFile = serde_json::from_slice(&fs::read(&path)?)?;
+        if next.version != 1 {
+            bail!("unsupported project list version");
+        }
+        Self::validate_targets(&next.targets)?;
+        let mut active = self
+            .0
+            .targets
+            .write()
+            .unwrap_or_else(|error| error.into_inner());
+        // An unscoped client must never be redirected. Existing IDs keep their socket.
+        if active.first().map(|item| &item.id) != next.targets.first().map(|item| &item.id)
+            || active.iter().any(|old| {
+                next.targets
+                    .iter()
+                    .any(|item| item.id == old.id && item.probe != old.probe)
+            })
+        {
+            bail!("changing the default project or rebinding a target requires a restart");
+        }
+        fs::rename(path, self.0.directory.join("targets.json"))?;
+        *active = next.targets;
+        Ok(())
+    }
+
+    fn load(
+        directory: PathBuf,
+        targets: Vec<ProbeTarget>,
+        route_origins: Vec<String>,
+        tls_identities: Vec<TlsIdentity>,
+    ) -> Result<Self> {
+        Self::validate_targets(&targets)?;
         if !directory.exists() {
             let mut builder = DirBuilder::new();
             builder.mode(0o700);
@@ -863,7 +913,7 @@ impl Gateway {
         let (pairing_updates, _) = broadcast::channel(16);
         Ok(Self(Arc::new(Inner {
             directory,
-            targets,
+            targets: std::sync::RwLock::new(targets),
             route_origins,
             tls_identities,
             persisted: Mutex::new(persisted),
@@ -905,15 +955,15 @@ impl Gateway {
                 (stored.len() == 32 && bool::from(stored.ct_eq(&hash))).then_some(device.id)
             })
     }
-    fn target(&self, target_id: Option<&str>) -> Result<&ProbeTarget> {
+    fn target(&self, target_id: Option<&str>) -> Result<ProbeTarget> {
+        let targets = self.targets();
         match target_id {
-            Some(id) => self
-                .0
-                .targets
+            Some(id) => targets
                 .iter()
                 .find(|target| target.id == id)
+                .cloned()
                 .context("unknown Zed target"),
-            None => self.0.targets.first().context("no Zed target configured"),
+            None => targets.first().cloned().context("no Zed target configured"),
         }
     }
 
@@ -928,7 +978,7 @@ impl Gateway {
         if encoded.len() > MAX_RPC {
             bail!("oversized probe request");
         }
-        let probe = self.target(target_id)?.probe.clone();
+        let probe = self.target(target_id)?.probe;
         validate_probe_socket(&probe)?;
         let mut stream =
             tokio::time::timeout(Duration::from_secs(3), UnixStream::connect(probe)).await??;
@@ -1030,9 +1080,9 @@ impl Gateway {
     }
 
     async fn instance_list(&self, include_sessions: bool) -> Value {
+        let snapshot = self.targets().clone();
         let targets = stream::iter(
-            self.0
-                .targets
+            snapshot
                 .iter()
                 .map(|target| self.target_summary(target, include_sessions))
                 .collect::<Vec<_>>(),
@@ -1040,7 +1090,7 @@ impl Gateway {
         .buffered(4)
         .collect::<Vec<_>>()
         .await;
-        json!({"targets": targets, "default_target_id": self.0.targets.first().map(|target| target.id.as_str())})
+        json!({"targets": targets, "default_target_id": snapshot.first().map(|target| target.id.as_str())})
     }
     async fn admin_server(&self) -> Result<()> {
         let path = self.0.directory.join("admin.sock");
@@ -1146,6 +1196,15 @@ impl Gateway {
                     })).collect::<Vec<_>>()})
             }
             Some("shutdown") => json!({"stopping":true}),
+            Some("reload-targets") => {
+                self.reload_targets()?;
+                self.0
+                    .visible_notice_scopes
+                    .lock()
+                    .await
+                    .retain(|scope, _| self.target(Some(&scope.target)).is_ok());
+                json!({"reloaded":true})
+            }
             Some("reload-tls") => {
                 let mut replacements = Vec::with_capacity(self.0.tls_identities.len());
                 for identity in &self.0.tls_identities {
@@ -1530,7 +1589,7 @@ impl Gateway {
                 self.0.visible_notice_scopes.lock().await.clear();
                 continue;
             }
-            let mut scans = stream::iter(self.0.targets.clone())
+            let mut scans = stream::iter(self.targets().clone())
                 .map(|target| {
                     let previous = &previous;
                     async move { self.scan_notices(&target, previous).await }
@@ -1545,7 +1604,12 @@ impl Gateway {
                 notices.extend(batch);
             }
             drop(scans);
-            *self.0.visible_notice_scopes.lock().await = visible;
+            {
+                let mut current = self.0.visible_notice_scopes.lock().await;
+                visible.retain(|scope, _| self.target(Some(&scope.target)).is_ok());
+                notices.retain(|event| visible.contains_key(&event.scope));
+                *current = visible;
+            }
             match self.record_notices(notices).await {
                 Ok(recorded) => {
                     previous = next;

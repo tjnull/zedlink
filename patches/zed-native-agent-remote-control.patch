@@ -186,6 +186,17 @@ index 2f5ecb7d42..6cb0bf10b9 100644
 +                                                        }
 +                                                    }
                                                  }
+diff --git a/crates/agent_ui/src/conversation_view.rs b/crates/agent_ui/src/conversation_view.rs
+index f7832b5c42..73615dcff0 100644
+--- a/crates/agent_ui/src/conversation_view.rs
++++ b/crates/agent_ui/src/conversation_view.rs
+@@ -1525,2 +1525,6 @@ impl ConversationView {
+
++                        #[cfg(unix)]
++                        if resume_session_id.is_none() && !recovering {
++                            crate::zedlink_probe::watch_new_thread(&thread, cx);
++                        }
+                         let current = this.new_thread_view(
 diff --git a/crates/agent_ui/src/conversation_view/message_queue.rs b/crates/agent_ui/src/conversation_view/message_queue.rs
 index 5984ffd186..99980c13a5 100644
 --- a/crates/agent_ui/src/conversation_view/message_queue.rs
@@ -769,10 +780,10 @@ index 722767b647..b5b218733b 100644
      }
 diff --git a/crates/agent_ui/src/zedlink_probe.rs b/crates/agent_ui/src/zedlink_probe.rs
 new file mode 100644
-index 0000000000..4266dfa306
+index 0000000000..9c55ddc0ec
 --- /dev/null
 +++ b/crates/agent_ui/src/zedlink_probe.rs
-@@ -0,0 +1,5798 @@
+@@ -0,0 +1,6084 @@
 +use std::{
 +    cell::{Cell, RefCell},
 +    collections::{HashMap, HashSet, VecDeque},
@@ -864,6 +875,7 @@ index 0000000000..4266dfa306
 +    creations: RefCell<HashMap<String, CreationRecord>>,
 +    setting_updates: RefCell<HashSet<String>>,
 +    exposed_threads: RefCell<HashSet<String>>,
++    awaiting_first_prompt: RefCell<HashMap<gpui::EntityId, (Subscription, Subscription)>>,
 +    subscriptions: RefCell<HashMap<String, (gpui::EntityId, Subscription, Subscription)>>,
 +    events: RefCell<HashMap<String, ThreadEvents>>,
 +    diffs: RefCell<HashMap<String, DiffRecord>>,
@@ -1091,6 +1103,7 @@ index 0000000000..4266dfa306
 +}
 +
 +struct ProbeGlobal {
++    managed: bool,
 +    directory: PathBuf,
 +    primary_root: PathBuf,
 +    projects: HashMap<PathBuf, ProjectBridge>,
@@ -1251,12 +1264,16 @@ index 0000000000..4266dfa306
 +
 +    let project_root = fs::canonicalize(&project_root).unwrap_or(project_root);
 +    cx.set_global(ProbeGlobal {
++        managed,
 +        directory: directory.clone(),
 +        primary_root: project_root.clone(),
 +        projects: HashMap::new(),
 +        workspaces: HashMap::new(),
 +    });
 +    if managed {
++        if start_window_discovery(&directory, cx).is_err() {
++            log::warn!("ZedLink cannot advertise local windows to other editor processes.");
++        }
 +        // An editor launched for a different folder must not claim the default socket.
 +        cx.observe_new::<workspace::Workspace>(|workspace, _, cx| {
 +            let id = cx.entity_id();
@@ -1275,6 +1292,54 @@ index 0000000000..4266dfa306
 +                .detach();
 +            let root = single_local_root(project.read(cx), cx);
 +            track_workspace(id, root, cx);
++        })
++        .detach();
++        // Registrations can change in another editor process while this workspace stays open.
++        cx.spawn(async move |cx| {
++            loop {
++                cx.background_executor().timer(Duration::from_secs(2)).await;
++                let roots = cx.update(|cx| {
++                    cx.global::<ProbeGlobal>()
++                        .workspaces
++                        .values()
++                        .cloned()
++                        .collect::<HashSet<_>>()
++                });
++                if roots.is_empty() {
++                    continue;
++                }
++                let primary = directory.clone();
++                let default_root = project_root.clone();
++                let decisions = smol::unblock(move || {
++                    let policy = automation_policy(&primary);
++                    roots
++                        .into_iter()
++                        .map(|root| {
++                            let directory = policy.as_ref().and_then(|policy| {
++                                policy.directory(&primary, &default_root, &root)
++                            });
++                            (
++                                root,
++                                directory,
++                                policy.as_ref().is_some_and(|policy| policy.reconnect),
++                            )
++                        })
++                        .collect::<Vec<_>>()
++                })
++                .await;
++                cx.update(|cx| {
++                    for (root, directory, reconnect) in decisions {
++                        if cx
++                            .global::<ProbeGlobal>()
++                            .workspaces
++                            .values()
++                            .any(|open| *open == root)
++                        {
++                            reconcile_project(root, directory, reconnect, cx);
++                        }
++                    }
++                });
++            }
 +        })
 +        .detach();
 +    } else if let Err(message) = start_probe(directory, project_root, cx) {
@@ -1307,6 +1372,73 @@ index 0000000000..4266dfa306
 +    }
 +}
 +
++fn start_window_discovery(primary: &Path, cx: &mut App) -> Result<()> {
++    let state = primary.parent().context("missing state directory")?;
++    let directory = state.join("windows");
++    if !private_directory(state) {
++        return Err(anyhow!("state directory must be private"));
++    }
++    if let Err(error) = DirBuilder::new().mode(0o700).create(&directory)
++        && error.kind() != std::io::ErrorKind::AlreadyExists
++    {
++        return Err(error.into());
++    }
++    if !private_directory(&directory) {
++        return Err(anyhow!("window directory must be private"));
++    }
++    let path = directory.join(format!("{}.sock", std::process::id()));
++    if fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.file_type().is_socket())
++        && matches!(UnixStream::connect(&path), Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused)
++    {
++        fs::remove_file(&path)?;
++    }
++    let listener = smol::Async::new(UnixListener::bind(&path)?)?;
++    fs::set_permissions(&path, Permissions::from_mode(0o600))?;
++    let primary = primary.to_owned();
++    // Local settings discovery is separate from the gateway manifest. It accepts no commands
++    // and never persists unregistered folder names or makes them available to paired devices.
++    cx.spawn(async move |cx| {
++        while let Ok((stream, _)) = listener.accept().await {
++            let roots = cx.update(|cx| {
++                cx.global::<ProbeGlobal>()
++                    .workspaces
++                    .values()
++                    .cloned()
++                    .collect::<HashSet<_>>()
++            });
++            let primary = primary.clone();
++            let result = smol::unblock(move || -> Result<()> {
++                let mut stream = stream.into_inner()?;
++                stream.set_nonblocking(false)?;
++                stream.set_write_timeout(Some(Duration::from_millis(300)))?;
++                let policy = automation_policy(&primary);
++                let roots = roots
++                    .iter()
++                    .filter(|root| {
++                        policy.as_ref().is_some_and(|settings| {
++                            settings.discover && !settings.excluded.contains(*root)
++                        })
++                    })
++                    .filter_map(|root| root.to_str())
++                    .take(64)
++                    .collect::<Vec<_>>();
++                serde_json::to_writer(&mut stream, &roots)?;
++                stream.write_all(b"\n")?;
++                Ok(())
++            })
++            .await;
++            if result.is_err() {
++                log::debug!("ZedLink local window discovery interrupted");
++            }
++        }
++        if fs::remove_file(path).is_err() {
++            log::debug!("ZedLink window discovery socket cleanup deferred");
++        }
++    })
++    .detach();
++    Ok(())
++}
++
 +fn track_workspace(id: gpui::EntityId, root: Option<PathBuf>, cx: &mut App) {
 +    let global = cx.global_mut::<ProbeGlobal>();
 +    let previous = global.workspaces.remove(&id);
@@ -1320,12 +1452,166 @@ index 0000000000..4266dfa306
 +    }
 +    let Some(root) = root else { return };
 +    global.workspaces.insert(id, root.clone());
-+    if root == global.primary_root && !global.projects.contains_key(&root) {
-+        let directory = global.directory.clone();
-+        if let Err(message) = start_probe(directory, root, cx) {
-+            log::warn!("{message}");
++    let policy = automation_policy(&global.directory);
++    let directory = policy
++        .as_ref()
++        .and_then(|policy| policy.directory(&global.directory, &global.primary_root, &root));
++    reconcile_project(
++        root,
++        directory,
++        policy.is_some_and(|policy| policy.reconnect),
++        cx,
++    );
++}
++
++fn reconcile_project(root: PathBuf, directory: Option<PathBuf>, reconnect: bool, cx: &mut App) {
++    let global = cx.global_mut::<ProbeGlobal>();
++    if directory.is_none() {
++        if let Some(bridge) = global.projects.remove(&root) {
++            bridge.state.subscriptions.borrow_mut().clear();
++            bridge.state.exposed_threads.borrow_mut().clear();
++            cx.refresh_windows();
++        }
++    } else if reconnect
++        && global.projects.len() < 16
++        && !global.projects.contains_key(&root)
++        && let Some(directory) = directory
++    {
++        // A second process may already own this folder. Never replace its live listener.
++        if start_probe(directory, root, cx).is_ok() {
++            cx.refresh_windows();
 +        }
 +    }
++}
++
++#[derive(Deserialize)]
++struct AutomationPolicy {
++    version: u8,
++    discover: bool,
++    reconnect: bool,
++    excluded: HashSet<PathBuf>,
++    share_new: HashSet<PathBuf>,
++}
++
++impl AutomationPolicy {
++    fn directory(&self, primary: &Path, default_root: &Path, root: &Path) -> Option<PathBuf> {
++        if self.excluded.contains(root) {
++            None
++        } else if root == default_root {
++            Some(primary.to_owned())
++        } else {
++            registered_directory(primary, root)
++        }
++    }
++}
++
++fn automation_policy(primary: &Path) -> Option<AutomationPolicy> {
++    let state = primary.parent()?;
++    let path = state.join("automation.json");
++    let metadata = match fs::symlink_metadata(&path) {
++        Ok(metadata) => metadata,
++        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
++            return Some(AutomationPolicy {
++                version: 1,
++                discover: true,
++                reconnect: true,
++                excluded: HashSet::new(),
++                share_new: HashSet::new(),
++            });
++        }
++        Err(_) => return None,
++    };
++    if !private_directory(state)
++        || !metadata.is_file()
++        || metadata.permissions().mode() & 0o077 != 0
++        || metadata.len() > 128 * 1024
++    {
++        return None;
++    }
++    let policy: AutomationPolicy = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
++    (policy.version == 1).then_some(policy)
++}
++
++pub(crate) fn watch_new_thread(thread: &Entity<AcpThread>, cx: &mut App) {
++    let Some(global) = cx.try_global::<ProbeGlobal>() else {
++        return;
++    };
++    if !global.managed || !thread.read(cx).entries().is_empty() {
++        return;
++    }
++    let Some(root) = single_local_root(thread.read(cx).project().read(cx), cx) else {
++        return;
++    };
++    let Some(policy) = automation_policy(&global.directory) else {
++        return;
++    };
++    if !policy.share_new.contains(&root)
++        || !global.workspaces.values().any(|open| open == &root)
++        || policy
++            .directory(&global.directory, &global.primary_root, &root)
++            .is_none()
++    {
++        return;
++    }
++    let Some(bridge) = global.projects.get(&root) else {
++        return;
++    };
++    let state = bridge.state.clone();
++    // Zed creates empty draft sessions in the background. Only the first user entry
++    // in a newly created top-level session can trigger the project's standing consent.
++    let entity = thread.entity_id();
++    let subscription = cx.subscribe(thread, {
++        let state = Rc::downgrade(&state);
++        move |thread, event: &AcpThreadEvent, cx| {
++            if !matches!(event, AcpThreadEvent::NewEntry)
++                || !thread
++                    .read(cx)
++                    .entries()
++                    .iter()
++                    .any(|entry| matches!(entry, AgentThreadEntry::UserMessage(_)))
++            {
++                return;
++            }
++            let Some(state) = state.upgrade() else { return };
++            if state
++                .awaiting_first_prompt
++                .borrow_mut()
++                .remove(&entity)
++                .is_none()
++            {
++                return;
++            }
++            let global = cx.global::<ProbeGlobal>();
++            if global
++                .projects
++                .get(&root)
++                .is_none_or(|bridge| !Rc::ptr_eq(&bridge.state, &state))
++                || single_local_root(thread.read(cx).project().read(cx), cx).as_ref() != Some(&root)
++                || automation_policy(&global.directory).is_none_or(|policy| {
++                    !policy.share_new.contains(&root)
++                        || policy
++                            .directory(&global.directory, &global.primary_root, &root)
++                            .is_none()
++                })
++            {
++                return;
++            }
++            expose_thread(&state, &thread, cx);
++            cx.refresh_windows();
++        }
++    });
++    let release = cx.observe_release(thread, {
++        let state = Rc::downgrade(&state);
++        move |_, _| {
++            if let Some(state) = state.upgrade() {
++                state.awaiting_first_prompt.borrow_mut().remove(&entity);
++            }
++        }
++    });
++    state
++        .awaiting_first_prompt
++        .borrow_mut()
++        .insert(entity, (subscription, release));
 +}
 +
 +fn start_probe(
@@ -1381,6 +1667,7 @@ index 0000000000..4266dfa306
 +                creations: RefCell::new(HashMap::new()),
 +                setting_updates: RefCell::default(),
 +                exposed_threads: RefCell::new(HashSet::new()),
++                awaiting_first_prompt: RefCell::default(),
 +                subscriptions: RefCell::new(HashMap::new()),
 +                events: RefCell::new(HashMap::new()),
 +                diffs: RefCell::new(HashMap::new()),
@@ -1595,6 +1882,13 @@ index 0000000000..4266dfa306
 +        .ok_or("Enable ZedLink in Settings and restart patched Zed.")?;
 +    let root = single_local_root(thread.read(cx).project().read(cx), cx)
 +        .ok_or("Open one local project per window to use ZedLink.")?;
++    if global.managed
++        && automation_policy(&global.directory).is_none_or(|policy| policy.excluded.contains(&root))
++    {
++        return Err(
++            "This project is excluded or its automation settings are unavailable. Check Projects and Windows.",
++        );
++    }
 +    let state = if let Some(bridge) = global.projects.get(&root) {
 +        bridge.state.clone()
 +    } else {
@@ -1604,9 +1898,8 @@ index 0000000000..4266dfa306
 +        let directory = if root == global.primary_root {
 +            global.directory.clone()
 +        } else {
-+            registered_directory(&global.directory, &root).ok_or(
-+                "Register this folder in Settings → ZedLink → Projects and Windows, then restart the gateway.",
-+            )?
++            registered_directory(&global.directory, &root)
++                .ok_or("Register this folder in Settings → ZedLink → Projects and Windows.")?
 +        };
 +        start_probe(directory, root, cx)?
 +    };
@@ -1623,6 +1916,10 @@ index 0000000000..4266dfa306
 +}
 +
 +fn expose_thread(state: &Rc<ProbeState>, thread: &Entity<AcpThread>, cx: &mut App) {
++    state
++        .awaiting_first_prompt
++        .borrow_mut()
++        .remove(&thread.entity_id());
 +    let id = thread.read(cx).session_id().to_string();
 +    if state.exposed_threads.borrow().contains(&id) {
 +        return;
@@ -6846,7 +7143,7 @@ index 62865a2a2a..3d3c1bbb26 100644
 +task.workspace = true
  telemetry.workspace = true
 diff --git a/crates/settings_ui/src/page_data.rs b/crates/settings_ui/src/page_data.rs
-index 82bdbbec38..21b7e50c6b 100644
+index 82bdbbec38..054aace16c 100644
 --- a/crates/settings_ui/src/page_data.rs
 +++ b/crates/settings_ui/src/page_data.rs
 @@ -1,11 +1,20 @@
@@ -6874,7 +7171,7 @@ index 82bdbbec38..21b7e50c6b 100644
 +};
 +use util::ResultExt as _;
 
-@@ -25,2 +34,80 @@ const DEFAULT_STRING: String = String::new();
+@@ -25,2 +34,88 @@ const DEFAULT_STRING: String = String::new();
  const DEFAULT_EMPTY_STRING: Option<&String> = Some(&DEFAULT_STRING);
 +const TAILSCALE_DNS_ADMIN_URL: &str = "https://login.tailscale.com/admin/dns";
 +
@@ -6883,6 +7180,10 @@ index 82bdbbec38..21b7e50c6b 100644
 +    configured: bool,
 +    #[serde(default)]
 +    projects_pending: bool,
++    discover: Option<bool>,
++    #[serde(default)]
++    open_projects: Vec<String>,
++    reconnect: Option<bool>,
 +    project_root: String,
 +    state_dir: String,
 +    targets: Vec<ZedLinkTargetStatus>,
@@ -6898,6 +7199,10 @@ index 82bdbbec38..21b7e50c6b 100644
 +    project_root: Option<String>,
 +    #[serde(default)]
 +    primary: bool,
++    #[serde(default)]
++    excluded: bool,
++    #[serde(default)]
++    share_new: bool,
 +    shared: Option<usize>,
 +    running: Option<usize>,
 +    attention: Option<usize>,
@@ -6955,11 +7260,11 @@ index 82bdbbec38..21b7e50c6b 100644
 +    }
 +}
 
-@@ -79,2 +166,3 @@ pub(crate) fn settings_data(cx: &App) -> Vec<SettingsPage> {
+@@ -79,2 +174,3 @@ pub(crate) fn settings_data(cx: &App) -> Vec<SettingsPage> {
          ai_page(cx),
 +        zedlink_page(),
          network_page(),
-@@ -84,2 +172,1838 @@ pub(crate) fn settings_data(cx: &App) -> Vec<SettingsPage> {
+@@ -84,2 +180,1896 @@ pub(crate) fn settings_data(cx: &App) -> Vec<SettingsPage> {
 
 +fn run_zedlink_in_terminal(
 +    action: &'static str,
@@ -7163,8 +7468,11 @@ index 82bdbbec38..21b7e50c6b 100644
 +            let mut action_message = None;
 +            if let Some(action) = action {
 +                let confirmation = match action {
-+                    "add-project" => Some(("Register this project?", "Register", "Existing sessions stay private until shared. Restart the gateway to apply the new project.")),
-+                    "remove-project" => Some(("Remove this project from ZedLink?", "Remove", "Restart the gateway to finish removing access. The folder and Zed conversations are preserved.")),
++                    "add-project" => Some(("Register this project?", "Register", "Remember this folder and allow paired devices to use enabled project controls when it opens. Existing conversations stay private until shared.")),
++                    "remove-project" => Some(("Remove this project from ZedLink?", "Remove", "Forget this registration and stop remote access. The folder and Zed conversations are preserved.")),
++                    "share-new" => Some(("Automatically share new conversations here?", "Enable", "Paired devices will see new top-level Agent and ACP conversations in this folder after your first message. Existing and restored sessions stay private. Stop sharing any thread in Zed.")),
++                    "exclude-project" => Some(("Disconnect this project?", "Exclude", "Sharing ends for this folder and automatic sharing will be turned off. Running turns stay in Zed.")),
++                    "include-project" => Some(("Allow this project again?", "Include", "Paired devices can use enabled project controls when this folder connects. Share conversations individually.")),
 +                    "restart-gateway-detached" => Some(("Restart the shared gateway?", "Restart", "All connected devices will briefly disconnect. Zed windows and running agents stay open.")),
 +                    "stop-gateway" => Some(("Stop the shared gateway?", "Stop", "All projects will become unavailable remotely until you start the gateway again.")),
 +                    _ => None,
@@ -7198,11 +7506,7 @@ index 82bdbbec38..21b7e50c6b 100644
 +                            .chars()
 +                            .take(600)
 +                            .collect::<String>();
-+                        action_message = Some((true, match action {
-+                            "add-project" => "Project registered. Share a conversation after the gateway loads the updated list.".to_string(),
-+                            "remove-project" => "Project removed from setup. Restart the gateway to finish disconnecting it.".to_string(),
-+                            _ => detail,
-+                        }));
++                        action_message = Some((true, if matches!(action, "add-project" | "remove-project") { detail.lines().last().unwrap_or_default().to_owned() } else { detail }));
 +                    }
 +                    Ok(output) => {
 +                        let detail = String::from_utf8_lossy(&output.stderr)
@@ -7397,7 +7701,7 @@ index 82bdbbec38..21b7e50c6b 100644
 +        .gap_2()
 +        .child(Label::new("Projects and Windows").size(LabelSize::Large))
 +        .child(
-+            Label::new("One gateway serves every registered project. Open each folder in a separate local window and share individual conversations with /remote-control.")
++            Label::new("One gateway serves all registered projects. Open one folder per window. Share individual conversations with /remote-control or opt in to automatic sharing below.")
 +                .size(LabelSize::Small)
 +                .color(Color::Muted),
 +        )
@@ -7428,7 +7732,10 @@ index 82bdbbec38..21b7e50c6b 100644
 +    match dashboard.status {
 +        Some(Ok(status)) if status.configured => {
 +            let primary_route = status.routes.iter().find(|route| route.primary);
-+            let mut open = std::collections::BTreeSet::new();
++            let mut open = status
++                .open_projects
++                .into_iter()
++                .collect::<std::collections::BTreeSet<_>>();
 +            let mut unsupported = 0;
 +            for project in crate::all_projects(settings_window.original_window.as_ref(), cx) {
 +                let project = project.read(cx);
@@ -7525,6 +7832,41 @@ index 82bdbbec38..21b7e50c6b 100644
 +                    .filter_map(|target| target.attention)
 +                    .sum::<usize>(),
 +            )));
++            let discover = status.discover.unwrap_or(true);
++            let reconnect = status.reconnect.unwrap_or(true);
++            if status.discover.is_some() {
++                let mut automation = h_flex().flex_wrap().gap_2();
++                for (action, label) in [
++                    if discover {
++                        ("discovery-off", "Discovery on")
++                    } else {
++                        ("discovery-on", "Discovery off")
++                    },
++                    if reconnect {
++                        ("reconnect-off", "Reconnect on")
++                    } else {
++                        ("reconnect-on", "Reconnect off")
++                    },
++                ] {
++                    automation = automation.child(
++                        Button::new(action, label)
++                            .style(ButtonStyle::Outlined)
++                            .disabled(dashboard.loading)
++                            .on_click(cx.listener(move |_, _, window, cx| {
++                                update_zedlink_gateway_dashboard(Some(action), window, cx)
++                            })),
++                    );
++                }
++                content = content.child(Divider::horizontal().my_2())
++                    .child(Label::new("Automation"))
++                    .child(automation)
++                    .child(Label::new("Discovery lists open folders across local Zed windows. Register once to remember a project. Reconnect restores its bridge on open. Closing the last window always disconnects it.")
++                        .size(LabelSize::Small).color(Color::Muted));
++                if !discover {
++                    open.clear();
++                    unsupported = 0;
++                }
++            }
 +            if status.projects_pending {
 +                content = content.child(
 +                    Label::new(
@@ -7558,10 +7900,17 @@ index 82bdbbec38..21b7e50c6b 100644
 +                    name.push_str(" · Default");
 +                }
 +                if local {
-+                    name.push_str(" · Open here");
++                    name.push_str(" · Open");
 +                }
 +                let detail = target.project_root.as_deref().unwrap_or("External bridge");
-+                let summary = if target.online {
++                let summary = if target.excluded {
++                    if target.online {
++                        "Excluded · disconnecting"
++                    } else {
++                        "Excluded"
++                    }
++                    .to_string()
++                } else if target.online {
 +                    if target.shared == Some(0) {
 +                        "No shared sessions · use /remote-control".to_string()
 +                    } else {
@@ -7576,12 +7925,12 @@ index 82bdbbec38..21b7e50c6b 100644
 +                    "Offline · check external bridge".to_string()
 +                } else if local && status.projects_pending {
 +                    "Offline · apply gateway changes first".to_string()
-+                } else if local && target.primary {
-+                    "Offline · check bridge settings and restart Zed".to_string()
++                } else if local && reconnect {
++                    "Waiting for bridge · check patched Zed".to_string()
 +                } else if local {
 +                    "Offline · use /remote-control to share".to_string()
 +                } else {
-+                    "Offline · open folder and use /remote-control".to_string()
++                    "Offline · open this folder in patched Zed".to_string()
 +                };
 +                content = content.child(zedlink_status_row(
 +                    name,
@@ -7589,36 +7938,50 @@ index 82bdbbec38..21b7e50c6b 100644
 +                    summary,
 +                    target.online.then_some(true),
 +                ));
-+                if !target.primary
-+                    && let Some(path) = target.project_root.clone()
-+                    && let Some(id) = target.id.clone()
-+                {
-+                    content = content.child(
-+                        h_flex().justify_end().child(
-+                            Button::new(
-+                                SharedString::from(format!("remove-{id}")),
-+                                format!("Remove {}", target.label),
-+                            )
-+                            .style(ButtonStyle::Outlined)
-+                            .disabled(dashboard.loading)
-+                            .on_click(cx.listener(
-+                                move |_, _, window, cx| {
++                if let (Some(path), Some(id)) = (&target.project_root, &target.id) {
++                    let mut actions = Vec::new();
++                    if status.discover.is_some() {
++                        if target.excluded {
++                            actions.push(("include-project", "Include project"));
++                        } else {
++                            actions.push(if target.share_new {
++                                ("manual-share", "Stop auto-sharing new sessions")
++                            } else {
++                                ("share-new", "Auto-share new sessions")
++                            });
++                            actions.push(("exclude-project", "Exclude"));
++                        }
++                    }
++                    if !target.primary {
++                        actions.push(("remove-project", "Forget project"));
++                    }
++                    let mut buttons = h_flex().flex_wrap().gap_2().justify_end();
++                    for (action, label) in actions {
++                        let id = id.clone();
++                        let path = path.clone();
++                        buttons = buttons.child(
++                            Button::new(SharedString::from(format!("{action}-{id}")), label)
++                                .style(ButtonStyle::Outlined)
++                                .disabled(
++                                    dashboard.loading || (action == "share-new" && !reconnect),
++                                )
++                                .on_click(cx.listener(move |_, _, window, cx| {
 +                                    update_zedlink_projects(
-+                                        Some("remove-project"),
++                                        Some(action),
 +                                        Some(id.clone()),
 +                                        Some(path.clone()),
 +                                        window,
 +                                        cx,
 +                                    );
-+                                },
-+                            )),
-+                        ),
-+                    );
++                                })),
++                        );
++                    }
++                    content = content.child(buttons);
 +                }
 +            }
 +            if !open.is_empty() {
-+                content = content
-+                    .child(Label::new("Open in this editor · unregistered").color(Color::Muted));
++                content =
++                    content.child(Label::new("Open in Zed · unregistered").color(Color::Muted));
 +            }
 +            for path in open {
 +                content = content.child(
