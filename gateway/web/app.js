@@ -1,7 +1,7 @@
 "use strict";
 
 const $ = (id) => document.getElementById(id);
-const UI_BUILD = "2026.12.14.2";
+const UI_BUILD = "2026.12.15.1";
 const state = {
   gatewayId: null,
   token: null,
@@ -882,7 +882,7 @@ async function rpc(method, params = {}, requestId = crypto.randomUUID()) {
       method: "POST", cache: "no-store", redirect: "error", signal: controller.signal,
       headers: { "Content-Type": "application/json", "Authorization": `Bearer ${state.token}` },
       body: JSON.stringify({ version: 1, request_id: requestId, method, params,
-        ...(method !== "instance.list" && state.targetId ? { target_id: state.targetId } : {}) }),
+        ...(method !== "instance.list" && !method.startsWith("notifications.") && state.targetId ? { target_id: state.targetId } : {}) }),
     });
     data = await response.json();
     const recovered = state.gatewayReachable === false;
@@ -911,6 +911,7 @@ async function rpc(method, params = {}, requestId = crypto.randomUUID()) {
   if (response.status === 401) {
     closeEventStream();
     state.token = null;
+    resetActivity();
     resetImages();
     $("monitor").close();
     clearThreadSettings();
@@ -1049,6 +1050,7 @@ function startEventStream() {
     } catch (error) {
       if (error.code === "UNAUTHENTICATED") {
         state.token = null;
+        resetActivity();
         resetImages();
         $("monitor").close();
         clearThreadSettings();
@@ -1111,6 +1113,7 @@ async function loadGateway() {
     discovered = true;
     state.gatewayReachable = true;
     state.gatewayId = result.gateway_id;
+    state.hasInbox = result.gateway_capabilities?.includes("notifications.inbox") === true;
     $("gateway-id").textContent = result.gateway_id;
     $("mobile-gateway-id").textContent = result.gateway_id;
     $("pair-origin").textContent = location.origin;
@@ -1284,15 +1287,40 @@ function resetTargetSession() {
 
 let connectGeneration = 0;
 let lastOverviewAt = 0;
+let overviewRevision = 0;
+const syncTimes = new Map();
+
+function mergeOverview(targets) {
+  const now = Date.now();
+  return targets.map(target => {
+    const previous = state.targets.find(row => row.target_id === target.target_id);
+    if (target.available && Array.isArray(target.threads)) {
+      syncTimes.set(target.target_id, now);
+    } else if (target.available && previous?.instance_id && previous.instance_id === target.instance_id &&
+               previous.epoch === target.epoch && Array.isArray(previous.threads)) {
+      return {...target, threads: previous.threads, stale: true};
+    }
+    return target;
+  });
+}
+
 async function refreshOverview() {
   if (Date.now() - lastOverviewAt < 5000) return;
   lastOverviewAt = Date.now();
   const generation = connectGeneration;
   const gateway = state.gatewayId;
+  const revision = ++overviewRevision;
+  if (state.hasInbox || $("monitor").open) void refreshActivity();
   try {
     const registry = await rpc("instance.list", { include_sessions: true });
     if (generation !== connectGeneration || gateway !== state.gatewayId || !state.token || !Array.isArray(registry.targets)) return;
-    state.targets = registry.targets;
+    if (revision !== overviewRevision) return;
+    const offline = registry.targets.filter(row => !row.available &&
+      state.targets.some(old => old.target_id === row.target_id && old.available));
+    state.targets = mergeOverview(registry.targets);
+    if (offline.length && !$("notice").textContent) {
+      notice(offline.map(row => row.label).join(", ") + " went offline. Check the desktop Zed window.");
+    }
     const previousRole = state.readOnly;
     state.readOnly = !!registry.read_only;
     if (previousRole !== state.readOnly) {
@@ -1301,9 +1329,11 @@ async function refreshOverview() {
     }
     renderTargets();
     renderThreads();
+    renderInboxEvents();
   } catch {
     if (generation !== connectGeneration || gateway !== state.gatewayId) return;
-    state.targets = state.targets.map(({threads, ...target}) => target);
+    if (revision !== overviewRevision) return;
+    state.targets = state.targets.map(target => ({...target, stale: true}));
     renderThreads();
   }
 }
@@ -1325,10 +1355,28 @@ async function connect(destination = null) {
       throw new Error("This gateway has no configured Zed targets.");
     }
     state.readOnly = !!registry.read_only;
-    state.targets = registry.targets.filter((target) => typeof target.target_id === "string" && typeof target.label === "string");
+    state.targets = mergeOverview(registry.targets.filter(target => typeof target.target_id === "string" && typeof target.label === "string"));
+    const eventID = new URLSearchParams(location.search).get("event");
+    if (eventID) {
+      history.replaceState(null, "", location.pathname);
+      const feed = await refreshActivity();
+      if (generation !== connectGeneration) return;
+      const event = feed?.events.find(row => row.id === eventID);
+      if (event) destination = activityDestination(event);
+      if (!destination) {
+        resetTargetSession();
+        renderTargets();
+        renderThreads();
+        connection("Select a shared session");
+        notice("This alert has expired or its session is no longer shared.");
+        return;
+      }
+    } else if (state.hasInbox) {
+      void refreshActivity();
+    }
     const requestedTarget = new URLSearchParams(location.search).get("target");
     const savedTarget = safeStore.read(targetKey());
-    const preferred = requestedTarget || state.targetId || savedTarget || registry.default_target_id;
+    const preferred = destination?.target_id || requestedTarget || state.targetId || savedTarget || registry.default_target_id;
     const selected = preferred ? state.targets.find((target) => target.target_id === preferred) : state.targets[0];
     if (!selected) {
       resetTargetSession();
@@ -1394,6 +1442,8 @@ async function connect(destination = null) {
     }
     if (requestedThread && state.threads.some((thread) => thread.thread_id === requestedThread)) {
       await selectThread(requestedThread);
+      if (generation !== connectGeneration) return;
+      if (destination?.eventID && state.threadId === requestedThread) void saveActivity({read: [destination.eventID]});
       history.replaceState(null, "", location.pathname);
     }
     if (generation !== connectGeneration) return;
@@ -1586,6 +1636,20 @@ function renderAgentPicker() {
   const available = state.createOptions?.scope === agentPickerScope();
   const agents = available ? state.createOptions.agents : [];
   const list = $("agent-picker-options");
+  const workspace = $("create-workspace");
+  $("create-workspace-field").hidden = agentPickerMode !== "new" || state.targets.length < 2;
+  workspace.disabled = state.creatingThread || !!pending;
+  const choices = state.targets.map(row => [row.target_id, row.label, !!row.available && !row.stale]);
+  const key = JSON.stringify(choices);
+  if (workspace.dataset.choices !== key) {
+    workspace.dataset.choices = key;
+    workspace.replaceChildren(...choices.map(([id, label, available]) => {
+      const option = new Option(label + (available ? "" : " · unavailable"), id);
+      option.disabled = !available;
+      return option;
+    }));
+  }
+  workspace.value = state.targetId || "";
   $("agent-picker-title").textContent = agentPickerMode === "new" ? "New chat with" : "Switch agent";
   $("create-session").classList.toggle("hidden", !pending);
   $("create-session").disabled = !pending || state.creatingThread || !state.live || !state.capabilities.includes("thread.create");
@@ -1699,7 +1763,26 @@ function openAgentPicker(event) {
   else loadCreateOptions();
   positionAgentPicker();
 }
+$("create-workspace").addEventListener("change", async event => {
+  const target = state.targets.find(row => row.target_id === event.target.value);
+  if (!target?.available || target.stale || !target.instance_id || !target.epoch ||
+      target.target_id === state.targetId || state.creatingThread || pendingCreation()) return;
+  if (state.pending || state.uploads.length || state.contextPaths.length) {
+    event.target.value = state.targetId;
+    notice("Finish the pending message or remove attachments before switching workspaces.");
+    return;
+  }
+  resetTargetSession();
+  history.replaceState(null, "", location.pathname);
+  const next = connect({target_id: target.target_id, instance_id: target.instance_id, epoch: target.epoch});
+  const generation = connectGeneration;
+  await next;
+  if (generation !== connectGeneration || !state.live || state.targetId !== target.target_id) return;
+  if ($("new-session").disabled) return notice("Enable session creation for this workspace in desktop Zed.");
+  openAgentPicker({currentTarget: $("new-session")});
+});
 $("agent-picker").addEventListener("keydown", event => {
+  if (event.target === $("create-workspace")) return;
   if (event.key === "Escape") { event.preventDefault(); closeAgentPicker(true); return; }
   if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) return;
   event.preventDefault();
@@ -1906,6 +1989,171 @@ function switchProjectSession(destination) {
   connect(destination);
 }
 
+let activityFeed = null;
+let activityRevision = 0;
+let savingActivity = false;
+const eventLabels = {
+  approval: "Approval needed", input: "Input needed", completed: "Turn completed", cancelled: "Turn cancelled",
+  request_limit: "Request limit reached", output_limit: "Output limit reached", stopped: "Turn stopped",
+  failed: "Request failed", refused: "Request refused",
+};
+
+function toggleActivity(open) {
+  $("activity-panel").hidden = !open;
+  $("monitor-grid").hidden = open;
+  $("activity-open").setAttribute("aria-expanded", String(open));
+  if (open) {
+    renderInboxEvents();
+    void refreshActivity();
+  }
+}
+
+function resetActivity() {
+  activityRevision++;
+  activityFeed = null;
+  syncTimes.clear();
+  $("activity-options").open = false;
+  $("activity-options").hidden = true;
+  $("activity-mutes").replaceChildren();
+  $("activity-events").replaceChildren();
+  $("activity-search").value = "";
+  $("activity-open").textContent = "Activity inbox";
+  $("activity-status").textContent = "";
+  navigator.clearAppBadge?.().catch(() => {});
+}
+
+function activityDestination(event) {
+  const target = state.targets.find(row => row.target_id === event.target);
+  if (!target?.available || target.stale || target.instance_id !== event.instance || target.epoch !== event.epoch) return null;
+  if (target.threads && !target.threads.some(row => row.thread_id === event.thread)) return null;
+  return {target_id: event.target, instance_id: event.instance, epoch: event.epoch, thread_id: event.thread, eventID: event.id};
+}
+
+async function refreshActivity() {
+  if (!state.token || savingActivity) return;
+  const revision = ++activityRevision;
+  const gateway = state.gatewayId;
+  try {
+    const feed = await rpc("notifications.inbox");
+    if (revision !== activityRevision || gateway !== state.gatewayId || !state.token) return;
+    if (feed.gateway_id !== gateway || !Array.isArray(feed.events)) throw new Error("Invalid inbox");
+    activityFeed = {...feed, read: new Set(feed.read || [])};
+    state.hasInbox = true;
+    $("activity-status").textContent = feed.push_failures ? "Failed push attempts since gateway start: " + feed.push_failures : "";
+    $("activity-options").hidden = !feed.preferences;
+    const unread = feed.events.filter(event => !activityFeed.read.has(event.id)).length;
+    $("activity-open").textContent = unread ? "Activity inbox · " + unread + " unread" : "Activity inbox";
+    $("activity-read").disabled = !feed.preferences || !unread;
+    if (unread) navigator.setAppBadge?.(unread).catch(() => {});
+    else navigator.clearAppBadge?.().catch(() => {});
+    renderInboxEvents();
+    return feed;
+  } catch (error) {
+    if (revision !== activityRevision || !state.token) return;
+    activityFeed = null;
+    $("activity-events").replaceChildren();
+    $("activity-options").hidden = true;
+    $("activity-read").disabled = true;
+    $("activity-status").textContent = error.code === "UNSUPPORTED_CAPABILITY"
+      ? "Update the gateway to enable the activity inbox." : "Activity unavailable. Reopen the inbox to retry.";
+  }
+}
+
+async function saveActivity(params) {
+  if (savingActivity || !state.token || !activityFeed?.preferences) return;
+  const revision = ++activityRevision;
+  savingActivity = true;
+  try {
+    await rpc("notifications.update", params);
+    if (revision !== activityRevision) return;
+    if (params.preferences) $("activity-options").open = false;
+  } catch {
+    if (revision === activityRevision) $("activity-status").textContent = "Could not save changes. Try again.";
+    return;
+  } finally { savingActivity = false; }
+  await refreshActivity();
+}
+
+function renderInboxEvents() {
+  if (!activityFeed || $("activity-panel").hidden) return;
+  const query = $("activity-search").value.trim().toLocaleLowerCase();
+  const list = $("activity-events");
+  const active = document.activeElement?.dataset.event;
+  const rows = [];
+  for (const event of activityFeed.events) {
+    const destination = activityDestination(event);
+    const target = state.targets.find(row => row.target_id === event.target);
+    const thread = destination && target.threads?.find(row => row.thread_id === event.thread);
+    const title = eventLabels[event.kind] || "Session activity";
+    const meta = [target?.label, thread?.agent?.name, thread?.title].filter(Boolean).join(" · ");
+    if (!(title + " " + meta).toLocaleLowerCase().includes(query)) continue;
+    const button = controlElement("button", "activity-event");
+    button.type = "button";
+    button.dataset.event = event.id;
+    button.dataset.unread = String(!activityFeed.read.has(event.id));
+    button.disabled = !destination;
+    button.append(controlElement("strong", "", title), controlElement("span", "", meta),
+      controlElement("small", "", (button.dataset.unread === "true" ? "Unread · " : "") +
+        new Date(event.created * 1000).toLocaleString() + (destination ? "" : " · Session unavailable")));
+    button.addEventListener("click", () => {
+      const current = activityDestination(event);
+      if (!current) return;
+      $("monitor").close();
+      showMobileView("sessions");
+      switchProjectSession(current);
+    });
+    rows.push(button);
+  }
+  if (!rows.length) rows.push(controlElement("p", "muted", query ? "No matching alerts" : "No recent alerts"));
+  list.replaceChildren(...rows);
+  if (active) rows.find(row => row.dataset.event === active)?.focus({preventScroll: true});
+}
+
+for (const id of ["quiet-start", "quiet-end"]) {
+  for (let hour = 0; hour < 24; hour++) $(id).add(new Option(String(hour).padStart(2, "0") + ":00", hour));
+}
+$("activity-open").addEventListener("click", () => toggleActivity($("activity-panel").hidden));
+$("activity-search").addEventListener("input", renderInboxEvents);
+$("activity-read").addEventListener("click", () => {
+  if (activityFeed) void saveActivity({read: activityFeed.events.map(event => event.id)});
+});
+$("activity-options").addEventListener("toggle", () => {
+  if (!$("activity-options").open || !activityFeed?.preferences) return;
+  const prefs = activityFeed.preferences;
+  $("activity-important").checked = prefs.attention_only;
+  $("quiet-start").value = prefs.quiet_start;
+  $("quiet-end").value = prefs.quiet_end;
+  const choices = new Map();
+  for (const target of state.targets) {
+    const key = target.target_id;
+    choices.set(JSON.stringify([key, "workspace", ""]), target.label);
+    for (const thread of target.threads || []) {
+      const agent = normalizeAgent(thread.agent);
+      choices.set(JSON.stringify([key, "agent", agent.name]), target.label + " · " + agent.name);
+      choices.set(JSON.stringify([key, "thread", thread.thread_id]), target.label + " · " + thread.title);
+    }
+  }
+  const muted = new Set(prefs.muted.map(key => JSON.stringify(key)));
+  for (const key of muted) if (!choices.has(key)) choices.set(key, "Unavailable session or workspace");
+  const list = $("activity-mutes");
+  list.replaceChildren();
+  for (const [key, name] of choices) {
+    const label = document.createElement("label");
+    const input = document.createElement("input");
+    input.type = "checkbox";
+    input.checked = muted.has(key);
+    input.value = key;
+    label.append(input, "Mute " + name);
+    list.append(label);
+  }
+});
+$("activity-form").addEventListener("submit", event => {
+  event.preventDefault();
+  const muted = [...$("activity-mutes").querySelectorAll("input:checked")].map(input => JSON.parse(input.value));
+  void saveActivity({preferences: {muted, attention_only: $("activity-important").checked,
+    quiet_start: Number($("quiet-start").value), quiet_end: Number($("quiet-end").value)}});
+});
+
 let monitorFilter = "all";
 function renderMonitor() {
   const dialog = $("monitor");
@@ -1918,7 +2166,7 @@ function renderMonitor() {
     const current = target.target_id === state.targetId;
     const sameInstance = current && (!target.instance_id || target.instance_id === state.instanceId)
       && (!target.epoch || target.epoch === state.epoch);
-    const available = navigator.onLine !== false && state.gatewayReachable !== false && target.available && (!current || (sameInstance && state.live));
+    const available = !target.stale && navigator.onLine !== false && state.gatewayReachable !== false && target.available && (!current || (sameInstance && state.live));
     const threads = sameInstance ? state.threads : target.threads;
     const sessions = available && Array.isArray(threads) ? threads.map(thread => ({thread, activity: sessionActivity(thread)})) : [];
     return { target, current, available, sessions, known: Array.isArray(threads) };
@@ -1953,9 +2201,11 @@ function renderMonitor() {
     const card = controlElement("section", "project-card");
     const label = state.targets.some(t => t !== target && t.label === target.label) ? target.label + " · " + target.target_id : target.label;
     const heading = controlElement("h3", "", label);
-    heading.append(controlElement("span", "", available ? String(rows.length) : "Offline"));
+    heading.append(controlElement("span", "", target.stale ? "Out of date" : available ? String(rows.length) : "Offline"));
     card.append(heading);
-    if (!rows.length) card.append(controlElement("p", "muted", !available ? "Project unavailable" :
+    const synced = syncTimes.get(target.target_id);
+    if (synced) card.append(controlElement("small", "muted", "Last sync " + new Date(synced).toLocaleTimeString()));
+    if (!rows.length) card.append(controlElement("p", "muted", target.stale ? "Refresh failed. Waiting for Zed to reconnect." : !available ? "Project unavailable" :
       !known ? "Session list unavailable" : "Share a chat with /remote-control in Zed."));
     for (const {thread, activity} of rows) {
       const button = controlElement("button", "monitor-session");
@@ -1993,13 +2243,15 @@ for (const dialog of document.querySelectorAll(".control-dialog")) {
   dialog.querySelector("[data-dismiss]").addEventListener("click", () => dialog.close());
 }
 for (const button of $("monitor").querySelectorAll("[data-status]")) {
-  button.addEventListener("click", () => { monitorFilter = button.dataset.status; renderMonitor(); });
+  button.addEventListener("click", () => { toggleActivity(false); monitorFilter = button.dataset.status; renderMonitor(); });
 }
 for (const id of ["open-monitor", "tab-monitor"]) {
   $(id).addEventListener("click", () => {
     if (!state.token) return;
     monitorFilter = "all";
+    toggleActivity(false);
     $("monitor").showModal();
+    void refreshActivity();
     renderMonitor();
     void refreshOverview();
   });
@@ -2056,9 +2308,10 @@ function renderThreads() {
       if (sessionObserved.has(id) && sessionObserved.get(id) !== stamp) sessionUpdated.add(id);
       sessionObserved.set(id, stamp);
       if (!`${target.label} ${thread.title || ""} ${agent.name} ${thread.thread_id}`.toLocaleLowerCase().includes(query)) continue;
+      if (target.stale && ["Needs attention", "Running"].includes(sessionFilter)) continue;
       counts.All++;
-      if (activity.attention) counts["Needs attention"]++;
-      if (activity.running) counts.Running++;
+      if (!target.stale && activity.attention) counts["Needs attention"]++;
+      if (!target.stale && activity.running) counts.Running++;
       if (pinned) counts.Pinned++;
       if (sessionFilter === "Pinned" && !pinned || sessionFilter === "Running" && !activity.running ||
           sessionFilter === "Needs attention" && !activity.attention) continue;
@@ -2066,7 +2319,7 @@ function renderThreads() {
       while (state.threads.some(item => item.thread_id === rowId) || destinations.has(rowId)) rowId = "_" + rowId;
       destinations.set(rowId, { ...target, thread_id: thread.thread_id, scope, id });
       sessions.push({ id: rowId, title: thread.title || "Untitled Agent thread", agent: agent.name, agentImage: agentImage(agent),
-        status: activity.label + activityTime(thread), active: false, pinned, running: !!activity.running, attention: !!activity.attention,
+        status: target.stale ? "Last known · refresh pending" : activity.label + activityTime(thread), active: false, pinned, running: !target.stale && !!activity.running, attention: !target.stale && !!activity.attention,
         updated: sessionUpdated.has(id), tag: "", seenAt: thread.last_activity_ms || 0 });
     }
     if (sessions.length) workspaces.push({ label: target.label + (state.targets.filter(t => t.label === target.label).length > 1 ? " · " + target.target_id : ""), sessions: sessions.sort((a,b) =>
@@ -2117,6 +2370,7 @@ function renderThreads() {
     onSelect: id => {
       const destination = destinations.get(id);
       if (!destination) return openSessionFromHistory(id);
+      if (destination.stale) return notice("Wait for the workspace to sync before opening this session.");
       switchProjectSession(destination);
     },
     onPin: id => {
@@ -4125,6 +4379,19 @@ function renderThreadSettings() {
   $("native-settings-heading").textContent = state.threadId ? agent.name : "Session";
   $("refresh-options").disabled = !state.threadId || !state.live || !!state.settingsBusy || !state.capabilities.includes("thread.settings");
   renderAgentOptions(selectors);
+  const features = [
+    ["Image upload", "thread.attachments"], ["Image viewing", "thread.image"],
+    ["Approvals", "approval.respond"], ["Input requests", "elicitation.respond"], ["Subagents", "thread.subagents"],
+  ].map(([name, capability]) => [name, state.capabilities.includes(capability) ? "Available" : "Unavailable"]);
+  if (settings?.supports_images === false) features[0][1] = "Unsupported by model";
+  else if (state.capabilities.includes("thread.attachments") && settings?.supports_images == null) features[0][1] = "Model support unknown";
+  features.push(["Commands", state.commands.map(command => "/" + command.name).join(", ") || "None reported"],
+    ["Activity history", state.hasInbox ? "Available" : "Check gateway version"]);
+  $("feature-list").replaceChildren(...features.map(([name, value]) => {
+    const row = controlElement("div", "settings-row");
+    row.append(controlElement("span", "", name), controlElement("strong", "", value));
+    return row;
+  }));
   const model = $("zed-model");
   model.closest(".setting-field").classList.toggle("hidden", hasModelPicker);
   $("zed-context-usage").closest(".settings-row").classList.toggle("hidden", external && !settings?.context_usage);
@@ -6257,6 +6524,7 @@ async function signOut() {
   safeStore.remove(pendingKey());
   safeStore.remove(selectedThreadKey());
   state.token = null;
+  resetActivity();
   $("monitor").close();
   state.pending = null;
   state.threadId = null;
@@ -6477,7 +6745,7 @@ if ("serviceWorker" in navigator) {
   window.addEventListener("load", () => navigator.serviceWorker.register("/service-worker.js")
     .catch(() => { /* HTTPS app remains usable without offline shell caching. */ }));
 }
-if ("clearAppBadge" in navigator) navigator.clearAppBadge().catch(() => {});
+
 function linkEmblem() {
   const emblem = $("show-sessions").querySelector("svg").cloneNode(true);
   emblem.classList.add("turn-emblem");

@@ -1,6 +1,6 @@
 use super::*;
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
 pub(super) struct Registration {
     pub device_id: Uuid,
     pub token: String,
@@ -98,7 +98,7 @@ impl Provider {
         Ok(token)
     }
 
-    pub async fn send(&self, registration: &Registration, body: &str) -> Result<PushOutcome> {
+    pub async fn send(&self, registration: &Registration, notice: &Notice) -> Result<PushOutcome> {
         let access = self.access_token().await?;
         let request = isahc::Request::post(format!(
             "https://fcm.googleapis.com/v1/projects/{}/messages:send",
@@ -108,7 +108,7 @@ impl Provider {
         .header("content-type", "application/json")
         .body(
             json!({"message": {
-                "token": registration.token, "notification":{"title":"ZedLink", "body":body},
+                "token": registration.token, "notification":{"title":"ZedLink", "body":notice.kind.body()}, "data":{"zedlink_event":notice.id},
                 "android":{"priority":"high","ttl":"120s"}
             }})
             .to_string(),
@@ -116,6 +116,9 @@ impl Provider {
         let mut response = self.client.send_async(request).await?;
         if response.status().is_success() {
             return Ok(PushOutcome::Sent);
+        }
+        if response.status().as_u16() == 503 {
+            return Ok(PushOutcome::Retry(Duration::from_secs(10)));
         }
         if response.status().as_u16() == 401 {
             *self.access.lock().await = None;

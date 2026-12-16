@@ -190,6 +190,18 @@ with ExitStack() as resources:
           throw Error("Unexpected fixture request");
         };
         renderThreadSettings();renderThreads();""")
+    js("""state.targets[1].instance_id = "other"; state.targets[1].epoch = "now";
+        agentPickerMode = "new"; renderAgentPicker()""")
+    assert js("""!$("create-workspace-field").hidden && $("create-workspace").options.length === 3 &&
+        $("create-workspace").options[2].disabled && $("create-workspace").value === state.targetId""")
+    assert js("""(() => {
+        const {threads, ...summary} = state.targets[1];
+        const [cached] = mergeOverview([summary]);
+        const [restarted] = mergeOverview([{...summary, epoch:"next"}]);
+        return cached.stale && cached.threads === threads && !restarted.threads &&
+            !activityDestination({target:"two", instance:"other", epoch:"old", thread:state.threadId});
+    })()""")
+    print("PASS: New chat workspace picker and stale session isolation after epoch change")
     for width in (1440, 390, 320):
         viewport(width, 844, width <= 760)
         js("showMobileView('sessions'); document.getElementById(innerWidth>760?'open-monitor':'tab-monitor').click()")

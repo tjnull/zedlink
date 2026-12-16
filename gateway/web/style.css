@@ -2259,3 +2259,23 @@ body[data-reading-theme="paper"] { --signal: #2354a2; --attention: #924309; }
 }
 #viewer-save { background: var(--action); color: var(--on-action); }
 #viewer-out, #viewer-in { font-size: 1.35rem; }
+
+#activity-open { flex: none; background: var(--soft); font-weight: 600; }
+#activity-panel { overflow: auto; overscroll-behavior: contain; }
+#monitor-grid[hidden], #activity-panel[hidden] { display: none; }
+.activity-tools, #activity-form { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+#activity-search { flex: 1 1 190px; min-width: 0; min-height: 44px; }
+#activity-panel summary, #agent-features summary { padding: 14px 0; cursor: pointer; }
+#activity-form label, #activity-form p, #activity-mutes { width: 100%; }
+#activity-form label { display: flex; align-items: center; gap: 12px; min-height: 44px; overflow-wrap: anywhere; }
+#activity-form input { flex: none; width: 20px; height: 20px; }
+#activity-form select { margin-left: auto; width: auto; }
+#activity-form button, #activity-read { background: var(--soft); padding: 8px 12px; }
+#activity-events button { width: 100%; text-align: left; display: grid; gap: 5px; padding: 12px; border-top: 1px solid var(--hairline); overflow-wrap: anywhere; }
+#activity-events small { color: var(--secondary); }
+#activity-events button[data-unread=true] { box-shadow: inset 3px 0 var(--signal); }
+#feature-list .settings-row { gap: 12px; overflow-wrap: anywhere; }
+#feature-list strong { text-align: right; }
+
+#create-workspace-field:not([hidden]) { display: grid; gap: 4px; margin: 8px 10px; font-size: .8125rem; color: var(--secondary); }
+#create-workspace { min-width: 0; width: 100%; min-height: 44px; }

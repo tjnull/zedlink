@@ -1,6 +1,6 @@
 "use strict";
 
-const SHELL_CACHE = "zedlink-shell-v104";
+const SHELL_CACHE = "zedlink-shell-v105";
 const SHELL = [
   "/",
   "/style.css",
@@ -51,6 +51,7 @@ self.addEventListener("push", (event) => {
   const thread = typeof data.thread_id === "string" ? data.thread_id : null;
   const target = typeof data.target_id === "string" ? data.target_id : null;
   const parameters = new URLSearchParams();
+  if (/^[0-9a-f]{64}$/.test(data.event)) parameters.set("event", data.event);
   if (target) parameters.set("target", target);
   if (thread) parameters.set("thread", thread);
   const url = parameters.size ? `/?${parameters}` : "/";
@@ -61,12 +62,12 @@ self.addEventListener("push", (event) => {
       icon: "/icons/icon-192.png",
       badge: "/icons/icon-192.png",
       data: { url },
-      ...(data.kind === "approval" ? {
+      ...(["approval", "input"].includes(data.kind) ? {
         requireInteraction: true,
         actions: [{ action: "review", title: "Review request" }],
       } : {}),
     }),
-    "setAppBadge" in self.navigator ? self.navigator.setAppBadge(1) : Promise.resolve(),
+    "setAppBadge" in self.navigator ? self.navigator.setAppBadge(Number.isInteger(data.unread) ? data.unread : 1) : Promise.resolve(),
   ]));
 });
 

@@ -97,6 +97,76 @@ impl Notice {
     }
 }
 
+#[derive(Clone, Default, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Preferences {
+    pub attention_only: bool,
+    pub quiet_start: u8,
+    pub quiet_end: u8,
+    pub muted: Vec<[String; 3]>,
+}
+
+impl Preferences {
+    pub fn valid(&self) -> bool {
+        self.quiet_start < 24
+            && self.quiet_end < 24
+            && self.muted.len() <= MAX_NOTICES
+            && self.muted.iter().all(|[target, kind, value]| {
+                !target.is_empty()
+                    && target.len() <= 64
+                    && value.len() <= 512
+                    && match kind.as_str() {
+                        "workspace" => value.is_empty(),
+                        "agent" | "thread" => !value.is_empty(),
+                        _ => false,
+                    }
+            })
+    }
+
+    pub fn silent(&self, notice: &Notice, agent: &str, now: u64) -> bool {
+        let hour = ((now / 3600) % 24) as u8;
+        let quiet = if self.quiet_start <= self.quiet_end {
+            (self.quiet_start..self.quiet_end).contains(&hour)
+        } else {
+            hour >= self.quiet_start || hour < self.quiet_end
+        };
+        quiet
+            || (self.attention_only
+                && matches!(
+                    notice.kind,
+                    NoticeKind::Completed | NoticeKind::Stopped | NoticeKind::Cancelled
+                ))
+            || self.muted.iter().any(|[target, kind, value]| {
+                target == &notice.scope.target
+                    && match kind.as_str() {
+                        "workspace" => true,
+                        "agent" => value == agent,
+                        "thread" => value == &notice.scope.thread,
+                        _ => false,
+                    }
+            })
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Update {
+    #[serde(default)]
+    pub read: Vec<String>,
+    pub preferences: Option<Preferences>,
+}
+
+impl Update {
+    pub fn valid(&self) -> bool {
+        self.read.len() <= MAX_NOTICES
+            && self
+                .read
+                .iter()
+                .all(|id| id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+            && self.preferences.as_ref().is_none_or(Preferences::valid)
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct Observation {
     pub status: String,
@@ -201,6 +271,31 @@ mod tests {
             epoch: "epoch".into(),
             thread: "same".into(),
         }
+    }
+
+    #[test]
+    fn alert_policy_scopes_muting_and_overnight_hours() {
+        let mut prefs = Preferences {
+            quiet_start: 22,
+            quiet_end: 6,
+            attention_only: true,
+            ..Default::default()
+        };
+        let mut event = Notice::new(&scope(), NoticeKind::Approval, "1", 0);
+        assert!(prefs.silent(&event, "Codex", 23 * 3600));
+        assert!(prefs.silent(&event, "Codex", 0));
+        assert!(!prefs.silent(&event, "Codex", 6 * 3600));
+        prefs
+            .muted
+            .push(["one".into(), "agent".into(), "Codex".into()]);
+        assert!(prefs.silent(&event, "Codex", 12 * 3600));
+        assert!(!prefs.silent(&event, "Claude", 12 * 3600));
+        event.scope.target = "other".into();
+        assert!(!prefs.silent(&event, "Codex", 12 * 3600));
+        event.kind = NoticeKind::Completed;
+        assert!(prefs.silent(&event, "Codex", 12 * 3600));
+        prefs.quiet_end = 24;
+        assert!(!prefs.valid());
     }
 
     #[test]

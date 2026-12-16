@@ -6,13 +6,13 @@ const vm = require("node:vm");
 const path = require("node:path");
 const handlers = {};
 const notifications = [];
-const navigated = [];
+const navigated = [], badges = [];
 const origin = "https://gateway.example.test";
 const client = { url: origin + "/", navigate: async url => navigated.push(url), focus: async () => {} };
 vm.runInNewContext(fs.readFileSync(path.join(__dirname, "../gateway/web/service-worker.js"), "utf8"), {
   URL, URLSearchParams, Promise,
   self: {
-    location: { origin }, navigator: { setAppBadge: async () => {} },
+    location: { origin }, navigator: { setAppBadge: async count => badges.push(count) },
     addEventListener: (name, callback) => handlers[name] = callback,
     registration: { showNotification: async (title, options) => notifications.push({ title, options }) },
     clients: { matchAll: async () => [client], openWindow: async url => navigated.push(url) },
@@ -39,5 +39,11 @@ async function dispatch(name, event) {
   await dispatch("push", { data: { json: () => { throw Error("Malformed payload"); } } });
   assert.equal(notifications[1].title, "ZedLink");
   assert.equal(notifications[1].options.actions, undefined);
+  const event = "ab".repeat(32);
+  await dispatch("push", { data: { json: () => ({ kind: "input", event, unread: 3 }) } });
+  assert.equal(badges.at(-1), 3);
+  assert.equal(notifications.at(-1).options.actions[0].action, "review");
+  await dispatch("notificationclick", { notification: { close() {}, data: notifications.at(-1).options.data } });
+  assert.equal(navigated.pop(), origin + "/?event=" + event);
   console.log("PASS: approval review action, exact route, same-origin navigation, generic malformed fallback; no automatic decisions");
 })().catch(error => { console.error(error); process.exitCode = 1; });

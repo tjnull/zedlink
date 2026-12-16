@@ -130,7 +130,7 @@ def command(window, draft, key="Return"):
     time.sleep(0.5)
 
 
-def browser_switch(origin, gateway_state, gateway_id, other_id, start_turns):
+def browser_switch(origin, gateway_state, gateway_id, other_id, start_turns, completions=None):
     from selenium import webdriver
     from selenium.webdriver.common.action_chains import ActionChains
     from selenium.webdriver.common.by import By
@@ -143,7 +143,7 @@ def browser_switch(origin, gateway_state, gateway_id, other_id, start_turns):
     options.add_argument("-headless")
     options.accept_insecure_certs = True  # Only for this disposable localhost certificate.
     download = gateway_state.parent / "downloads"
-    download.mkdir()
+    download.mkdir(exist_ok=True)
     options.set_preference("browser.download.folderList", 2)
     options.set_preference("browser.download.dir", str(download))
     options.set_preference("browser.download.alwaysOpenPanel", False)
@@ -175,6 +175,34 @@ def browser_switch(origin, gateway_state, gateway_id, other_id, start_turns):
                 model, effort))
 
         loaded("default", "")
+        if completions:
+            click("#open-monitor")
+            click("#activity-open")
+            wait.until(lambda driver: len(driver.find_elements(By.CSS_SELECTOR, ".activity-event[data-unread=true]")) == 2)
+            search = browser.find_element(By.ID, "activity-search")
+            search.send_keys("absent keyword")
+            wait.until(lambda driver: not driver.find_elements(By.CLASS_NAME, "activity-event"))
+            browser.execute_script("arguments[0].value='completed'; arguments[0].dispatchEvent(new Event('input'))", search)
+            click("#activity-options summary")
+            click("#activity-important")
+            click("#activity-form button")
+            wait.until(lambda driver: not driver.find_element(By.ID, "activity-options").get_attribute("open"))
+            other = completions[other_id]["id"]
+            click(f'.activity-event[data-event="{other}"]')
+            loaded(other_id, "")
+            click("#open-monitor")
+            click("#activity-open")
+            wait.until(lambda driver: driver.find_elements(By.CSS_SELECTOR, f'.activity-event[data-event="{other}"][data-unread=false]'))
+            assert len(browser.find_elements(By.CSS_SELECTOR, ".activity-event[data-unread=true]")) == 1
+            click("#activity-options summary")
+            assert browser.find_element(By.ID, "activity-important").is_selected()
+            browser.get(origin + "/?event=" + "0" * 64)
+            wait.until(lambda driver: "expired" in driver.find_element(By.ID, "notice").get_attribute("textContent"))
+            assert not browser.find_elements(By.CSS_SELECTOR, ".thread-item.active")
+            browser.get(origin + "/?event=" + completions["default"]["id"])
+            loaded("default", "")
+            print("PASS browser activity search, preferences, exact project routing, expired event rejection and read receipt")
+            return
         browser.find_element(By.ID, "prompt").send_keys("First workspace draft")
         click("#open-monitor")
         wait.until(lambda driver: len(driver.find_elements(By.CLASS_NAME, "monitor-session")) == 2)
@@ -479,6 +507,17 @@ def exercise(root):
                 assert admin(state / "gateway", "access", device["device_id"], "view")["read_only"]
                 assert inbox() == alerts
                 assert admin(state / "gateway", "access", device["device_id"], "control")["updated"]
+                prefs = {"attention_only": False, "quiet_start": 0, "quiet_end": 0,
+                         "muted": [[other["id"], "thread", two["thread_id"]]]}
+                first_read = [completions[first["id"]]["id"]]
+                assert paired(first, "notifications.update", {"read": first_read, "preferences": prefs})["result"]["updated"]
+                result = paired(first, "notifications.inbox")["result"]
+                assert result["read"] == first_read and result["preferences"] == prefs
+                assert result["silenced"] == [completions[other["id"]]["id"]]
+                bad = dict(request, method="notifications.update", params={"preferences": dict(prefs, quiet_start=24)})
+                assert http(origin, context, "/v1/rpc", "POST", bad, device["token"])[0] == 400
+                browser_switch(origin, state / "gateway", device["gateway_id"], other["id"], None, completions)
+                assert paired(first, "notifications.inbox")["result"]["read"] == first_read
                 assert paired(other, "thread.unexpose", two)["result"]["outcome"] == "unexposed"
                 until(lambda: inbox() == [completions[first["id"]]])
                 print("PASS authenticated multi-project alert inbox, matching native epochs, deduplication and exposure filtering")
@@ -499,6 +538,9 @@ def exercise(root):
                     until(lambda: inbox() == exact)
                     time.sleep(2.2)
                     assert inbox() == exact
+                    result = paired(first, "notifications.inbox")["result"]
+                    assert result["read"] == first_read and result["preferences"] == prefs
+                    assert not result["silenced"]
                 print("PASS restarting the disposable gateway retained pairings and one visible alert without replay")
 
 

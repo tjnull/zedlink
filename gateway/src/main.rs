@@ -1,4 +1,5 @@
 mod agent_artwork;
+mod delivery;
 mod fcm;
 mod notices;
 
@@ -74,7 +75,8 @@ struct Inner {
     route_origins: Vec<String>,
     tls_identities: Vec<TlsIdentity>,
     persisted: Mutex<Persisted>,
-    visible_notice_scopes: Mutex<HashSet<ThreadScope>>,
+    visible_notice_scopes: Mutex<HashMap<ThreadScope, String>>,
+    push_failures: Mutex<HashMap<Uuid, u64>>,
     pairing: Mutex<Option<Pairing>>,
     pairing_updates: broadcast::Sender<PairingUpdate>,
     probe_limit: Arc<Semaphore>,
@@ -122,6 +124,10 @@ struct ApnsDevice {
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct Device {
+    #[serde(default)]
+    preferences: notices::Preferences,
+    #[serde(default)]
+    read: HashSet<String>,
     #[serde(default)]
     read_only: bool,
     id: Uuid,
@@ -183,6 +189,7 @@ struct NotificationTestRequest {
 }
 
 enum PushOutcome {
+    Retry(Duration),
     Sent,
     Stale,
     Failed,
@@ -667,6 +674,7 @@ impl ApnsProvider {
         body: &str,
         gateway_id: &str,
         notice: Option<&Notice>,
+        unread: Option<usize>,
     ) -> PushOutcome {
         if !valid_apns_token(&registration.token) {
             return PushOutcome::Failed;
@@ -679,7 +687,10 @@ impl ApnsProvider {
         } else {
             "api.push.apple.com"
         };
-        let (payload, expiration, collapse_id) = apns_payload(body, gateway_id, notice);
+        let (mut payload, expiration, collapse_id) = apns_payload(body, gateway_id, notice);
+        if let Some(count) = unread {
+            payload["aps"]["badge"] = json!(count);
+        }
         let mut request =
             isahc::Request::post(format!("https://{host}/3/device/{}", registration.token))
                 .header("authorization", format!("bearer {token}"))
@@ -697,6 +708,9 @@ impl ApnsProvider {
         match tokio::time::timeout(PUSH_TIMEOUT, self.client.send_async(request)).await {
             Ok(Ok(response)) if response.status().is_success() => PushOutcome::Sent,
             Ok(Ok(response)) if response.status().as_u16() == 410 => PushOutcome::Stale,
+            Ok(Ok(response)) if response.status().as_u16() == 503 => {
+                PushOutcome::Retry(Duration::from_secs(10))
+            }
             _ => PushOutcome::Failed,
         }
     }
@@ -853,7 +867,8 @@ impl Gateway {
             route_origins,
             tls_identities,
             persisted: Mutex::new(persisted),
-            visible_notice_scopes: Mutex::new(HashSet::new()),
+            visible_notice_scopes: Mutex::new(HashMap::new()),
+            push_failures: Mutex::new(HashMap::new()),
             pairing: Mutex::new(None),
             pairing_updates,
             probe_limit: Arc::new(Semaphore::new(16)),
@@ -1164,7 +1179,10 @@ impl Gateway {
                     save(&self.0.directory, &next)?;
                     *persisted = next;
                 }
-                json!({"revoked":persisted.devices.len()!=before})
+                let revoked = persisted.devices.len() != before;
+                drop(persisted);
+                self.0.push_failures.lock().await.remove(&id);
+                json!({"revoked":revoked})
             }
             _ => json!({"error":"INVALID_REQUEST"}),
         };
@@ -1188,8 +1206,8 @@ impl Gateway {
         &self,
         record: &PushSubscription,
         body: &str,
-        thread_id: Option<&str>,
-        target_id: Option<&str>,
+        notice: Option<&Notice>,
+        unread: Option<usize>,
     ) -> PushOutcome {
         let private_key = self.0.persisted.lock().await.vapid_private_key.clone();
         let signature = match VapidSignatureBuilder::from_base64(&private_key, &record.subscription)
@@ -1201,10 +1219,10 @@ impl Gateway {
         let payload = json!({
             "title": "ZedLink",
             "body": body,
-            "tag": thread_id.map_or_else(|| "zedlink-test".to_owned(), |id| format!("zedlink-thread-{id}")),
-            "thread_id": thread_id,
-            "target_id": target_id,
-            "kind": if body == NoticeKind::Approval.body() { "approval" } else { "status" },
+            "tag": notice.map_or("zedlink-test", |event| event.id.as_str()),
+            "event": notice.map(|event| &event.id),
+            "unread": unread,
+            "kind": notice.map(|event| event.kind),
         });
         let encoded = match serde_json::to_vec(&payload) {
             Ok(encoded) => encoded,
@@ -1213,11 +1231,13 @@ impl Gateway {
         let mut builder = WebPushMessageBuilder::new(&record.subscription);
         builder.set_payload(ContentEncoding::Aes128Gcm, &encoded);
         builder.set_ttl(300);
-        builder.set_urgency(if body == NoticeKind::Approval.body() {
-            Urgency::High
-        } else {
-            Urgency::Normal
-        });
+        builder.set_urgency(
+            if notice.is_some_and(|n| matches!(n.kind, NoticeKind::Approval | NoticeKind::Input)) {
+                Urgency::High
+            } else {
+                Urgency::Normal
+            },
+        );
         builder.set_vapid_signature(signature);
         let message = match builder.build() {
             Ok(message) => message,
@@ -1225,6 +1245,9 @@ impl Gateway {
         };
         match tokio::time::timeout(PUSH_TIMEOUT, self.0.push_client.send(message)).await {
             Ok(Ok(())) => PushOutcome::Sent,
+            Ok(Err(WebPushError::ServerError { retry_after, .. })) => {
+                PushOutcome::Retry(retry_after.unwrap_or(Duration::from_secs(10)))
+            }
             Ok(Err(WebPushError::EndpointNotFound(_) | WebPushError::EndpointNotValid(_))) => {
                 PushOutcome::Stale
             }
@@ -1232,89 +1255,77 @@ impl Gateway {
         }
     }
 
-    async fn notify_all(&self, notice: &Notice) {
-        let body = notice.kind.body();
-        let target_id = &notice.scope.target;
-        let thread_id = &notice.scope.thread;
-        let persisted = self.0.persisted.lock().await;
-        let subscriptions = persisted.push_subscriptions.clone();
-        let apns_devices = persisted.apns_devices.clone();
-        let fcm_devices = persisted.fcm_devices.clone();
-        let gateway_id = persisted.gateway_id.to_string();
-        drop(persisted);
-        let mut stale = HashSet::new();
-        for record in subscriptions {
-            if matches!(
-                self.send_push(&record, body, Some(thread_id), Some(target_id))
-                    .await,
-                PushOutcome::Stale
-            ) {
-                stale.insert(record.subscription.endpoint);
+    async fn update_inbox(&self, device_id: Uuid, update: notices::Update) -> Result<()> {
+        let visible = self.0.visible_notice_scopes.lock().await;
+        let mut persisted = self.0.persisted.lock().await;
+        let mut next = persisted.clone();
+        let device = next
+            .devices
+            .iter_mut()
+            .find(|device| device.id == device_id)
+            .context("device removed")?;
+        if let Some(preferences) = update.preferences {
+            device.preferences = preferences;
+        }
+        let now = unix_seconds();
+        for event in &next.notice_history {
+            if visible.contains_key(&event.scope)
+                && !event.expired(now)
+                && update.read.contains(&event.id)
+            {
+                device.read.insert(event.id.clone());
             }
         }
-        if !stale.is_empty() {
-            let mut persisted = self.0.persisted.lock().await;
-            let mut next = persisted.clone();
-            next.push_subscriptions
-                .retain(|record| !stale.contains(&record.subscription.endpoint));
-            if save(&self.0.directory, &next).is_ok() {
-                *persisted = next;
-            }
-        }
-        if let Some(provider) = &self.0.fcm {
-            for registration in fcm_devices {
-                if matches!(
-                    provider.send(&registration, body).await,
-                    Ok(PushOutcome::Stale)
-                ) {
-                    let mut persisted = self.0.persisted.lock().await;
-                    let mut next = persisted.clone();
-                    next.fcm_devices.retain(|row| {
-                        row.device_id != registration.device_id || row.token != registration.token
-                    });
-                    if save(&self.0.directory, &next).is_ok() {
-                        *persisted = next;
-                    }
-                }
-            }
-        }
-        if let Some(provider) = &self.0.apns {
-            let mut expired = HashSet::new();
-            for registration in apns_devices {
-                if matches!(
-                    provider
-                        .send(&registration, body, &gateway_id, Some(notice))
-                        .await,
-                    PushOutcome::Stale
-                ) {
-                    expired.insert(registration.token);
-                }
-            }
-            if !expired.is_empty() {
-                let mut persisted = self.0.persisted.lock().await;
-                let mut next = persisted.clone();
-                next.apns_devices
-                    .retain(|registration| !expired.contains(&registration.token));
-                if save(&self.0.directory, &next).is_ok() {
-                    *persisted = next;
-                }
-            }
-        }
+        save(&self.0.directory, &next)?;
+        *persisted = next;
+        Ok(())
     }
 
     async fn notice_inbox(&self, device_id: Uuid) -> Value {
+        let failures = self
+            .0
+            .push_failures
+            .lock()
+            .await
+            .get(&device_id)
+            .copied()
+            .unwrap_or_default();
         let visible = self.0.visible_notice_scopes.lock().await;
         let persisted = self.0.persisted.lock().await;
+        let Some(device) = persisted
+            .devices
+            .iter()
+            .find(|device| device.id == device_id)
+        else {
+            return Value::Null;
+        };
         let now = unix_seconds();
-        let events = persisted
+        let mut read = vec![];
+        let mut silenced = vec![];
+        let mut events = vec![];
+        for event in persisted
             .notice_history
             .iter()
             .rev()
-            .filter(|notice| !notice.expired(now) && visible.contains(&notice.scope))
-            .collect::<Vec<_>>();
+            .filter(|event| !event.expired(now))
+        {
+            let Some(agent) = visible.get(&event.scope) else {
+                continue;
+            };
+            if device.read.contains(&event.id) {
+                read.push(&event.id);
+            }
+            if device.preferences.silent(event, agent, event.created)
+                || device.preferences.silent(event, agent, now)
+            {
+                silenced.push(&event.id);
+            }
+            events.push(event);
+        }
         json!({
             "gateway_id": persisted.gateway_id,
             "push_enabled": self.0.apns.is_some() && persisted.apns_devices.iter().any(|row| row.device_id == device_id),
+            "preferences": device.preferences, "read":read, "silenced":silenced, "push_failures":failures,
             "events": events,
         })
     }
@@ -1324,12 +1335,12 @@ impl Gateway {
         target: &ProbeTarget,
         previous: &HashMap<ThreadScope, Observation>,
     ) -> (
-        HashSet<ThreadScope>,
+        HashMap<ThreadScope, String>,
         HashMap<ThreadScope, Observation>,
         Vec<Notice>,
     ) {
         let mut observed = HashMap::new();
-        let mut visible = HashSet::new();
+        let mut visible = HashMap::new();
         let mut notices = Vec::new();
         let Some(list) = self
             .notice_probe(&target.id, "thread.list", json!({}))
@@ -1367,7 +1378,13 @@ impl Gateway {
                 epoch: epoch.to_owned(),
                 thread: id.to_owned(),
             };
-            visible.insert(scope.clone());
+            visible.insert(
+                scope.clone(),
+                thread["agent"]["name"]
+                    .as_str()
+                    .unwrap_or("Zed Agent")
+                    .to_owned(),
+            );
             let old = previous.get(&scope);
             if let Some((observation, events)) = self.observe_notices(&scope, thread, old).await {
                 notices.extend(notices::changes(
@@ -1502,34 +1519,7 @@ impl Gateway {
     }
 
     async fn notification_monitor(&self) {
-        let (sender, mut receiver) = tokio::sync::mpsc::channel::<Notice>(MAX_NOTICES);
-        let gateway = self.clone();
-        tokio::spawn(async move {
-            while let Some(notice) = receiver.recv().await {
-                let now = unix_seconds();
-                if now < notice.created || now - notice.created >= notice.kind.push_lifetime() {
-                    continue;
-                }
-                let scope = &notice.scope;
-                let params = json!({"instance_id":scope.instance, "epoch":scope.epoch});
-                let Some(list) = gateway
-                    .notice_probe(&scope.target, "thread.list", params)
-                    .await
-                else {
-                    continue;
-                };
-                if list["instance_id"] == scope.instance
-                    && list["epoch"] == scope.epoch
-                    && list["threads"].as_array().is_some_and(|threads| {
-                        threads
-                            .iter()
-                            .any(|thread| thread["thread_id"] == scope.thread)
-                    })
-                {
-                    gateway.notify_all(&notice).await;
-                }
-            }
-        });
+        let queues = self.delivery_queues();
         let mut previous = HashMap::new();
         let mut interval = tokio::time::interval(NOTIFICATION_POLL);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1546,7 +1536,7 @@ impl Gateway {
                     async move { self.scan_notices(&target, previous).await }
                 })
                 .buffer_unordered(4);
-            let mut visible = HashSet::new();
+            let mut visible = HashMap::new();
             let mut next = HashMap::new();
             let mut notices = Vec::new();
             while let Some((scopes, observations, batch)) = scans.next().await {
@@ -1561,9 +1551,10 @@ impl Gateway {
                     previous = next;
                     for notice in recorded {
                         // The inbox retains notices when the push queue is full or delivery fails.
-                        if sender.try_send(notice).is_err() {
-                            eprintln!("ZedLink push queue full; saved alert in inbox");
-                            break;
+                        for queue in &queues {
+                            if queue.try_send(notice.clone()).is_err() {
+                                eprintln!("ZedLink push queue full, saved alert in inbox");
+                            }
                         }
                     }
                 }
@@ -1598,6 +1589,11 @@ impl Gateway {
             next.notice_history
                 .drain(..next.notice_history.len() - MAX_NOTICES);
         }
+        for device in &mut next.devices {
+            device
+                .read
+                .retain(|id| next.notice_history.iter().any(|event| &event.id == id));
+        }
         save(&self.0.directory, &next)?;
         let has_delivery = !next.push_subscriptions.is_empty()
             || (self.0.apns.is_some() && !next.apns_devices.is_empty())
@@ -1624,6 +1620,7 @@ async fn info(State(state): State<Gateway>) -> Json<Value> {
         "version": 1,
         "gateway_id": state.0.persisted.lock().await.gateway_id,
         "route_origins": state.0.route_origins,
+        "gateway_capabilities": ["notifications.inbox", "notifications.update"],
     }))
 }
 async fn pair(State(state): State<Gateway>, Json(request): Json<PairRequest>) -> impl IntoResponse {
@@ -1686,6 +1683,8 @@ async fn pair(State(state): State<Gateway>, Json(request): Json<PairRequest>) ->
     let id = Uuid::new_v4();
     let mut next = persisted.clone();
     next.devices.push(Device {
+        preferences: Default::default(),
+        read: HashSet::new(),
         read_only: false,
         id,
         name: request.device_name,
@@ -2010,7 +2009,7 @@ async fn notification_test(
             StatusCode::GONE,
             Json(json!({"error":"SUBSCRIPTION_EXPIRED"})),
         ),
-        PushOutcome::Failed => (
+        PushOutcome::Failed | PushOutcome::Retry(_) => (
             StatusCode::BAD_GATEWAY,
             Json(json!({"error":"PUSH_DELIVERY_FAILED"})),
         ),
@@ -2139,6 +2138,7 @@ async fn apns_test(State(state): State<Gateway>, headers: HeaderMap) -> impl Int
             "Native push is ready for this device.",
             &gateway_id,
             None,
+            None,
         )
         .await
     {
@@ -2147,7 +2147,7 @@ async fn apns_test(State(state): State<Gateway>, headers: HeaderMap) -> impl Int
             StatusCode::GONE,
             Json(json!({"error":"SUBSCRIPTION_EXPIRED"})),
         ),
-        PushOutcome::Failed => (
+        PushOutcome::Failed | PushOutcome::Retry(_) => (
             StatusCode::BAD_GATEWAY,
             Json(json!({"error":"PUSH_FAILED"})),
         ),
@@ -2160,6 +2160,7 @@ fn viewer_method(method: &str) -> bool {
         "instance.list"
             | "instance.info"
             | "notifications.inbox"
+            | "notifications.update"
             | "session.resume"
             | "thread.list"
             | "thread.snapshot"
@@ -2230,6 +2231,7 @@ async fn rpc(State(state): State<Gateway>, headers: HeaderMap, body: Bytes) -> i
         method.as_str(),
         "instance.list"
             | "notifications.inbox"
+            | "notifications.update"
             | "session.resume"
             | "diagram.render"
             | "instance.info"
@@ -2391,6 +2393,30 @@ async fn rpc(State(state): State<Gateway>, headers: HeaderMap, body: Bytes) -> i
         return (
             StatusCode::OK,
             Json(json!({"version":1,"request_id":original_request_id,"result":result})),
+        );
+    }
+    if method == "notifications.update" {
+        let Ok(update) = serde_json::from_value::<notices::Update>(request["params"].take()) else {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error":"INVALID_REQUEST"})),
+            );
+        };
+        if !update.valid() {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error":"INVALID_REQUEST"})),
+            );
+        }
+        if state.update_inbox(device_id, update).await.is_err() {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error":"UPDATE_FAILED"})),
+            );
+        }
+        return (
+            StatusCode::OK,
+            Json(json!({"version":1,"request_id":original_request_id,"result":{"updated":true}})),
         );
     }
     if method == "notifications.inbox" {

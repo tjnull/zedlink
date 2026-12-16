@@ -116,6 +116,7 @@
           <div class="thread-info"><h3 id="thread-title">Agent session</h3><p id="mobile-session-meta" class="muted" aria-live="polite"></p><p id="thread-agent-kind" class="eyebrow">ZED AGENT</p><p id="thread-meta">The thread stays in desktop Zed.</p><button id="context-budget" class="context-budget" type="button" title="Context usage from desktop Zed">Context unknown</button><div id="context-budget-panel" class="context-budget-panel hidden"><strong id="context-budget-detail">Context usage unavailable</strong><div class="budget-track"><span id="context-budget-fill"></span></div><p>Reported by the selected native Zed Agent. Usage may be unavailable for external agents.</p><button id="compact-native" type="button" disabled>Compact this thread in Zed</button></div></div>
         </details>
           <div id="agent-options"></div>
+          <details id="agent-features"><summary>Session capabilities</summary><div id="feature-list"></div></details>
           <button class="quiet" id="refresh-options" type="button">Refresh choices</button>
           <p id="zed-settings-help" class="note"></p>
           <form id="native-settings-form">
@@ -142,7 +143,7 @@
 </section>
 <section id="settings-device" class="settings-pane hidden" role="tabpanel" aria-labelledby="settings-tab-device"><h2>This device</h2><p class="settings-intro">Installation, diagnostics and browser access.</p>
           <div class="settings-row"><span>Runtime</span><strong>Zed hosted agent</strong></div>
-          <div class="settings-row"><span>Web UI build</span><code id="ui-build">2026.12.14.2</code></div>
+          <div class="settings-row"><span>Web UI build</span><code id="ui-build">2026.12.15.1</code></div>
           <details class="layout-diagnostics"><summary>Display troubleshooting</summary><button type="button" class="quiet layout-report">Show layout report</button><textarea class="layout-report-output hidden" readonly aria-label="Layout report" rows="8"></textarea><p class="note">Copy this report when reporting a cut-off screen. It contains screen measurements only.</p></details>
 
         <button id="install-app" type="button" class="primary hidden">Install ZedLink</button>
@@ -247,6 +248,7 @@
   </nav>
 <div id="agent-picker" class="agent-picker hidden" role="menu" tabindex="-1" aria-labelledby="agent-picker-title">
   <div id="agent-picker-title" class="agent-picker-heading">Switch agent</div>
+  <label id="create-workspace-field" hidden>Workspace<select id="create-workspace"></select></label>
   <div id="agent-picker-options"></div>
   <p id="new-session-help" role="status"></p>
   <button id="create-session" class="hidden" type="button" role="menuitem">Check / retry creation</button>
@@ -274,6 +276,25 @@
     <button type="button" data-status="running" aria-pressed="false">Running <span></span></button>
     <button type="button" data-status="attention" aria-pressed="false">Attention <span></span></button>
   </div>
+  <button id="activity-open" type="button" aria-expanded="false" aria-controls="activity-panel">Activity inbox</button>
+  <section id="activity-panel" hidden>
+    <div class="activity-tools">
+      <input type="search" id="activity-search" aria-label="Search activity" placeholder="Search project, agent or event">
+      <button id="activity-read" type="button">Mark all as read</button>
+    </div>
+    <p id="activity-status" role="status"></p>
+    <details id="activity-options" hidden><summary>Alert preferences</summary>
+      <form id="activity-form">
+        <label><input type="checkbox" id="activity-important"> Requests and failures only</label>
+        <label>Quiet from (UTC) <select id="quiet-start"></select></label>
+        <label>Until (UTC) <select id="quiet-end"></select></label>
+        <p>Set equal hours to disable quiet hours. Muted events stay in the inbox.</p>
+        <div id="activity-mutes"></div>
+        <button type="submit">Save preferences</button>
+      </form>
+    </details>
+    <div id="activity-events"></div>
+  </section>
   <div id="monitor-grid"></div>
 </dialog>
 <dialog id="model-picker" class="control-dialog" aria-labelledby="model-title">
