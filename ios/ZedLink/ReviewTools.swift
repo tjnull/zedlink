@@ -232,16 +232,51 @@ struct SessionModelControls: View {
                     ModelSections(settings: settings, locked: locked) { selector, choice in
                         Task { await session.updateAgentSettings(selection: (selector, choice)) }
                     }
-                    if !settings.external { nativeSettings(settings) }
+                    nativeSettings(settings)
                 } else {
                     Text("Open a connected session to see model and reasoning choices.")
                 }
+                capabilities
             }
             .navigationTitle("Agent settings").navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .topBarTrailing) { Button("Done") { dismiss() } } }
             .refreshable { await session.refreshSessionControls() }
             .task { await session.refreshSessionControls() }
         }
+    }
+
+    private var capabilities: some View {
+        Section("Available in this session") {
+            LabeledContent("Image uploads", value: imageSupport)
+            LabeledContent("View images", value: support("thread.image"))
+            LabeledContent("Respond to approvals", value: support("approval.respond"))
+            LabeledContent("Respond to input", value: support("elicitation.respond"))
+            LabeledContent("Subagents", value: support("thread.subagents"))
+            LabeledContent("Alerts", value: session.noticeInboxIssue.isEmpty && session.alertPreferences != nil ? "Gateway inbox" : "Check Activity")
+            if !session.commands.isEmpty {
+                DisclosureGroup("Slash commands (\(session.commands.count))") {
+                    ForEach(session.commands) { command in
+                        Text("/" + command.name).font(.body.monospaced())
+                    }
+                }
+            }
+            if let settings = session.threadSettings {
+                LabeledContent("Model", value: settings.modelName ?? "Unreported")
+                LabeledContent("Reasoning", value: settings.effortName ?? "Unreported")
+            }
+            Text("Availability follows the current Zed session and device access. Costs are not reported by this bridge.")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+    }
+
+    private func support(_ feature: String) -> String {
+        session.capabilities.contains(feature) ? "Available" : "Unavailable"
+    }
+
+    private var imageSupport: String {
+        guard session.capabilities.contains("thread.attachments") else { return "Unavailable" }
+        guard let supported = session.supportsImages else { return "Model support unknown" }
+        return supported ? "Available" : "Unavailable"
     }
 
     @ViewBuilder private func nativeSettings(_ settings: NativeThreadSettings) -> some View {

@@ -20,6 +20,7 @@ enum SessionActivity: String, CaseIterable {
 }
 
 @MainActor final class SessionLibrary: ObservableObject {
+    @Published private(set) var archived: Set<String>
     @Published private(set) var pins: Set<String>
     @Published private(set) var updated: Set<String> = []
     @Published private(set) var recent: [String]
@@ -27,12 +28,17 @@ enum SessionActivity: String, CaseIterable {
     private let defaults: UserDefaults
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
+        archived = Set(defaults.stringArray(forKey: "zedlink.sessionArchive") ?? [])
         pins = Set(defaults.stringArray(forKey: "zedlink.sessionPins") ?? [])
         recent = defaults.stringArray(forKey: "zedlink.sessionRecent") ?? []
     }
     static func key(profile: String, target: String, thread: String) -> String {
         // Persist conversation identity, never connection epoch or transcript data.
         String(data: try! JSONEncoder().encode([profile, target, thread]), encoding: .utf8)!
+    }
+    func toggleArchive(_ key: String) {
+        if archived.contains(key) { archived.remove(key) } else { archived.insert(key) }
+        defaults.set(Array(archived).sorted(), forKey: "zedlink.sessionArchive")
     }
     func toggle(_ key: String) {
         if pins.contains(key) { pins.remove(key) } else { pins.insert(key) }

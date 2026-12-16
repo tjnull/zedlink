@@ -35,15 +35,29 @@ struct ZedTarget: Identifiable, Equatable {
     var instanceID: String? = nil
     var epoch: String? = nil
     var sessions: [NativeThread]? = nil
+    var lastSync: Date?
+    var stale = false
+
+    func retainingSummary(from old: Self?) -> Self {
+        guard available, sessions == nil, let old, old.id == id, old.sessions != nil,
+              instanceID != nil, instanceID == old.instanceID, epoch == old.epoch else { return self }
+        var copy = self
+        copy.sessions = old.sessions
+        copy.lastSync = old.lastSync
+        copy.stale = true
+        return copy
+    }
 
     static func parse(_ row: [String: Any]) -> ZedTarget? {
         guard let id = row["target_id"] as? String, let label = row["label"] as? String else { return nil }
         var target = ZedTarget(id: id, label: label, available: row["available"] as? Bool == true)
-        if target.available, let instance = row["instance_id"] as? String, let epoch = row["epoch"] as? String,
-           let rows = row["threads"] as? [[String: Any]] {
+        if target.available, let instance = row["instance_id"] as? String, let epoch = row["epoch"] as? String {
             target.instanceID = instance
             target.epoch = epoch
-            target.sessions = NativeThread.parse(rows)
+            if let rows = row["threads"] as? [[String: Any]] {
+                target.sessions = NativeThread.parse(rows)
+                target.lastSync = Date()
+            }
         }
         return target
     }

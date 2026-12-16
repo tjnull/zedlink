@@ -23,8 +23,11 @@ import SwiftUI
     var body: some Scene {
         WindowGroup {
             TabView(selection: $selectedTab) {
-                SessionsView(navigationPath: $sessionsPath)
+                SessionsView(navigationPath: $sessionsPath, selectedTab: $selectedTab)
                     .tabItem { Label("Sessions", systemImage: "bubble.left.and.bubble.right") }.tag(0)
+                SessionsView(navigationPath: $sessionsPath, selectedTab: $selectedTab, activityOnly: true)
+                    .tabItem { Label("Activity", systemImage: "bell") }.tag(3)
+                    .badge(session.unreadNotices.count)
                 ConnectionsView(draft: $connectionDraft)
                     .tabItem { Label("Connections", systemImage: "link") }.tag(1)
                 SettingsView()

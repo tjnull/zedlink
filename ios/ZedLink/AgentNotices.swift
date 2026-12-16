@@ -65,3 +65,22 @@ struct AgentNotice: Identifiable, Equatable {
          "instance": instance, "epoch": epoch, "thread": thread, "created": String(created.timeIntervalSince1970)]
     }
 }
+
+struct AlertPreferences: Codable, Equatable {
+    var muted: [[String]] = []
+    var attentionOnly = false
+    var quietStart = 0
+    var quietEnd = 0
+
+    enum CodingKeys: String, CodingKey {
+        case muted
+        case attentionOnly = "attention_only"
+        case quietStart = "quiet_start"
+        case quietEnd = "quiet_end"
+    }
+
+    mutating func toggle(_ key: [String]) {
+        if muted.contains(key) { muted.removeAll { $0 == key } }
+        else { muted.append(key) }
+    }
+}

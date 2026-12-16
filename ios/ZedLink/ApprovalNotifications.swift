@@ -59,10 +59,13 @@ final class ZedLinkAPNsDelegate: NSObject, UIApplicationDelegate {
 
     func setNativePushStatus(_ message: String) { nativePushStatus = message }
 
-    func receiveInbox(_ events: [AgentNotice], gateway: String, announce: Bool) {
+    func receiveInbox(_ events: [AgentNotice], gateway: String, announce: Bool, silenced: Set<String>, unread: Int) {
+        if enabled && permitted {
+            UNUserNotificationCenter.current().setBadgeCount(unread) { _ in }
+        }
         for event in events.reversed() {
             guard turnReceipts.claimNotice(gateway: gateway, id: event.id),
-                  announce, enabled, permitted else { continue }
+                  announce, enabled, permitted, !silenced.contains(event.id) else { continue }
             let age = Date().timeIntervalSince(event.created)
             guard age >= -60 && age < 120 else { continue }
             let content = UNMutableNotificationContent()
@@ -143,6 +146,7 @@ final class ZedLinkAPNsDelegate: NSObject, UIApplicationDelegate {
     }
 
     func disable() {
+        UNUserNotificationCenter.current().setBadgeCount(0) { _ in }
         UserDefaults.standard.set(false, forKey: "zedlink.approvalNotifications")
         UIApplication.shared.unregisterForRemoteNotifications()
         remoteToken = nil

@@ -76,6 +76,12 @@ import Network
     @Published var notificationThreadID: String?
     @Published private(set) var noticeInbox: [AgentNotice] = []
     @Published private(set) var noticeInboxIssue = ""
+    @Published private(set) var overviewIssue = ""
+    @Published private(set) var readNotices = Set<String>()
+    @Published private(set) var alertPreferences: AlertPreferences?
+    @Published private(set) var updatingAlerts = false
+    @Published private(set) var pushFailures = 0
+    var unreadNotices: [AgentNotice] { noticeInbox.filter { !readNotices.contains($0.id) } }
     private var noticeInboxSupported: Bool?
     private var noticeInboxRequest: UUID?
     private var inboxLoadedGateway: String?
@@ -192,6 +198,11 @@ import Network
         editReview = nil
         threadSettings = nil
         ApprovalNotifications.shared.clear()
+        overviewIssue = ""
+        readNotices = []
+        alertPreferences = nil
+        updatingAlerts = false
+        pushFailures = 0
         noticeInbox = []
         noticeInboxIssue = ""
         noticeInboxSupported = nil
@@ -227,6 +238,11 @@ import Network
         disconnect()
         draft = ""
         let current = generation
+        targets = previousTargets.map { target in
+            var cached = target
+            cached.stale = true
+            return cached
+        }
         profile = nextProfile
         state = .connecting
         resumeTrace = ResumeTrace()
@@ -239,7 +255,6 @@ import Network
                 snapshot = previousSnapshot
                 lastSnapshotAt = previousSnapshotAt
                 threads = previousThreads
-                targets = previousTargets
                 liveActivity = previousActivity
             }
             cachedConversations = await ConversationCache.shared.list(gatewayID: nextProfile.gatewayID, targetID: initialTarget)
@@ -410,7 +425,11 @@ import Network
               let label = target["label"] as? String,
               let rows = result["threads"] as? [[String: Any]] else { throw GatewayFailure.invalidResponse }
         targetID = resumedTarget
-        targets = [ZedTarget(id: resumedTarget, label: label, available: true)]
+        let active = ZedTarget(id: resumedTarget, label: label, available: true, instanceID: instance,
+                               epoch: nextEpoch, sessions: NativeThread.parse(rows), lastSync: Date())
+        if let index = targets.firstIndex(where: { $0.id == resumedTarget }) {
+            targets[index] = active
+        } else { targets.append(active) }
         UserDefaults.standard.set(resumedTarget, forKey: targetKey(profile))
         client = GatewayClient(profile: profile, token: token, targetID: resumedTarget)
         guard current == generation else { return }
@@ -455,7 +474,6 @@ import Network
         }
         startEventStream(current)
         if let rememberedThread { Task { [weak self] in await self?.refreshAuxiliaryAfterResume(rememberedThread, current: current) } }
-        Task { [weak self] in await self?.refreshTargets(current: current) }
         Task { [weak self] in await self?.syncAPNs() }
     }
 
@@ -532,22 +550,32 @@ import Network
         overviewRequest = request
         do {
             let result = try await GatewayClient(profile: profile, token: client.token).rpc("instance.list", params: ["include_sessions": true])
-            guard current == generation, overviewRequest == request, let rows = result["targets"] as? [[String: Any]] else { return }
-            targets = rows.compactMap(ZedTarget.parse)
+            guard current == generation, overviewRequest == request else { return }
+            guard let rows = result["targets"] as? [[String: Any]] else { throw GatewayFailure.invalidResponse }
+            let previous = targets
+            targets = rows.compactMap(ZedTarget.parse).map { target in
+                target.retainingSummary(from: previous.first { $0.id == target.id })
+            }
+            overviewIssue = targets.contains(where: { $0.stale }) ? "Some session lists are out of date. Pull to refresh." : ""
             readOnly = result["read_only"] as? Bool == true
             if let target = targets.first(where: { $0.id == targetID && $0.instanceID == instanceID && $0.epoch == epoch }),
-               let summaries = target.sessions, selectedThreadID != nil {
+               !target.stale, let summaries = target.sessions, selectedThreadID != nil {
                 threads = summaries
             }
         } catch {
             guard current == generation, overviewRequest == request else { return }
-            targets = targets.map { ZedTarget(id: $0.id, label: $0.label, available: $0.available) }
+            overviewIssue = "Workspace refresh failed. Other projects show their last known sessions."
+            targets = targets.map { target in
+                var cached = target
+                cached.stale = true
+                return cached
+            }
         }
     }
 
     func refreshNoticeInbox() async {
         guard state == .live, !demoPreview, let profile, let client,
-              noticeInboxSupported != false, noticeInboxRequest == nil else { return }
+              noticeInboxSupported != false, noticeInboxRequest == nil, !updatingAlerts else { return }
         let request = UUID()
         noticeInboxRequest = request
         let current = generation
@@ -560,12 +588,21 @@ import Network
                   let events = result["events"] as? [[String: Any]],
                   let pushEnabled = result["push_enabled"] as? Bool else { throw GatewayFailure.invalidResponse }
             let rows = events.compactMap(AgentNotice.init)
+            readNotices = Set(result["read"] as? [String] ?? [])
+            pushFailures = result["push_failures"] as? Int ?? 0
+            if let prefs = result["preferences"] as? [String: Any] {
+                alertPreferences = try JSONDecoder().decode(AlertPreferences.self, from: JSONSerialization.data(withJSONObject: prefs))
+            } else {
+                alertPreferences = nil
+            }
             noticeInbox = rows
-            noticeInboxIssue = ""
+            noticeInboxIssue = alertPreferences == nil ? "Update the gateway for read status and alert preferences." : ""
             noticeInboxSupported = true
             let announce = inboxLoadedGateway == gateway && !pushEnabled
             inboxLoadedGateway = gateway
-            ApprovalNotifications.shared.receiveInbox(rows, gateway: gateway, announce: announce)
+            let silenced = Set(result["silenced"] as? [String] ?? [])
+            ApprovalNotifications.shared.receiveInbox(rows, gateway: gateway, announce: announce,
+                                                      silenced: silenced, unread: unreadNotices.count)
         } catch GatewayFailure.native("UNSUPPORTED_CAPABILITY") {
             guard current == generation, noticeInboxRequest == request else { return }
             noticeInboxSupported = false
@@ -576,9 +613,33 @@ import Network
         }
     }
 
+    func updateAlerts(read: [String] = [], preferences: AlertPreferences? = nil) async {
+        guard let client, state == .live, alertPreferences != nil, !updatingAlerts else { return }
+        let current = generation
+        updatingAlerts = true
+        noticeInboxRequest = nil
+        do {
+            var params: [String: Any] = ["read": read]
+            if let preferences {
+                params["preferences"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(preferences))
+            }
+            _ = try await client.rpc("notifications.update", params: params)
+            guard current == generation else { return }
+            updatingAlerts = false
+            await refreshNoticeInbox()
+        } catch {
+            guard current == generation else { return }
+            updatingAlerts = false
+            noticeInboxIssue = "Could not save alert settings. Refresh and try again."
+        }
+    }
+
     func reviewNotice(_ notice: AgentNotice) async -> Bool {
         guard let gateway = profile?.gatewayID else { return false }
-        return await openNotificationThread(notice.routingData(gateway: gateway))
+        guard await openNotificationThread(notice.routingData(gateway: gateway)) else { return false }
+        if !readNotices.contains(notice.id) { await updateAlerts(read: [notice.id]) }
+        return targetID == notice.target && instanceID == notice.instance && epoch == notice.epoch &&
+            selectedThreadID == notice.thread && state == .live && profile?.gatewayID == gateway
     }
 
     func openCurrentAttention(_ threadID: String) async -> Bool {
@@ -705,7 +766,7 @@ import Network
         let sharedReview = NativeThread(id: "demo-review", title: "Review API changes", status: "Generating",
                                         currentTurnID: 1, agentName: "Hermes Agent", isExternalACP: true, inputCount: 1)
         targets = [
-            ZedTarget(id: "demo-workspace", label: "Orbit Notes", available: false),
+            ZedTarget(id: "demo-workspace", label: "Orbit Notes", available: true),
             ZedTarget(id: "demo-api", label: "Orbit API", available: true, sessions: [sharedReview])
         ]
         capabilities = ["thread.create"]
@@ -729,24 +790,27 @@ import Network
             createAgents = [AgentOption(id: "zed-agent", name: "Zed Agent", kind: "zed")]
             return
         }
+        let current = generation
         do {
             let result = try await client.rpc("thread.create.options", params: [
                 "instance_id": instanceID,
                 "epoch": epoch,
             ])
+            guard current == generation else { return }
             try checkIdentity(result)
             createAgents = (result["agents"] as? [[String: Any]] ?? []).compactMap { row in
                 guard let id = row["id"] as? String, let name = row["name"] as? String else { return nil }
                 return AgentOption(id: id, name: name, kind: row["kind"] as? String ?? "external_acp")
             }
-        } catch { issue = error.localizedDescription }
+        } catch { if current == generation { issue = error.localizedDescription } }
     }
 
     func createThread(title: String, agentID: String) async -> Bool {
         guard capabilities.contains("thread.create"), let client, let instanceID, let epoch,
-              !creatingThread else { return false }
+              state == .live, !readOnly, !creatingThread, createAgents.contains(where: { $0.id == agentID }) else { return false }
+        let current = generation
         creatingThread = true
-        defer { creatingThread = false }
+        defer { if generation == current { creatingThread = false } }
         let requestID = UUID().uuidString
         do {
             for _ in 0..<40 {
@@ -757,10 +821,12 @@ import Network
                         ? NSNull() : title.trimmingCharacters(in: .whitespacesAndNewlines),
                     "agent_id": agentID,
                 ], requestID: requestID)
+                guard generation == current else { return false }
                 if result["outcome"] as? String == "ready", let id = result["thread_id"] as? String {
                     try await loadThreads()
+                    guard generation == current, threads.contains(where: { $0.id == id }) else { return false }
                     await select(id)
-                    return true
+                    return generation == current && selectedThreadID == id
                 }
                 guard result["outcome"] as? String == "creating" else {
                     throw GatewayFailure.invalidResponse
@@ -769,7 +835,7 @@ import Network
             }
             throw GatewayFailure.native("Zed is still creating the session. Refresh to check its status.")
         } catch {
-            issue = error.localizedDescription
+            if generation == current { issue = error.localizedDescription }
             return false
         }
     }
@@ -1850,7 +1916,7 @@ import Network
 
     private func pollLoop(_ current: UUID) async {
         var consecutiveFailures = 0
-        var nextOverview = Date().addingTimeInterval(5)
+        var nextOverview = Date.distantPast
         while !Task.isCancelled && current == generation {
             if foregroundActive && Date() >= nextOverview {
                 nextOverview = Date().addingTimeInterval(5)
@@ -2019,7 +2085,13 @@ import Network
             return
         }
         if data["type"] == "push" {
-            if await openNotificationThread(data) { notificationThreadID = data["thread"] }
+            if await openNotificationThread(data) {
+                notificationThreadID = data["thread"]
+                if let event = data["event"] {
+                    await refreshNoticeInbox()
+                    await updateAlerts(read: [event])
+                }
+            }
             return
         }
         if state != .live { await refresh() }

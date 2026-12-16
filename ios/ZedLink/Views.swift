@@ -11,9 +11,15 @@ struct SessionsView: View {
     @State private var search = ""
     @State private var filter = "All"
     @State private var showingNewSession = false
-    @State private var showingInbox = false
+    @State private var activitySearch = ""
+    @AppStorage("zedlink.compactSessions") private var compact = false
+    @AppStorage("zedlink.groupWorkspaces") private var byWorkspace = false
+    @State private var collapsed: Set<String> = []
+    @State private var showWorkspaces = false
     @State private var openingInboxItem = false
     @Binding var navigationPath: [String]
+    @Binding var selectedTab: Int
+    var activityOnly = false
     private struct SessionItem: Identifiable {
         let id: String
         let thread: NativeThread
@@ -44,7 +50,7 @@ struct SessionsView: View {
             (target.sessions ?? []).map { thread in
                 SessionItem(
                     id: SessionLibrary.key(profile: gateway, target: target.id, thread: thread.id),
-                    thread: thread, workspace: target.label, remoteTarget: target, live: session.state == .live
+                    thread: thread, workspace: target.label, remoteTarget: target, live: session.state == .live && !target.stale
                 )
             }
         }
@@ -63,6 +69,8 @@ struct SessionsView: View {
             let text = [item.workspace, thread.title, thread.agentName, thread.id].joined(separator: " ")
             guard query.isEmpty || text.localizedCaseInsensitiveContains(query) else { return false }
             let activity = SessionActivity(thread)
+            if filter == "Archived" { return library.archived.contains(item.id) }
+            if library.archived.contains(item.id) && !(item.live && (activity.attention || activity.running)) { return false }
             switch filter {
             case "Needs attention": return item.live && activity.attention
             case "Running": return item.live && activity.running
@@ -90,6 +98,10 @@ struct SessionsView: View {
     }
 
     var body: some View {
+        if activityOnly { activityInbox } else { sessions }
+    }
+
+    private var sessions: some View {
         NavigationStack(path: $navigationPath) {
             sessionList.background(ZLTheme.background).scrollDismissesKeyboard(.interactively)
                 .searchable(text: $search, placement: .navigationBarDrawer(displayMode: .always), prompt: "Search sessions")
@@ -100,9 +112,9 @@ struct SessionsView: View {
                         if session.profile != nil {
                             Button {
                                 dismissZedLinkKeyboard()
-                                showingInbox = true
+                                selectedTab = 3
                             } label: {
-                                Image(systemName: attention.isEmpty ? "bell" : "bell.badge")
+                                Image(systemName: attention.isEmpty && session.unreadNotices.isEmpty ? "bell" : "bell.badge")
                                     .frame(minWidth: 44, minHeight: 44)
                                     .contentShape(Rectangle())
                             }
@@ -125,9 +137,15 @@ struct SessionsView: View {
                     }
                 }
                 .sheet(isPresented: $showingNewSession) { NewSessionView() }
-                .sheet(isPresented: $showingInbox) { activityInbox }
+                .sheet(isPresented: $showWorkspaces) { WorkspaceOverview() }
                 .navigationDestination(for: String.self) { thread in
-                    ConversationView(threadID: thread)
+                    ConversationView(threadID: thread) { step in
+                        let ids = session.threads.map(\.id)
+                        guard let index = ids.firstIndex(of: thread), ids.indices.contains(index + step),
+                              session.state == .live, session.attachments.isEmpty, session.contextPaths.isEmpty,
+                              session.pending == nil else { return }
+                        navigationPath = [ids[index + step]]
+                    }
                         .id(SessionLibrary.key(profile: session.profile?.gatewayID ?? "",
                                                target: session.targetID ?? "", thread: thread))
                 }
@@ -142,7 +160,9 @@ struct SessionsView: View {
                 .onChange(of: session.notificationThreadID) { _, thread in
                     if let thread {
                         dismissZedLinkKeyboard()
-                        showingInbox = false
+                        showingNewSession = false
+                        showWorkspaces = false
+                        selectedTab = 0
                         navigationPath = [thread]
                         session.notificationThreadID = nil
                     }
@@ -152,38 +172,82 @@ struct SessionsView: View {
     }
     private var sessionList: some View {
         let rows = matchingSessions
-        let grouped = Dictionary(grouping: rows, by: sessionSection)
-        return ScrollView {
-            LazyVStack(alignment: .leading, spacing: 0) {
+        let grouped = Dictionary(grouping: rows) { item in
+            byWorkspace ? (item.remoteTarget?.id ?? session.targetID ?? "") : sessionSection(item)
+        }
+        let sections = byWorkspace ? session.targets.map(\.id) : ["Needs attention", "Running", "Pinned", "Recently opened", "Other sessions"]
+        return List {
+            VStack(alignment: .leading, spacing: 0) {
                 connectionHeader
                 if session.readOnly { Text("View-only device").font(.caption).padding(.horizontal, 16) }
                 if session.demoPreview { Text("DEMO PREVIEW · Sample sessions, no live connection").font(.caption).foregroundStyle(ZLTheme.warning).padding(.horizontal, 16).padding(.vertical, 8) }
                 if !session.issue.isEmpty { SessionIssueBanner() }
+                if !session.noticeInboxIssue.isEmpty {
+                    Text(session.noticeInboxIssue).font(.footnote).foregroundStyle(ZLTheme.warning).padding(.horizontal)
+                }
+                if !session.overviewIssue.isEmpty {
+                    Text(session.overviewIssue).font(.footnote).foregroundStyle(ZLTheme.warning).padding(.horizontal)
+                }
                 filterBar
                 Hairline()
                 if rows.isEmpty { emptyState }
-                ForEach(["Needs attention", "Running", "Pinned", "Recently opened", "Other sessions"], id: \.self) { label in
-                    if let items = grouped[label] {
-                        let ordered = label == "Recently opened" ? library.recent.prefix(3).compactMap { id in
-                            items.first { $0.id == id }
-                        } : items
-                        SectionLabel(label)
-                            .accessibilityAddTraits(.isHeader)
-                            .padding(.horizontal, 16).padding(.top, 16).padding(.bottom, 4)
-                        ForEach(ordered) { item in
-                            sessionRow(item)
-                            Hairline().padding(.leading, 16)
+            }.buttonStyle(.borderless).listRowInsets(EdgeInsets()).listRowSeparator(.hidden).listRowBackground(ZLTheme.background)
+            ForEach(sections, id: \.self) { key in
+                if let items = grouped[key] {
+                    sessionGroup(key, items: items)
+                }
+            }
+        }
+        .listStyle(.plain)
+        .scrollContentBackground(.hidden)
+    }
+
+    @ViewBuilder private func sessionGroup(_ key: String, items: [SessionItem]) -> some View {
+        let label = byWorkspace ? (items.first?.workspace ?? key) : key
+        let closed = collapsed.contains(key) && search.isEmpty
+        let ordered = !byWorkspace && key == "Recently opened" ? library.recent.prefix(3).compactMap { id in
+            items.first { $0.id == id }
+        } : items
+        Button {
+            if closed { collapsed.remove(key) } else { collapsed.insert(key) }
+        } label: {
+            HStack {
+                SectionLabel(label)
+                Text("\(items.count)").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                Spacer()
+                Image(systemName: closed ? "chevron.right" : "chevron.down").font(.caption)
+            }.padding(.horizontal).frame(minHeight: 44).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain).disabled(!search.isEmpty).accessibilityAddTraits(.isHeader)
+        .listRowInsets(EdgeInsets()).listRowBackground(ZLTheme.background).listRowSeparator(.hidden)
+        if !closed {
+            ForEach(ordered) { item in
+                sessionRow(item)
+                    .listRowInsets(EdgeInsets()).listRowBackground(ZLTheme.background)
+                    .swipeActions(edge: .leading) {
+                        Button(library.pins.contains(item.id) ? "Unpin" : "Pin", systemImage: "pin") { library.toggle(item.id) }
+                    }
+                    .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                        Button(library.archived.contains(item.id) ? "Restore" : "Archive locally", systemImage: "archivebox") {
+                            library.toggleArchive(item.id)
+                        }
+                        if let prefs = session.alertPreferences, let target = item.remoteTarget?.id ?? session.targetID {
+                            let key = [target, "thread", item.thread.id]
+                            Button(prefs.muted.contains(key) ? "Unmute" : "Mute", systemImage: "bell.slash") {
+                                var next = prefs
+                                next.toggle(key)
+                                Task { await session.updateAlerts(preferences: next) }
+                            }.tint(.orange).disabled(session.updatingAlerts)
                         }
                     }
-                }
-            }.padding(.bottom, 16)
+            }
         }
     }
 
     private func sessionRow(_ item: SessionItem) -> some View {
         let pinned = library.pins.contains(item.id)
         let row = SessionRow(thread: item.thread, workspace: item.workspace, live: item.live,
-                             updated: library.updated.contains(item.id))
+                             updated: library.updated.contains(item.id), compact: compact)
         return HStack(spacing: 0) {
             if let target = item.remoteTarget {
                 Button {
@@ -196,17 +260,17 @@ struct SessionsView: View {
                     }
                 } label: { row }
                 .buttonStyle(.plain)
-                .disabled(session.state != .live || session.demoPreview)
+                .disabled(!item.live || session.demoPreview)
                 .accessibilityIdentifier("shared-thread-" + target.id + "-" + item.thread.id)
             } else {
-                NavigationLink(value: item.thread.id) { row }
-                    .buttonStyle(.plain)
-                    .accessibilityIdentifier("thread-" + item.thread.id)
-                    .allowsHitTesting(!session.demoPreview)
-                    .simultaneousGesture(TapGesture().onEnded {
-                        dismissZedLinkKeyboard()
-                        library.opened(item.id)
-                    })
+                Button {
+                    dismissZedLinkKeyboard()
+                    library.opened(item.id)
+                    navigationPath = [item.thread.id]
+                } label: { row }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("thread-" + item.thread.id)
+                .allowsHitTesting(!session.demoPreview)
             }
             Button { library.toggle(item.id) } label: {
                 Image(systemName: pinned ? "pin.fill" : "pin")
@@ -220,9 +284,27 @@ struct SessionsView: View {
         }
     }
 
+    private var filteredAlerts: [AgentNotice] {
+        session.noticeInbox.filter { notice in
+            let item = allSessions.first { ($0.remoteTarget?.id ?? session.targetID) == notice.target && $0.thread.id == notice.thread }
+            let text = [item?.workspace, item?.thread.title, item?.thread.agentName, notice.kind.title]
+                .compactMap { $0 }.joined(separator: " ")
+            return activitySearch.isEmpty || text.localizedCaseInsensitiveContains(activitySearch)
+        }
+    }
+
     private var activityInbox: some View {
         NavigationStack {
             List {
+                if session.demoPreview { Text("DEMO PREVIEW · Sample alerts").font(.caption).foregroundStyle(ZLTheme.warning) }
+                if let prefs = session.alertPreferences {
+                    NavigationLink("Alert preferences") {
+                        AlertPreferencesView(preferences: prefs).id(session.profile?.id)
+                    }
+                    if session.pushFailures > 0 {
+                        Text("Failed push attempts since gateway start: \(session.pushFailures)").font(.footnote)
+                    }
+                }
                 Section("Needs attention") {
                     if !session.issue.isEmpty {
                         Text(session.issue).font(.footnote).foregroundStyle(ZLTheme.warning)
@@ -231,7 +313,10 @@ struct SessionsView: View {
                         Text(session.state == .live ? "No pending requests in available sessions" : "Reconnect to check current sessions")
                             .foregroundStyle(.secondary)
                     }
-                    ForEach(attention) { item in
+                    ForEach(attention.filter { item in
+                        activitySearch.isEmpty || [item.thread.title, item.workspace, item.thread.agentName, SessionActivity(item.thread).rawValue]
+                            .joined(separator: " ").localizedCaseInsensitiveContains(activitySearch)
+                    }) { item in
                         Button {
                             openFromInbox(thread: item.thread.id) {
                                 if let target = item.remoteTarget { return await session.openShared(item.thread, in: target) }
@@ -251,36 +336,45 @@ struct SessionsView: View {
                     } else if session.noticeInbox.isEmpty {
                         Text("No recent alerts").foregroundStyle(.secondary)
                     }
-                    ForEach(session.noticeInbox) { notice in
+                    if session.alertPreferences != nil && !session.unreadNotices.isEmpty {
+                        Button("Mark all as read") {
+                            let ids = session.unreadNotices.map(\.id)
+                            Task { await session.updateAlerts(read: ids) }
+                        }.disabled(session.updatingAlerts)
+                    }
+                    ForEach(filteredAlerts) { notice in
                         Button {
                             openFromInbox(thread: notice.thread) { await session.reviewNotice(notice) }
                         } label: {
                             let workspace = session.targets.first { $0.id == notice.target }
                             let rows = session.targetID == notice.target ? session.threads : (workspace?.sessions ?? [])
-                            let thread = rows.first { $0.id == notice.thread }
+                            let sameEpoch = workspace?.instanceID == notice.instance && workspace?.epoch == notice.epoch
+                            let thread = sameEpoch || session.demoPreview ? rows.first { $0.id == notice.thread } : nil
                             inboxLabel(title: thread?.title ?? notice.kind.title,
                                        subtitle: [workspace?.label, thread?.agentName].compactMap { $0 }.joined(separator: " · "),
                                        status: thread == nil ? "" : notice.kind.title, symbol: notice.kind.symbol,
-                                       date: notice.created)
+                                       date: notice.created, unread: !session.readNotices.contains(notice.id))
                         }
                         .disabled(openingInboxItem || session.demoPreview)
                         .accessibilityIdentifier("inbox-notice-" + notice.id)
                     }
                 }
             }
+            .searchable(text: $activitySearch, prompt: "Search activity")
             .navigationTitle("Activity inbox").navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .confirmationAction) { Button("Done") { showingInbox = false } }
+                ToolbarItem(placement: .confirmationAction) { Button("Done") { selectedTab = 0 } }
             }
             .refreshable { await session.refresh() }
             .task { await session.refreshNoticeInbox() }
         }
     }
 
-    private func inboxLabel(title: String, subtitle: String, status: String, symbol: String, date: Date? = nil) -> some View {
+    private func inboxLabel(title: String, subtitle: String, status: String, symbol: String, date: Date? = nil, unread: Bool = false) -> some View {
         Label {
             VStack(alignment: .leading, spacing: 3) {
-                Text(title).font(.body.weight(.medium))
+                Text(title).font(.body.weight(unread ? .bold : .medium))
+                if unread { Text("Unread").font(.caption2.bold()).foregroundStyle(ZLTheme.focus) }
                 if !subtitle.isEmpty { Text(subtitle).font(.caption).foregroundStyle(.secondary) }
                 if !status.isEmpty { Text(status).font(.caption).foregroundStyle(.secondary) }
                 if let date { Text(date, style: .relative).font(.caption2).foregroundStyle(.secondary) }
@@ -296,7 +390,7 @@ struct SessionsView: View {
         Task {
             defer { openingInboxItem = false }
             guard await open() else { return }
-            showingInbox = false
+            selectedTab = 0
             navigationPath = [thread]
         }
     }
@@ -304,13 +398,13 @@ struct SessionsView: View {
     private var filterBar: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 4) {
-                ForEach(["All", "Needs attention", "Running", "Pinned"], id: \.self) { label in
+                ForEach(["All", "Needs attention", "Running", "Pinned", "Archived"], id: \.self) { label in
                     Button { filter = label; dismissZedLinkKeyboard() } label: {
                         Text(label)
                             .font(.subheadline.weight(filter == label ? .semibold : .regular))
                             .foregroundStyle(filter == label ? ZLTheme.ink : ZLTheme.muted)
                             .padding(.horizontal, 10).padding(.vertical, 6)
-                            .background(filter == label ? ZLTheme.raised : .clear, in: Capsule())
+                            .background(filter == label ? ZLTheme.surface : .clear, in: Capsule())
                             .frame(minHeight: 44)
                             .contentShape(Rectangle())
                     }.buttonStyle(.plain)
@@ -355,7 +449,7 @@ struct SessionsView: View {
                 if let profile = session.profile {
                     Text(profile.name); Text(profile.endpoint)
                     ForEach(session.targets) { target in
-                        let status = !target.available ? "Offline"
+                        let status = target.stale ? "Last known" : !target.available ? "Offline"
                             : target.id != session.targetID && target.sessions == nil ? "Session list unavailable" : "Live"
                         Button {
                             Task { await session.selectTarget(target.id) }
@@ -365,6 +459,9 @@ struct SessionsView: View {
                         }.disabled(!target.available || session.demoPreview)
                     }
                 }
+                Button("Workspace overview", systemImage: "square.grid.2x2") { showWorkspaces = true }
+                Toggle("Group by workspace", isOn: $byWorkspace)
+                Toggle("Compact rows", isOn: $compact)
                 Button("Refresh sessions", systemImage: "arrow.clockwise") { Task { await session.refresh() } }
                     .disabled(session.profile == nil)
                     .accessibilityIdentifier("reconnect")
@@ -379,7 +476,7 @@ struct SessionsView: View {
             }.accessibilityIdentifier("zed-target-picker")
             Spacer(minLength: 0)
             if !session.demoPreview { ConnectionStatusView(state: session.state) }
-        }.padding(.horizontal, 16).background(ZLTheme.surface)
+        }.buttonStyle(.borderless).padding(.horizontal, 16).background(ZLTheme.surface)
     }
 }
 
@@ -388,14 +485,41 @@ private struct NewSessionView: View {
     @EnvironmentObject private var session: SessionManager
     @State private var title = ""
     @State private var agentID = "zed-agent"
+    @State private var switching = false
+    @State private var destination: String?
+    private var ready: Bool {
+        !switching && destination == session.targetID && session.state == .live && session.createAgents.contains { $0.id == agentID }
+    }
+
+    private func choose(_ id: String) async {
+        guard !switching else { return }
+        switching = true
+        defer { switching = false }
+        destination = id
+        if id != session.targetID { await session.selectTarget(id) }
+        guard session.targetID == id, session.state == .live else { return }
+        await session.loadCreateOptions()
+        agentID = session.createAgents.first?.id ?? "zed-agent"
+    }
 
     var body: some View {
         NavigationStack {
             Form {
                 Section("Session") {
                     if let project = session.targets.first(where: { $0.id == session.targetID }) {
-                        LabeledContent("Workspace", value: project.label)
-                            .accessibilityIdentifier("new-session-workspace")
+                        Menu {
+                            ForEach(session.targets) { workspace in
+                                Button(workspace.label) { Task { await choose(workspace.id) } }
+                                    .disabled(!workspace.available || workspace.stale || session.demoPreview)
+                            }
+                        } label: {
+                            LabeledContent("Workspace", value: project.label)
+                        }.accessibilityIdentifier("new-session-workspace")
+                        .disabled(switching || session.creatingThread)
+                    }
+                    if switching { ProgressView("Loading agents…") }
+                    if !session.issue.isEmpty {
+                        Text(session.issue).font(.footnote).foregroundStyle(ZLTheme.warning)
                     }
                     TextField("Optional title", text: $title)
                     Picker("Agent", selection: $agentID) {
@@ -411,15 +535,12 @@ private struct NewSessionView: View {
                 ToolbarItem(placement: .confirmationAction) {
                     Button(session.creatingThread ? "Creating…" : "Create") {
                         Task { if await session.createThread(title: title, agentID: agentID) { dismiss() } }
-                    }.disabled(session.demoPreview || session.readOnly || session.state != .live ||
+                    }.disabled(!ready || session.demoPreview || session.readOnly || session.state != .live ||
                                !session.capabilities.contains("thread.create") || session.creatingThread || session.createAgents.isEmpty)
                 }
             }
             .task {
-                await session.loadCreateOptions()
-                if !session.createAgents.contains(where: { $0.id == agentID }) {
-                    agentID = session.createAgents.first?.id ?? "zed-agent"
-                }
+                if let id = session.targetID { await choose(id) }
             }
         }
     }
@@ -430,6 +551,7 @@ private struct SessionRow: View {
     let workspace: String
     let live: Bool
     let updated: Bool
+    let compact: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private var activity: SessionActivity { SessionActivity(thread) }
     private var tint: Color { activity.attention ? ZLTheme.warning : activity.running ? ZLTheme.focus : ZLTheme.muted }
@@ -448,14 +570,14 @@ private struct SessionRow: View {
                 .foregroundStyle(tint).frame(width: 20)
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 3) {
-                Text(thread.title).font(.body.weight(.medium)).foregroundStyle(ZLTheme.ink).lineLimit(2)
+                Text(thread.title).font(.body.weight(.medium)).foregroundStyle(ZLTheme.ink).lineLimit(compact ? 1 : 2)
                 Text(workspace + " · " + thread.agentName)
                     .font(.caption).foregroundStyle(ZLTheme.muted)
-                statusLine
+                if !compact || activity.running || activity.attention || updated || !live { statusLine }
             }.frame(maxWidth: .infinity, alignment: .leading)
             Image(systemName: "chevron.right").font(.caption).foregroundStyle(ZLTheme.muted)
                 .accessibilityHidden(true)
-        }.padding(.leading, 16).padding(.vertical, 9).frame(minHeight: 44).contentShape(Rectangle())
+        }.padding(.leading, 16).padding(.vertical, compact ? 4 : 9).frame(minHeight: 44).contentShape(Rectangle())
     }
 
     private var statusLine: some View {
@@ -482,6 +604,7 @@ private struct SessionRow: View {
     @EnvironmentObject private var library: SessionLibrary
     @ObservedObject private var composerLibrary = ComposerLibrary.shared
     let threadID: String
+    let changeSession: (Int) -> Void
     @State private var showingClearConfirmation = false
     @State private var showingCommands = false
     @State private var focusComposerAfterCommand = false
@@ -877,7 +1000,16 @@ private struct SessionRow: View {
                 agentProgress(snapshot)
             }
 
-        }.accessibilityIdentifier("conversation-title")
+        }
+        .contentShape(Rectangle())
+        .gesture(DragGesture(minimumDistance: 40).onEnded { value in
+            if abs(value.translation.width) > 2 * abs(value.translation.height) {
+                changeSession(value.translation.width < 0 ? 1 : -1)
+            }
+        })
+        .accessibilityAction(named: "Next session") { changeSession(1) }
+        .accessibilityAction(named: "Previous session") { changeSession(-1) }
+        .accessibilityIdentifier("conversation-title")
     }
 
     private var workspaceButton: some View {

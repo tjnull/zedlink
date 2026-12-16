@@ -14,6 +14,12 @@ final class SessionsPreviewUITests: XCTestCase {
         XCTAssertTrue(app.staticTexts["Orbit Notes · Claude Code"].firstMatch.exists)
         XCTAssertTrue(app.buttons["inbox-notice-" + String(repeating: "a", count: 64)].exists)
         capture("Activity-inbox-demo", in: app)
+        let search = app.searchFields.firstMatch
+        search.tap()
+        search.typeText("Hermes")
+        XCTAssertTrue(app.staticTexts["Orbit Notes · Claude Code"].firstMatch.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["Orbit API · Hermes Agent"].firstMatch.exists)
+        app.buttons["Cancel"].firstMatch.tap()
         app.buttons["Done"].tap()
         XCTAssertTrue(inbox.waitForExistence(timeout: 5))
     }

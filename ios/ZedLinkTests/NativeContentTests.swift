@@ -4,6 +4,19 @@ import SwiftUI
 @testable import ZedLink
 
 final class SessionActivityTests: XCTestCase {
+    func testPartialOverviewOnlyRetainsMatchingLifetime() {
+        let row = NativeThread(id: "same", title: "Saved", status: "Idle", currentTurnID: nil)
+        let old = ZedTarget(id: "one", label: "Project", available: true, instanceID: "i", epoch: "e", sessions: [row])
+        var next = ZedTarget(id: "one", label: "Project", available: true, instanceID: "i", epoch: "e")
+        XCTAssertTrue(next.retainingSummary(from: old).stale)
+        XCTAssertEqual(next.retainingSummary(from: old).sessions, [row])
+        next.sessions = []
+        XCTAssertEqual(next.retainingSummary(from: old).sessions, [])
+        next.sessions = nil
+        next.epoch = "restarted"
+        XCTAssertNil(next.retainingSummary(from: old).sessions)
+    }
+
     @MainActor func testOverviewScopesIdenticalSessionIDsAndSkipsOfflineRows() throws {
         let suite = "overview-" + UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
