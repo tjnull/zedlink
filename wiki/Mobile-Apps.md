@@ -64,7 +64,14 @@ Every Android UI change must increment version/build metadata. When reporting a 
 
 ## Monitoring multiple projects
 
-Rebuild both the gateway and the patched editor. Install a fresh app build, then [share each disposable conversation](Configuration.md#monitor-two-local-projects-with-codex-acp). Sessions lists the selected workspace first and groups the other shared threads by project. If the selected project goes offline, choose an available one explicitly. Pins and drafts follow the selected workspace and conversation.
+Rebuild both the gateway and the patched editor. Install a fresh app build, then [share each disposable conversation](Configuration.md#monitor-two-local-projects-with-codex-acp). If the selected project goes offline, choose an available one explicitly. Pins and drafts follow the selected workspace and conversation.
+
+On iOS the project menu above the search results filters the list without changing the conversation. The connection menu selects the destination for new sessions. Tap the online count to see each project's status and last sync. An offline selection leaves other reachable projects available. Finish a pending send or clear attachments before changing projects.
+
+- **Latest activity** sorts by the last observed sharing or Agent event across projects.
+- **Recently opened** orders available rows by your last visit on this device. The app remembers up to 100 gateway, project and conversation IDs with timestamps. An unshared thread can appear as a saved copy if cached in the selected project.
+- **By project** and **By status** show collapsible sections. The **Updated** filter shows changes observed while you were away from a conversation.
+- Search matches project, agent, title or thread ID. Identically named projects display part of their target ID to distinguish them.
 
 For a device check, pair with an isolated gateway and open two disposable projects. Leave different unsent drafts in both. Start a harmless turn in one project and keep the other idle. Switch in both directions, verify the correct draft and approval indicator, deny a test permission once, then compare the reply on the phone with the same desktop conversation. Disconnect and reconnect mid-turn. Check that there is still one user entry. Stop sharing on the desktop, confirm the live row disappears, and re-share to check snapshot recovery. A cached iOS copy may remain labeled as saved.
 

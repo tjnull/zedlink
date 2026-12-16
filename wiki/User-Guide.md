@@ -115,9 +115,9 @@ Never enable blanket mobile approval. Keep destructive project capabilities disa
 
 | Location | Use it for |
 | --- | --- |
-| **Gateway Control** | State, start/restart/stop, route, device count, and diagnostics |
+| **Projects and Windows** | Register folders, inspect each bridge and session count, manage the gateway, and run diagnostics |
 | **Paired Devices** | Create a pairing challenge, list devices, and revoke access |
 | **Connection Providers** | Detect, save, activate, and check private routes |
-| **Remote Permissions** | Enable the smallest required capability set |
+| **Session and project permissions** | Enable the smallest required capability set |
 
 Closing the gateway stops remote access without deleting pairings. Closing patched Zed makes its conversations unavailable without deleting them.

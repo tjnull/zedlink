@@ -21,7 +21,7 @@ Zed confirms that the thread is exposed locally. Run `/remote-control` again to 
 
 ## 3. Start the gateway
 
-Use **Settings → ZedLink → Gateway Control → Start**, or run **ZedLink: Start gateway** from the task picker. Keep patched Zed and the gateway running while using a remote client.
+Use **Settings → ZedLink → Projects and Windows → Start**, or run **ZedLink: Start gateway** from the task picker. Keep patched Zed and the gateway running while using a remote client.
 
 Run **ZedLink: Status**. A ready setup reports the native bridge and gateway online and shows the intended connection profile.
 

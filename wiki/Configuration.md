@@ -16,12 +16,13 @@ The important settings are:
 | --- | --- |
 | **Enable ZedLink** | Starts the private native bridge with patched Zed |
 | **Private State Directory** | Stores local bridge state outside the repository |
-| **Project Root** | Limits project operations to the selected worktree |
+| **Projects and Windows** | Shows open local folders, registration, bridge status, sessions and gateway controls |
+| **Default Project Root** | The folder assigned to the default bridge during setup. Leave it in place when adding folders. |
 | **Start Gateway on Launch** | Starts the saved gateway profile with patched Zed |
 | **ZedLink Manager** | Points Zed to this repository's management script |
-| **Remote Permissions** | Separately enables session creation, attachments, files, Git changes, approvals, terminals, debugger actions, and Agent settings |
+| **Session, file, Git, terminal, task and debugger permissions** | Set capabilities across registered projects. The controls are shared by windows that use these settings. |
 
-Permissions apply only to explicitly exposed conversations. Disable capabilities that are unnecessary for your use.
+Existing conversations require explicit sharing. An online project may also allow project controls and session creation. Disable capabilities you do not need.
 
 ## Recommended Tailscale setup
 
@@ -81,7 +82,7 @@ An unavailable target remains selected and visibly unavailable. ZedLink does not
 
 Use one local project folder per window and the rebuilt patched Zed. Each additional project needs a one-time registration. Each conversation needs its own desktop sharing action.
 
-1. With updated global tasks installed, run **ZedLink: Register this additional project** from the second folder. You can also open **ZedLink: Manage Zed targets** and choose **p. Add project for /remote-control** and enter the second project's directory. Restart the gateway to load the updated target list. The terminal equivalent from the ZedLink checkout is
+1. Open **Settings → ZedLink → Projects and Windows**. Check the full paths and select **Register project** next to an unregistered folder. Keep **Default Project Root** unchanged. The open-folder list covers this editor process. If a folder is open in a separate process, register it from its own window or use **Manage other folders in terminal**. Start or restart the shared gateway once after adding folders, then refresh. This briefly disconnects paired devices across projects. The terminal equivalent is
 
    ```sh
    python3 tools/zedlink_manager.py add-project "/absolute/path/to/second-project"
@@ -93,7 +94,7 @@ Use one local project folder per window and the rebuilt patched Zed. Each additi
 
 The overview uses a paired `instance.list` request with `include_sessions` set to true. It checks four targets at a time. It excludes message bodies and activity details. Each workspace has a 48 KiB summary budget. If a summary exceeds that budget or discovery fails, select that workspace to request its full list. Older gateways only return workspace choices. A duration is measured from observed activity while shared. Reopening a conversation after a sharing gap requires a fresh snapshot.
 
-An additional target stays offline until its first desktop sharing action. That action opens a private project socket in the process hosting the thread, even if another process owns the primary socket. Registration alone never shares an existing conversation. Once online, a target allows the paired devices' enabled project controls, including session creation if enabled. Hiding the last conversation leaves the project bridge running. To disconnect an entire target, remove it in **Manage Zed targets** and restart the gateway. This briefly disconnects clients and leaves the running Agent turns alone.
+The default bridge starts when its folder opens. An additional target stays offline until its first desktop sharing action. Closing the last window for a folder ends that bridge. When you reopen the folder, share the desired conversations again. That action opens a private project socket in the process hosting the thread, even if another process owns the primary socket. Registration alone never shares an existing conversation. Once online, a target allows the paired devices' enabled project controls, including session creation if enabled. Hiding the last conversation leaves the project bridge running. To disconnect an entire target, use **Remove** next to the additional project in **Projects and Windows** and restart the gateway. This briefly disconnects clients and leaves the running Agent turns alone.
 
 The gateway accepts up to 16 targets. A project socket has one owning Zed process. Use that process for other threads in the same project. For a manually launched process with its own `ZEDLINK_PROBE_DIR` and `ZEDLINK_PROBE_PROJECT_ROOT`, use **a. Add existing probe socket**. Standalone socket entries have no automatic project mapping. After restarting Zed, explicitly share the intended conversations again.
 

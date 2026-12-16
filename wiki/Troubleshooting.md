@@ -28,11 +28,11 @@ If Zed tasks are absent, open the repository as the current worktree and rerun g
 
 Type `/remo` in a top-level conversation in patched Zed's Agent panel and look for **Remote Control**. Stop before sending if the suggestion is absent. Older builds may send the text to the agent. A Codex terminal session or child conversation cannot be shared directly.
 
-- **Only the first window works.** Older builds hide the command when another process owns the primary socket. Let running turns finish before reopening with the rebuilt binary. Follow [Monitor two local projects](Configuration.md#monitor-two-local-projects-with-codex-acp) to register the second directory. Do not delete a live socket.
+- **Only the first window works.** Open **Settings → ZedLink → Projects and Windows** and refresh. Check the gateway, pending registrations, each folder path, and the shared count. A connected gateway can have offline projects or zero shared sessions. Older builds can let the wrong process claim the default socket. Let running turns finish before reopening with the rebuilt binary. Follow [Monitor two local projects](Configuration.md#monitor-two-local-projects-with-codex-acp) to register the second directory. Do not delete a live socket.
 - **Add this project** means the current folder has no matching private target. Register it once, restart the gateway and retry the command in the same conversation. Use one local folder per window.
 - **Cannot open this project bridge** can mean another Zed process owns this project's socket. Check `python3 tools/zedlink_manager.py status` and use the owning window. Check that socket directories are private to your user.
 - **No windows show the command.** Verify the patched executable and the ZedLink setting in the selected profile. Enable the bridge and restart patched Zed once it is safe to do so.
-- **The local toast appeared but the phone is empty.** Verify the gateway and selected project on the phone. Selecting the command twice hides the thread again. Pairing and local sharing are separate.
+- **The local toast appeared but the phone is empty.** On iOS select **All projects**, **Latest activity** and **All**, then clear search. Tap the project count to inspect each bridge. Verify the gateway and selected project on the phone. Selecting the command twice hides the thread again. Pairing and local sharing are separate.
 
 ## Patched Zed shows the wrong model
 
