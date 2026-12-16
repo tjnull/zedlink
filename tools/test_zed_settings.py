@@ -197,8 +197,46 @@ def main() -> None:
             assert json.loads(manifest.read_text())["targets"] == saved_targets["targets"]
             assert Path(second["probe"]).parent.stat().st_mode & 0o077 == 0
             assert not Path(second["probe"]).exists()
+            with patch.object(manager, "ZED", Path(__file__)), patch.object(manager, "GATEWAY", Path(__file__)):
+                manager.quick_setup(str(extra))
+                assert manager.read_config() == saved_targets
+                broken = {**saved_targets, "project_root": str(root / "unmounted")}
+                with patch.object(manager, "read_config", return_value=broken), patch.object(
+                        manager, "tailscale_defaults", side_effect=AssertionError("unexpected first-time setup")):
+                    for action in (manager.configure, lambda: manager.quick_setup(str(extra))):
+                        try:
+                            action()
+                        except FileNotFoundError:
+                            pass
+                        else:
+                            raise AssertionError("missing default folder replaced the existing profile")
+                third = root / "third" / extra.name
+                third.mkdir(parents=True)
+                manager.quick_setup(str(third))
+                registered = manager.validate(manager.read_config())
+                assert registered["project_root"] == data["project_root"]
+                assert registered["targets"][:2] == saved_targets["targets"]
+                assert registered["targets"][2]["id"] != second["id"]
+                with patch.object(manager, "admin", return_value=device_response), patch.object(
+                        manager.subprocess, "run", side_effect=OSError("offline")):
+                    pending = manager.gateway_status(registered)
+                    assert pending["projects_pending"]
+                    assert pending["targets"][0]["primary"]
+                    assert pending["targets"][1]["project_root"] == str(extra)
+                    assert pending["targets"][2]["shared"] is None
+                    for identifier in ("default", "missing"):
+                        try:
+                            manager.remove_project(registered, identifier)
+                        except ValueError:
+                            pass
+                        else:
+                            raise AssertionError("removed a missing or primary project")
+                    manager.remove_project(registered, registered["targets"][2]["id"])
+                    assert not manager.gateway_status(manager.read_config())["projects_pending"]
+                    assert manager.read_config() == saved_targets
+                    assert third.is_dir()
         probe_response = SimpleNamespace(returncode=0, stdout=json.dumps({"result": {"threads": [
-            {"status": "Idle", "title": "private test title"}, {"status": "Generating"}
+            {"status": "Idle", "title": "private test title"}, {"status": "Generating", "approval_count": 1}
         ]}}))
         with patch.object(manager, "admin", return_value=device_response), \
              patch.object(manager.subprocess, "run", return_value=probe_response):
@@ -207,6 +245,7 @@ def main() -> None:
         assert status["project_root"] == data["project_root"]
         assert status["targets"][0]["online"] is True
         assert status["targets"][0]["shared"] == 2 and status["targets"][0]["running"] == 1
+        assert status["targets"][0]["attention"] == 1
         assert "private test title" not in json.dumps(status)
         assert status["routes"][0]["primary"] is True
         assert status["gateway"]["online"] is True
@@ -249,7 +288,8 @@ def main() -> None:
                 assert launch.call_args.args[0][2] == data["routes"][0]["url"]
 
         settings_source = (manager.ROOT / "zed-source/crates/settings_ui/src/page_data.rs").read_text()
-        for control in ("Gateway Control", "Native Zed bridge", "Active connection",
+        for control in ("Projects and Windows", "Register project", "Default Project Root",
+                        "remove-project", "bridges online", "Active connection",
                         "Run Diagnostics", "Paired Devices", "Pair New Device",
                         "Show Terminal QR", "Open Browser QR",
                         "View or Revoke Paired Devices", "Tailscale HTTPS",

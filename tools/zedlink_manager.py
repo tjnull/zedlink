@@ -2,6 +2,7 @@
 """Local, terminal-backed setup actions for Zed's task picker."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import ipaddress
 import json
@@ -1140,9 +1141,11 @@ def save_config(data: dict) -> None:
 
 def configure() -> None:
     try:
-        old = validate(read_config())
+        saved = read_config()
     except FileNotFoundError:
         old = {}
+    else:
+        old = validate(saved)
 
     tailscale_address, tailscale_hostname = tailscale_defaults()
     default_bind = f"{tailscale_address}:44679" if tailscale_address else "127.0.0.1:44679"
@@ -1251,6 +1254,9 @@ def configure() -> None:
     if (old and old["state_dir"] == str(Path(answers["state_dir"]).expanduser().resolve())
             and old["project_root"] == str(Path(answers["project_root"]).expanduser().resolve())):
         data["targets"] = old["targets"]
+    elif old and len(old["targets"]) > 1:
+        raise ValueError("Changing the default folder or state directory would discard registered projects. "
+                         "Use Projects and Windows to register this folder instead.")
     save_config(data)
     sync_zed_settings(data)
     enable_certificate_renewal_during_setup(data)
@@ -1264,7 +1270,7 @@ def quick_setup(project_root: str) -> None:
         print("Building the pinned patched Zed and gateway. The first build may take a while.")
         subprocess.run(["bash", str(ROOT / "tools/install_linux.sh")], check=True)
     try:
-        data = validate(read_config())
+        saved = read_config()
     except FileNotFoundError:
         address, hostname = tailscale_defaults()
         if not address or not hostname:
@@ -1288,7 +1294,14 @@ def quick_setup(project_root: str) -> None:
             zed_user_data_dir="",
         )
     else:
-        data["project_root"] = str(project)
+        # Missing files in an existing profile must never trigger first-time setup.
+        data = validate(saved)
+        if data["project_root"] != str(project):
+            if not any(target.get("project_root") == str(project) for target in data["targets"]):
+                add_project(data, str(project))
+            else:
+                print("This folder is already registered. Use /remote-control in the intended conversation.")
+            return
     save_config(data)
     sync_zed_settings(data)
     enable_certificate_renewal_during_setup(data)
@@ -1568,6 +1581,15 @@ def add_project(data: dict, project_root: str) -> None:
     print(f"Added {root.name}. Restart the gateway, then select /remote-control in that project's Agent thread.")
 
 
+def remove_project(data: dict, identifier: str) -> None:
+    target = next((item for item in data["targets"] if item["id"] == identifier), None)
+    if not target or not target.get("project_root"):
+        raise ValueError("Choose a registered additional project. Refresh the list and try again.")
+    updated = validate({**data, "targets": [item for item in data["targets"] if item["id"] != identifier]})
+    save_config(updated)
+    print(f"Removed {target['label']} from setup. Restart the gateway to finish removing remote access.")
+
+
 def manage_targets(data: dict) -> None:
     print("\nConfigured patched Zed targets")
     for index, target in enumerate(data["targets"], 1):
@@ -1593,6 +1615,9 @@ def manage_targets(data: dict) -> None:
         choice = prompt_value("Target number")
         if not choice.isdigit() or not 1 <= int(choice) <= len(updated["targets"]):
             raise ValueError("invalid target number")
+        selected = updated["targets"][int(choice) - 1]
+        if selected["probe"] == str(Path(data["state_dir"]) / "probe/zedlink.sock"):
+            raise ValueError("Keep the default project registered. Choose an additional project.")
         updated["targets"].pop(int(choice) - 1)
     else:
         raise ValueError("invalid target action")
@@ -1815,10 +1840,11 @@ def repair(data: dict) -> None:
 
 def gateway_status(data: dict) -> dict:
     state = Path(data["state_dir"])
-    targets = []
-    for target in data["targets"]:
+
+    def inspect_target(target: dict) -> dict:
+        primary = target["probe"] == str(state / "probe/zedlink.sock")
         online = False
-        shared = running = None
+        shared = running = attention = None
         try:
             response = subprocess.run(
                 [sys.executable, str(ROOT / "tools/zedlink_probe_client.py"),
@@ -1828,16 +1854,30 @@ def gateway_status(data: dict) -> dict:
             rows = json.loads(response.stdout)["result"]["threads"]
             shared = len(rows)
             running = sum(row.get("status") == "Generating" for row in rows)
+            attention = sum(bool(row.get("approval_count") or row.get("input_count")
+                                 or (row.get("had_error") and row.get("status") == "Idle")) for row in rows)
             online = True
         except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired, ValueError, KeyError, TypeError):
             pass
-        targets.append({
+        return {
+            "id": target["id"],
+            "primary": primary,
+            "project_root": data["project_root"] if primary else target.get("project_root"),
             "label": target["label"],
             "probe": target["probe"],
             "online": online,
             "shared": shared,
             "running": running,
-        })
+            "attention": attention,
+        }
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        targets = list(pool.map(inspect_target, data["targets"]))
+    try:
+        loaded = json.loads((state / "gateway/targets.json").read_text(encoding="utf-8"))
+        projects_pending = loaded != {"version": 1, "targets": data["targets"]}
+    except (OSError, ValueError):
+        projects_pending = True
 
     paired_devices = 0
     gateway_online = False
@@ -1862,6 +1902,7 @@ def gateway_status(data: dict) -> dict:
 
     return {
         "configured": True,
+        "projects_pending": projects_pending,
         "project_root": data["project_root"],
         "state_dir": data["state_dir"],
         "targets": targets,
@@ -1886,7 +1927,7 @@ def main() -> None:
                                            "tailscale-check", "tailscale-check-json", "tailscale-repair",
                                            "install-renewal", "renewal-status",
                                            "renew-certificates", "remove-renewal",
-                                           "manage-routes", "manage-targets", "add-project",
+                                           "manage-routes", "manage-targets", "add-project", "remove-project",
                                            "check-routes", "status", "status-json", "start-zed",
                                            "start-gateway", "restart-gateway", "stop-gateway",
                                            "start-gateway-detached", "restart-gateway-detached",
@@ -1958,6 +1999,8 @@ def main() -> None:
             if not args.project_root:
                 raise ValueError("add-project requires the project directory")
             add_project(data, args.project_root)
+        elif args.action == "remove-project":
+            remove_project(data, args.project_root or "")
         elif args.action == "detect-connection":
             settings = prepare_connection_settings(data, read_zed_settings(data))
             write_zed_settings(data, settings)
@@ -1985,13 +2028,16 @@ def main() -> None:
         elif args.action == "check-routes":
             check_routes(data)
         elif args.action == "status":
-            print(f"Project: {data['project_root']}")
+            print(f"Default project: {data['project_root']}")
             print("Zed targets:")
             status = gateway_status(data)
+            if status["projects_pending"]:
+                print("  Project changes pending. Start or restart the gateway.")
             for target, health in zip(data["targets"], status["targets"]):
-                availability = (f"online, {health['shared']} shared, {health['running']} running"
+                availability = (f"online, {health['shared']} shared, {health['running']} running, "
+                                f"{health['attention']} need attention"
                                 if health["online"] else "offline")
-                print(f"  {target['label']} [{availability}] {target.get('project_root', target['probe'])}")
+                print(f"  {target['label']} [{availability}] {health['project_root'] or target['probe']}")
                 if "project_root" in target and not health["online"]:
                     print("    Open this project in patched Zed and select /remote-control in its Agent thread.")
             print("Gateway routes:")

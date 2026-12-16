@@ -89,6 +89,7 @@ def desktop(profile, project, data):
     (config / "settings.json").write_text(json.dumps({
         "zedlink": {"enabled": True, "state_directory": data["state_dir"],
                     "project_root": data["project_root"], "start_gateway_on_launch": False,
+                    "manager_path": str(Path(manager.__file__).resolve()),
                     "allow_project_context": profile.name == "second"},
         "session": {"trust_all_worktrees": True},
         "agent_servers": {agent: {"type": "custom", "command": sys.executable,
@@ -324,16 +325,18 @@ def exercise(root):
     manifest = manager.write_target_file(data)
     assert manifest.stat().st_mode & 0o077 == 0
     assert Path(other["probe"]).parent.stat().st_mode & 0o077 == 0
-    print("Starting first editor")
-    with desktop(first_profile, primary, data):
-        until(Path(first["probe"]).exists)
-        window = start_agent(first_profile, primary)
-        assert not rpc(first["probe"], "thread.list", {})["threads"]
-        command(window, "/remo")
-        until(lambda: rpc(first["probe"], "thread.list", {})["threads"], timeout=6)
-        print("First desktop ACP thread exposed")
-        with desktop(second_profile, second, data):
-            window = start_agent(second_profile, second)
+    print("Starting the additional project before the default editor")
+    with desktop(second_profile, second, data):
+        second_window = start_agent(second_profile, second)
+        assert not Path(first["probe"]).exists(), "Another project claimed the default bridge"
+        with desktop(first_profile, primary, data):
+            until(Path(first["probe"]).exists)
+            window = start_agent(first_profile, primary)
+            assert not rpc(first["probe"], "thread.list", {})["threads"]
+            command(window, "/remo")
+            until(lambda: rpc(first["probe"], "thread.list", {})["threads"], timeout=6)
+            print("PASS default window owns the default bridge regardless of launch order")
+            window = second_window
             assert not Path(other["probe"]).exists()
             contents = manifest.read_text()
             manifest.write_text(json.dumps({"version": 1, "targets": [first]}))
@@ -370,6 +373,7 @@ def exercise(root):
                     result = paired(target, "thread.list")["result"]
                     thread, = result["threads"]
                     assert thread["agent"]["kind"] == "external_acp"
+                    assert thread["last_activity_ms"] > 0
                     assert thread["thread_id"] == "shared-fixture-id"
                     return {"instance_id": result["instance_id"], "epoch": result["epoch"],
                             "thread_id": thread["thread_id"]}

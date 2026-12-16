@@ -76,7 +76,7 @@ index 6927468e98..f7d49d1f63 100644
 --- a/crates/acp_thread/src/acp_thread.rs
 +++ b/crates/acp_thread/src/acp_thread.rs
 @@ -4522,2 +4522,11 @@ impl AcpThread {
- 
+
 +    pub fn current_turn_id(&self) -> Option<u64> {
 +        if let Some(turn) = &self.running_turn {
 +            return Some(u64::from(turn.id));
@@ -113,7 +113,7 @@ index c55646c5b2..11e3b52dc7 100644
  mod unicode_confusables;
 +#[cfg(unix)]
 +mod zedlink_probe;
- 
+
 @@ -688,2 +690,6 @@ pub fn init(
      agent_panel::init(cx);
 +    #[cfg(unix)]
@@ -191,7 +191,7 @@ index 5984ffd186..99980c13a5 100644
 --- a/crates/agent_ui/src/conversation_view/message_queue.rs
 +++ b/crates/agent_ui/src/conversation_view/message_queue.rs
 @@ -7,2 +7,8 @@ pub struct QueueEntryId(usize);
- 
+
 +impl QueueEntryId {
 +    pub fn as_usize(self) -> usize {
 +        self.0
@@ -218,7 +218,7 @@ index 3cad48c440..0b20f62312 100644
 +            remote_submissions: std::collections::VecDeque::new(),
              revealed_unsettled_submissions,
 @@ -1455,2 +1459,84 @@ impl ThreadView {
- 
+
 +    pub(crate) fn send_remote_skill(
 +        &mut self,
 +        skill: crate::completion_provider::AvailableSkill,
@@ -327,7 +327,7 @@ index 3cad48c440..0b20f62312 100644
 +            }
          }
 @@ -1472,4 +1574,7 @@ impl ThreadView {
- 
+
 -    fn show_local_command_toast(&self, message: impl Into<SharedString>, cx: &mut Context<Self>) {
 -        // Shown after positive feedback, replacing the inline button state.
 +    fn show_local_command_toast(
@@ -393,7 +393,7 @@ index 3cad48c440..0b20f62312 100644
 +        let thread = &self.thread;
          let message_editor = self.message_editor.clone();
 @@ -2315,2 +2445,6 @@ impl ThreadView {
- 
+
 +    pub(crate) fn is_loading_message_contents(&self) -> bool {
 +        self.is_loading_contents
 +    }
@@ -461,7 +461,7 @@ index 3cad48c440..0b20f62312 100644
 +                let entry_start_index = thread.entries().len();
                  thread.action_log().update(cx, |action_log, cx| {
 @@ -2532,3 +2719,3 @@ impl ThreadView {
- 
+
 -                if is_native_command {
 +                let send = if is_native_command {
                      thread.send_command(contents, cx)
@@ -493,7 +493,7 @@ index 3cad48c440..0b20f62312 100644
 +        let thread = &self.thread;
 
 @@ -2662,2 +2857,133 @@ impl ThreadView {
- 
+
 +    pub(crate) fn zedlink_error_summary(&self) -> Option<(&'static str, String, String, bool)> {
 +        self.thread_error.as_ref().map(|error| match error {
 +            ThreadError::ZedPaymentRequired => (
@@ -665,11 +665,11 @@ index 3cad48c440..0b20f62312 100644
 +                    entry.remote_request_id = None;
                  }
 @@ -3190,2 +3542,3 @@ impl ThreadView {
- 
+
 +        let remote_request_id = entry.remote_request_id.clone();
          // A queued message can itself be a built-in command (e.g. the user typed
 @@ -3232,3 +3585,9 @@ impl ThreadView {
- 
+
 -        self.send_content(contents_task, is_native_command, window, cx);
 +        self.send_content_with_remote_origin(
 +            contents_task,
@@ -680,7 +680,7 @@ index 3cad48c440..0b20f62312 100644
 +        );
      }
 @@ -8488,2 +8847,7 @@ impl ThreadView {
- 
+
 +        #[cfg(unix)]
 +        if self.parent_session_id.is_none() && crate::zedlink_probe::is_available(cx) {
 +            commands.push(PromptLocalCommand::RemoteControl);
@@ -721,13 +721,13 @@ index 722767b647..b5b218733b 100644
 --- a/crates/agent_ui/src/message_editor.rs
 +++ b/crates/agent_ui/src/message_editor.rs
 @@ -797,4 +797,3 @@ impl MessageEditor {
- 
+
 -    #[cfg(test)]
 -    pub fn mention_set(&self) -> &Entity<MentionSet> {
 +    pub(crate) fn mention_set(&self) -> &Entity<MentionSet> {
          &self.mention_set
 @@ -2234,3 +2233,3 @@ fn image_preview_task_for_mention(
- 
+
 -fn mention_to_content_block(
 +pub(crate) fn mention_to_content_block(
      uri: &MentionUri,
@@ -769,10 +769,10 @@ index 722767b647..b5b218733b 100644
      }
 diff --git a/crates/agent_ui/src/zedlink_probe.rs b/crates/agent_ui/src/zedlink_probe.rs
 new file mode 100644
-index 0000000000..67fb88fbc2
+index 0000000000..4266dfa306
 --- /dev/null
 +++ b/crates/agent_ui/src/zedlink_probe.rs
-@@ -0,0 +1,5719 @@
+@@ -0,0 +1,5798 @@
 +use std::{
 +    cell::{Cell, RefCell},
 +    collections::{HashMap, HashSet, VecDeque},
@@ -1093,7 +1093,14 @@ index 0000000000..67fb88fbc2
 +struct ProbeGlobal {
 +    directory: PathBuf,
 +    primary_root: PathBuf,
-+    projects: HashMap<PathBuf, Rc<ProbeState>>,
++    projects: HashMap<PathBuf, ProjectBridge>,
++    workspaces: HashMap<gpui::EntityId, PathBuf>,
++}
++
++struct ProjectBridge {
++    state: Rc<ProbeState>,
++    _listener: Task<()>,
++    _permissions: Subscription,
 +}
 +
 +#[derive(Deserialize)]
@@ -1232,7 +1239,9 @@ index 0000000000..67fb88fbc2
 +            PathBuf::from(project_root),
 +        ))
 +    };
-+    let Some((directory, project_root)) = environment_paths().or_else(settings_paths) else {
++    let standalone = environment_paths();
++    let managed = standalone.is_none();
++    let Some((directory, project_root)) = standalone.or_else(settings_paths) else {
 +        return;
 +    };
 +    if !directory.is_absolute() || !project_root.is_absolute() {
@@ -1240,18 +1249,36 @@ index 0000000000..67fb88fbc2
 +        return;
 +    }
 +
-+    let Ok(project_root) = fs::canonicalize(project_root) else {
-+        log::warn!("ZedLink project root unavailable");
-+        return;
-+    };
++    let project_root = fs::canonicalize(&project_root).unwrap_or(project_root);
 +    cx.set_global(ProbeGlobal {
 +        directory: directory.clone(),
 +        primary_root: project_root.clone(),
 +        projects: HashMap::new(),
++        workspaces: HashMap::new(),
 +    });
-+    if let Err(message) = start_probe(directory, project_root, cx) {
++    if managed {
++        // An editor launched for a different folder must not claim the default socket.
++        cx.observe_new::<workspace::Workspace>(|workspace, _, cx| {
++            let id = cx.entity_id();
++            let project = workspace.project();
++            cx.subscribe(project, move |_, project, event: &project::Event, cx| {
++                if matches!(
++                    event,
++                    project::Event::WorktreeAdded(_) | project::Event::WorktreeRemoved(_)
++                ) {
++                    let root = single_local_root(project.read(cx), cx);
++                    track_workspace(id, root, cx);
++                }
++            })
++            .detach();
++            cx.on_release(move |_, cx| track_workspace(id, None, cx))
++                .detach();
++            let root = single_local_root(project.read(cx), cx);
++            track_workspace(id, root, cx);
++        })
++        .detach();
++    } else if let Err(message) = start_probe(directory, project_root, cx) {
 +        log::warn!("{message}");
-+        return;
 +    }
 +
 +    if let Some(manager_path) = gateway_manager {
@@ -1276,6 +1303,27 @@ index 0000000000..67fb88fbc2
 +                }
 +            })
 +            .detach();
++        }
++    }
++}
++
++fn track_workspace(id: gpui::EntityId, root: Option<PathBuf>, cx: &mut App) {
++    let global = cx.global_mut::<ProbeGlobal>();
++    let previous = global.workspaces.remove(&id);
++    if let Some(previous) = previous
++        && Some(&previous) != root.as_ref()
++        && !global.workspaces.values().any(|other| other == &previous)
++        && let Some(bridge) = global.projects.remove(&previous)
++    {
++        bridge.state.subscriptions.borrow_mut().clear();
++        bridge.state.exposed_threads.borrow_mut().clear();
++    }
++    let Some(root) = root else { return };
++    global.workspaces.insert(id, root.clone());
++    if root == global.primary_root && !global.projects.contains_key(&root) {
++        let directory = global.directory.clone();
++        if let Err(message) = start_probe(directory, root, cx) {
++            log::warn!("{message}");
 +        }
 +    }
 +}
@@ -1352,36 +1400,53 @@ index 0000000000..67fb88fbc2
 +    };
 +    let state = Rc::new(state);
 +
-+    cx.observe_global::<SettingsStore>({
++    let permissions = cx.observe_global::<SettingsStore>({
 +        let state = state.clone();
 +        move |cx| state.permissions.set(ProbePermissions::from_settings(cx))
-+    })
-+    .detach();
++    });
 +
 +    let (sender, receiver) = async_channel::bounded::<ProbeCommand>(16);
-+    let listener_thread = std::thread::Builder::new()
-+        .name("zedlink-probe".into())
-+        .spawn(move || {
-+            for incoming in listener.incoming() {
-+                let Ok(stream) = incoming else {
-+                    log::warn!("ZedLink local probe listener stopped");
-+                    break;
-+                };
-+                if handle_stream(stream, &sender).is_err() {
-+                    log::debug!("ZedLink local probe request failed");
-+                }
++    let listener =
++        smol::Async::new(listener).map_err(|_| "Cannot activate the ZedLink listener.")?;
++    // Dropping the last workspace releases the listener even when no client is connected.
++    let listener = cx.background_spawn(async move {
++        loop {
++            let Ok((stream, _)) = listener.accept().await else {
++                log::warn!("ZedLink local probe listener stopped");
++                break;
++            };
++            let sender = sender.clone();
++            let result = smol::unblock(move || -> Result<()> {
++                let stream = stream.into_inner()?;
++                stream.set_nonblocking(false)?;
++                handle_stream(stream, &sender)
++            })
++            .await;
++            if result.is_err() {
++                log::debug!("ZedLink local probe request failed");
 +            }
-+        });
-+    if listener_thread.is_err() {
-+        return Err("ZedLink could not start the project bridge worker.");
-+    }
-+    cx.global_mut::<ProbeGlobal>()
-+        .projects
-+        .insert(state.project_root.clone(), state.clone());
++        }
++    });
++    cx.global_mut::<ProbeGlobal>().projects.insert(
++        state.project_root.clone(),
++        ProjectBridge {
++            state: state.clone(),
++            _listener: listener,
++            _permissions: permissions,
++        },
++    );
 +    let result = state.clone();
 +
 +    cx.spawn(async move |cx| {
 +        while let Ok(command) = receiver.recv().await {
++            if !cx.update(|cx| {
++                cx.global::<ProbeGlobal>()
++                    .projects
++                    .get(&state.project_root)
++                    .is_some_and(|bridge| Rc::ptr_eq(&state, &bridge.state))
++            }) {
++                break;
++            }
 +            if command.request.method == "thread.settings.update"
 +                && command.request.params.get("selector_id").is_some()
 +            {
@@ -1491,7 +1556,12 @@ index 0000000000..67fb88fbc2
 +pub(crate) fn is_thread_exposed(thread: &Entity<AcpThread>, cx: &App) -> bool {
 +    let id = thread.read(cx).session_id().to_string();
 +    single_local_root(thread.read(cx).project().read(cx), cx)
-+        .and_then(|root| cx.try_global::<ProbeGlobal>()?.projects.get(&root))
++        .and_then(|root| {
++            cx.try_global::<ProbeGlobal>()?
++                .projects
++                .get(&root)
++                .map(|bridge| &bridge.state)
++        })
 +        .is_some_and(|state| {
 +            state
 +                .subscriptions
@@ -1525,8 +1595,8 @@ index 0000000000..67fb88fbc2
 +        .ok_or("Enable ZedLink in Settings and restart patched Zed.")?;
 +    let root = single_local_root(thread.read(cx).project().read(cx), cx)
 +        .ok_or("Open one local project per window to use ZedLink.")?;
-+    let state = if let Some(state) = global.projects.get(&root) {
-+        state.clone()
++    let state = if let Some(bridge) = global.projects.get(&root) {
++        bridge.state.clone()
 +    } else {
 +        if global.projects.len() >= 16 {
 +            return Err("ZedLink has reached the limit of 16 projects.");
@@ -1535,7 +1605,7 @@ index 0000000000..67fb88fbc2
 +            global.directory.clone()
 +        } else {
 +            registered_directory(&global.directory, &root).ok_or(
-+                "Add this project in ZedLink: Manage Zed targets, then restart the gateway.",
++                "Register this folder in Settings → ZedLink → Projects and Windows, then restart the gateway.",
 +            )?
 +        };
 +        start_probe(directory, root, cx)?
@@ -1616,7 +1686,16 @@ index 0000000000..67fb88fbc2
 +            }
 +        }
 +    });
-+    state.events.borrow_mut().entry(id.clone()).or_default();
++    // A newly shared idle conversation has no stream events yet.
++    state
++        .events
++        .borrow_mut()
++        .entry(id.clone())
++        .or_default()
++        .last_activity_ms = SystemTime::now()
++        .duration_since(UNIX_EPOCH)
++        .ok()
++        .map(|elapsed| elapsed.as_millis() as u64);
 +    state
 +        .subscriptions
 +        .borrow_mut()
@@ -6497,7 +6576,7 @@ index 0d12d0f2ea..3683a58d08 100644
 --- a/crates/debugger_ui/src/debugger_panel.rs
 +++ b/crates/debugger_ui/src/debugger_panel.rs
 @@ -141,4 +141,3 @@ impl DebugPanel {
- 
+
 -    #[cfg(test)]
 -    pub(crate) fn sessions(&self) -> impl Iterator<Item = Entity<DebugSession>> {
 +    pub fn sessions(&self) -> impl Iterator<Item = Entity<DebugSession>> {
@@ -6510,13 +6589,13 @@ index 35096898de..5a28e274b5 100644
  mod persistence;
 -pub(crate) mod session;
 +pub mod session;
- 
+
 diff --git a/crates/project/src/task_inventory.rs b/crates/project/src/task_inventory.rs
 index 1dff2482ad..141c16c42f 100644
 --- a/crates/project/src/task_inventory.rs
 +++ b/crates/project/src/task_inventory.rs
 @@ -323,2 +323,27 @@ impl Inventory {
- 
+
 +    pub fn configured_tasks_for_worktree(
 +        &self,
 +        worktree: WorktreeId,
@@ -6767,7 +6846,7 @@ index 62865a2a2a..3d3c1bbb26 100644
 +task.workspace = true
  telemetry.workspace = true
 diff --git a/crates/settings_ui/src/page_data.rs b/crates/settings_ui/src/page_data.rs
-index 82bdbbec38..aabf7044a1 100644
+index 82bdbbec38..478084574a 100644
 --- a/crates/settings_ui/src/page_data.rs
 +++ b/crates/settings_ui/src/page_data.rs
 @@ -1,11 +1,20 @@
@@ -6794,14 +6873,16 @@ index 82bdbbec38..aabf7044a1 100644
 +    prelude::*,
 +};
 +use util::ResultExt as _;
- 
-@@ -25,2 +34,67 @@ const DEFAULT_STRING: String = String::new();
+
+@@ -25,2 +34,76 @@ const DEFAULT_STRING: String = String::new();
  const DEFAULT_EMPTY_STRING: Option<&String> = Some(&DEFAULT_STRING);
 +const TAILSCALE_DNS_ADMIN_URL: &str = "https://login.tailscale.com/admin/dns";
 +
 +#[derive(Clone, Deserialize)]
 +struct ZedLinkGatewayStatus {
 +    configured: bool,
++    #[serde(default)]
++    projects_pending: bool,
 +    project_root: String,
 +    state_dir: String,
 +    targets: Vec<ZedLinkTargetStatus>,
@@ -6813,7 +6894,13 @@ index 82bdbbec38..aabf7044a1 100644
 +#[derive(Clone, Deserialize)]
 +struct ZedLinkTargetStatus {
 +    label: String,
-+    probe: String,
++    id: Option<String>,
++    project_root: Option<String>,
++    #[serde(default)]
++    primary: bool,
++    shared: Option<usize>,
++    running: Option<usize>,
++    attention: Option<usize>,
 +    online: bool,
 +}
 +
@@ -6844,6 +6931,7 @@ index 82bdbbec38..aabf7044a1 100644
 +
 +#[derive(Clone, Default)]
 +struct ZedLinkGatewayDashboardState {
++    checked_at: Option<std::time::Instant>,
 +    status: Option<Result<ZedLinkGatewayStatus, String>>,
 +    loading: bool,
 +    operation: Option<&'static str>,
@@ -6862,13 +6950,13 @@ index 82bdbbec38..aabf7044a1 100644
 +        Err(poisoned) => poisoned.into_inner(),
 +    }
 +}
- 
-@@ -79,2 +153,3 @@ pub(crate) fn settings_data(cx: &App) -> Vec<SettingsPage> {
+
+@@ -79,2 +162,3 @@ pub(crate) fn settings_data(cx: &App) -> Vec<SettingsPage> {
          ai_page(cx),
 +        zedlink_page(),
          network_page(),
-@@ -84,2 +159,1553 @@ pub(crate) fn settings_data(cx: &App) -> Vec<SettingsPage> {
- 
+@@ -84,2 +168,1753 @@ pub(crate) fn settings_data(cx: &App) -> Vec<SettingsPage> {
+
 +fn run_zedlink_in_terminal(
 +    action: &'static str,
 +    label: &'static str,
@@ -7024,6 +7112,16 @@ index 82bdbbec38..aabf7044a1 100644
 +    window: &mut Window,
 +    cx: &mut Context<crate::SettingsWindow>,
 +) {
++    update_zedlink_projects(action, None, None, window, cx);
++}
++
++fn update_zedlink_projects(
++    action: Option<&'static str>,
++    argument: Option<String>,
++    project_path: Option<String>,
++    window: &mut Window,
++    cx: &mut Context<crate::SettingsWindow>,
++) {
 +    let manager_path = SettingsStore::global(cx)
 +        .merged_settings()
 +        .zedlink
@@ -7035,10 +7133,14 @@ index 82bdbbec38..aabf7044a1 100644
 +
 +    {
 +        let mut dashboard = zedlink_gateway_dashboard_state();
++        if dashboard.loading {
++            return;
++        }
 +        dashboard.loading = true;
 +        dashboard.operation = action;
 +        dashboard.message = None;
 +        if manager_path.is_none() {
++            dashboard.checked_at = Some(std::time::Instant::now());
 +            dashboard.loading = false;
 +            dashboard.status = Some(Err(
 +                "Run ZedLink: Repair setup, then reopen this page.".to_string()
@@ -7056,9 +7158,33 @@ index 82bdbbec38..aabf7044a1 100644
 +        .spawn(cx, async move |cx| {
 +            let mut action_message = None;
 +            if let Some(action) = action {
++                let confirmation = match action {
++                    "add-project" => Some(("Register this project?", "Register", "Existing sessions stay private until shared. Restart the gateway to apply the new project.")),
++                    "remove-project" => Some(("Remove this project from ZedLink?", "Remove", "Restart the gateway to finish removing access. The folder and Zed conversations are preserved.")),
++                    "restart-gateway-detached" => Some(("Restart the shared gateway?", "Restart", "All connected devices will briefly disconnect. Zed windows and running agents stay open.")),
++                    "stop-gateway" => Some(("Stop the shared gateway?", "Stop", "All projects will become unavailable remotely until you start the gateway again.")),
++                    _ => None,
++                };
++                if let Some((title, button, detail)) = confirmation {
++                    let message = match project_path.as_ref().or(argument.as_ref()) {
++                        Some(value) => format!("{value}\n\n{detail}"),
++                        None => detail.to_string(),
++                    };
++                    if cx.prompt(PromptLevel::Warning, title, Some(&message),
++                        &[PromptButton::ok(button), PromptButton::cancel("Cancel")]).await != Ok(0) {
++                        {
++                            let mut dashboard = zedlink_gateway_dashboard_state();
++                            dashboard.loading = false;
++                            dashboard.operation = None;
++                        }
++                        settings_window.update(cx, |_, cx| cx.notify()).log_err();
++                        return anyhow::Ok(());
++                    }
++                }
 +                match smol::process::Command::new("python3")
 +                    .arg(&manager_path)
 +                    .arg(action)
++                    .args(argument)
 +                    .output()
 +                    .await
 +                {
@@ -7068,7 +7194,11 @@ index 82bdbbec38..aabf7044a1 100644
 +                            .chars()
 +                            .take(600)
 +                            .collect::<String>();
-+                        action_message = Some((true, detail));
++                        action_message = Some((true, match action {
++                            "add-project" => "Project registered. Share a conversation after the gateway loads the updated list.".to_string(),
++                            "remove-project" => "Project removed from setup. Restart the gateway to finish disconnecting it.".to_string(),
++                            _ => detail,
++                        }));
 +                    }
 +                    Ok(output) => {
 +                        let detail = String::from_utf8_lossy(&output.stderr)
@@ -7080,6 +7210,7 @@ index 82bdbbec38..aabf7044a1 100644
 +                        dashboard.loading = false;
 +                        dashboard.operation = None;
 +                        dashboard.message = Some((false, detail));
++                        drop(dashboard);
 +                        settings_window.update(cx, |_, cx| cx.notify()).log_err();
 +                        return anyhow::Ok(());
 +                    }
@@ -7088,6 +7219,7 @@ index 82bdbbec38..aabf7044a1 100644
 +                        dashboard.loading = false;
 +                        dashboard.operation = None;
 +                        dashboard.message = Some((false, error.to_string()));
++                        drop(dashboard);
 +                        settings_window.update(cx, |_, cx| cx.notify()).log_err();
 +                        return anyhow::Ok(());
 +                    }
@@ -7114,6 +7246,7 @@ index 82bdbbec38..aabf7044a1 100644
 +            {
 +                let mut dashboard = zedlink_gateway_dashboard_state();
 +                dashboard.status = Some(status);
++                dashboard.checked_at = Some(std::time::Instant::now());
 +                dashboard.loading = false;
 +                dashboard.operation = None;
 +                dashboard.message = action_message;
@@ -7165,14 +7298,17 @@ index 82bdbbec38..aabf7044a1 100644
 +}
 +
 +fn render_zedlink_gateway_page(
-+    _settings_window: &crate::SettingsWindow,
++    settings_window: &crate::SettingsWindow,
 +    scroll_handle: &ScrollHandle,
 +    window: &mut Window,
 +    cx: &mut Context<crate::SettingsWindow>,
 +) -> AnyElement {
 +    let should_load = {
 +        let dashboard = zedlink_gateway_dashboard_state();
-+        dashboard.status.is_none() && !dashboard.loading
++        !dashboard.loading
++            && dashboard
++                .checked_at
++                .is_none_or(|last| last.elapsed().as_secs() >= 15)
 +    };
 +    if should_load {
 +        update_zedlink_gateway_dashboard(None, window, cx);
@@ -7243,9 +7379,9 @@ index 82bdbbec38..aabf7044a1 100644
 +        .pt_2p5()
 +        .pb_16()
 +        .gap_2()
-+        .child(Label::new("Gateway Control").size(LabelSize::Large))
++        .child(Label::new("Projects and Windows").size(LabelSize::Large))
 +        .child(
-+            Label::new("Live state for the local bridge, private gateway, connection route, and paired devices.")
++            Label::new("One gateway serves every registered project. Open each folder in a separate local window and share individual conversations with /remote-control.")
 +                .size(LabelSize::Small)
 +                .color(Color::Muted),
 +        )
@@ -7276,6 +7412,175 @@ index 82bdbbec38..aabf7044a1 100644
 +    match dashboard.status {
 +        Some(Ok(status)) if status.configured => {
 +            let primary_route = status.routes.iter().find(|route| route.primary);
++            let mut open = std::collections::BTreeSet::new();
++            let mut unsupported = 0;
++            for project in crate::all_projects(settings_window.original_window.as_ref(), cx) {
++                let project = project.read(cx);
++                let mut roots = project.visible_worktrees(cx);
++                if !project.is_local() {
++                    unsupported += 1;
++                    continue;
++                }
++                if let Some(root) = roots.next() {
++                    if roots.next().is_some() {
++                        unsupported += 1;
++                    } else {
++                        let path = root.read(cx).abs_path();
++                        if let Some(path) = path.to_str() {
++                            open.insert(path.to_owned());
++                        }
++                    }
++                }
++            }
++            let online = status.targets.iter().filter(|target| target.online).count();
++            content = content.child(Label::new(format!(
++                "Gateway {}  ·  {}/{} bridges online  ·  {} shared  ·  {} running  ·  {} need attention",
++                if gateway_online { "running" } else { "stopped" }, online, status.targets.len(),
++                status.targets.iter().filter_map(|target| target.shared).sum::<usize>(),
++                status.targets.iter().filter_map(|target| target.running).sum::<usize>(),
++                status.targets.iter().filter_map(|target| target.attention).sum::<usize>(),
++            )));
++            if status.projects_pending {
++                content = content.child(
++                    Label::new(
++                        "Project changes pending. Start or restart the gateway, then refresh.",
++                    )
++                    .color(Color::Warning),
++                );
++            }
++            let configured = SettingsStore::global(cx).merged_settings().zedlink.as_ref();
++            if !configured
++                .and_then(|settings| settings.enabled)
++                .unwrap_or(false)
++            {
++                content = content.child(
++                    Label::new("Enable ZedLink and restart patched Zed.").color(Color::Warning),
++                );
++            } else if configured.and_then(|settings| settings.project_root.as_deref())
++                != Some(status.project_root.as_str())
++                || configured.and_then(|settings| settings.state_directory.as_deref())
++                    != Some(status.state_dir.as_str())
++            {
++                content = content.child(Label::new("Bridge settings differ from the manager. Run ZedLink: Repair setup, then restart Zed.").color(Color::Warning));
++            }
++            for target in &status.targets {
++                let local = target
++                    .project_root
++                    .as_ref()
++                    .is_some_and(|path| open.remove(path));
++                let mut name = target.label.clone();
++                if target.primary {
++                    name.push_str(" · Default");
++                }
++                if local {
++                    name.push_str(" · Open here");
++                }
++                let detail = target.project_root.as_deref().unwrap_or("External bridge");
++                let summary = if target.online {
++                    if target.shared == Some(0) {
++                        "No shared sessions · use /remote-control".to_string()
++                    } else {
++                        format!(
++                            "{} shared · {} running · {} need attention",
++                            target.shared.unwrap_or_default(),
++                            target.running.unwrap_or_default(),
++                            target.attention.unwrap_or_default()
++                        )
++                    }
++                } else if target.project_root.is_none() {
++                    "Offline · check external bridge".to_string()
++                } else if local && status.projects_pending {
++                    "Offline · apply gateway changes first".to_string()
++                } else if local && target.primary {
++                    "Offline · check bridge settings and restart Zed".to_string()
++                } else if local {
++                    "Offline · use /remote-control to share".to_string()
++                } else {
++                    "Offline · open folder and use /remote-control".to_string()
++                };
++                content = content.child(zedlink_status_row(
++                    name,
++                    detail.to_owned(),
++                    summary,
++                    target.online.then_some(true),
++                ));
++                if !target.primary
++                    && let Some(path) = target.project_root.clone()
++                    && let Some(id) = target.id.clone()
++                {
++                    content = content.child(
++                        h_flex().justify_end().child(
++                            Button::new(
++                                SharedString::from(format!("remove-{id}")),
++                                format!("Remove {}", target.label),
++                            )
++                            .style(ButtonStyle::Outlined)
++                            .disabled(dashboard.loading)
++                            .on_click(cx.listener(
++                                move |_, _, window, cx| {
++                                    update_zedlink_projects(
++                                        Some("remove-project"),
++                                        Some(id.clone()),
++                                        Some(path.clone()),
++                                        window,
++                                        cx,
++                                    );
++                                },
++                            )),
++                        ),
++                    );
++                }
++            }
++            if !open.is_empty() {
++                content = content
++                    .child(Label::new("Open in this editor · unregistered").color(Color::Muted));
++            }
++            for path in open {
++                content = content.child(
++                    h_flex()
++                        .w_full()
++                        .justify_between()
++                        .gap_2()
++                        .child(Label::new(path.clone()).size(LabelSize::Small))
++                        .child(
++                            Button::new(
++                                SharedString::from(format!("register-{path}")),
++                                "Register project",
++                            )
++                            .style(ButtonStyle::Outlined)
++                            .disabled(dashboard.loading || status.targets.len() >= 16)
++                            .on_click(cx.listener(
++                                move |_, _, window, cx| {
++                                    update_zedlink_projects(
++                                        Some("add-project"),
++                                        Some(path.clone()),
++                                        None,
++                                        window,
++                                        cx,
++                                    );
++                                },
++                            )),
++                        ),
++                );
++            }
++            if unsupported > 0 {
++                content = content.child(Label::new("Remote and multi-folder windows need a separate single-folder local window.").color(Color::Warning));
++            }
++            content = content.child(
++                Button::new(
++                    "zedlink-advanced-targets",
++                    "Manage other folders in terminal",
++                )
++                .style(ButtonStyle::Outlined)
++                .on_click(cx.listener(|_, _, window, cx| {
++                    run_zedlink_in_terminal(
++                        "manage-targets",
++                        "ZedLink: Manage projects",
++                        window,
++                        cx,
++                    );
++                })),
++            );
 +            content = content
 +                .child(Divider::horizontal().my_3())
 +                .child(zedlink_status_row(
@@ -7291,20 +7596,6 @@ index 82bdbbec38..aabf7044a1 100644
 +                        "STOPPED"
 +                    },
 +                    Some(status.gateway.online),
-+                ))
-+                .child(zedlink_status_row(
-+                    "Native Zed bridge",
-+                    status
-+                        .targets
-+                        .iter()
-+                        .map(|target| format!("{} · {}", target.label, target.probe))
-+                        .join("\n"),
-+                    if status.targets.iter().any(|target| target.online) {
-+                        "CONNECTED"
-+                    } else {
-+                        "UNAVAILABLE"
-+                    },
-+                    Some(status.targets.iter().any(|target| target.online)),
 +                ))
 +                .child(zedlink_status_row(
 +                    "Active connection",
@@ -7326,12 +7617,6 @@ index 82bdbbec38..aabf7044a1 100644
 +                    "Browsers and installed apps authorized by this gateway",
 +                    status.gateway.paired_devices.to_string(),
 +                    None,
-+                ))
-+                .child(zedlink_status_row(
-+                    "Project",
-+                    status.project_root,
-+                    "SCOPED",
-+                    Some(true),
 +                ))
 +                .child(zedlink_status_row(
 +                    "Patched Zed",
@@ -7852,13 +8137,13 @@ index 82bdbbec38..aabf7044a1 100644
 +
 +    fn runtime_section() -> [SettingsPageItem; 4] {
 +        [
-+            SettingsPageItem::SectionHeader("Runtime and Devices"),
++            SettingsPageItem::SectionHeader("Projects, Gateway and Devices"),
 +            SettingsPageItem::SubPageLink(SubPageLink {
-+                title: "Gateway Control".into(),
++                title: "Projects and Windows".into(),
 +                r#type: Default::default(),
 +                json_path: None,
-+                description: Some("Start, restart, stop, inspect, and diagnose the configured ZedLink gateway.".into()),
-+                search_aliases: &["diagnose", "gateway", "restart", "start", "status", "stop"],
++                description: Some("Register open folders, check shared sessions per project, and manage the gateway for all windows.".into()),
++                search_aliases: &["diagnose", "gateway control", "restart", "start", "status", "stop", "projects", "workspaces", "remote-control", "sessions"],
 +                in_json: false,
 +                files: USER,
 +                render: render_zedlink_gateway_page,
@@ -7867,7 +8152,7 @@ index 82bdbbec38..aabf7044a1 100644
 +                title: "Paired Devices".into(),
 +                r#type: Default::default(),
 +                json_path: None,
-+                description: Some("Pair a browser or installed web app, view authorized devices, and revoke a selected credential.".into()),
++                description: Some("Pair iOS, Android or a browser once for this gateway. Review devices and revoke access across all projects.".into()),
 +                search_aliases: &["browser", "device", "pair", "phone", "revoke"],
 +                in_json: false,
 +                files: USER,
@@ -7971,7 +8256,7 @@ index 82bdbbec38..aabf7044a1 100644
 +
 +    fn bridge_section() -> [SettingsPageItem; 6] {
 +        [
-+            SettingsPageItem::SectionHeader("Bridge and Startup"),
++            SettingsPageItem::SectionHeader("Bridge and Startup · All Windows"),
 +            SettingsPageItem::SettingItem(SettingItem {
 +                title: "Enable ZedLink",
 +                description: "Start ZedLink's private local bridge when patched Zed launches. Restart Zed after changing this setting.",
@@ -7993,7 +8278,7 @@ index 82bdbbec38..aabf7044a1 100644
 +            }),
 +            SettingsPageItem::SettingItem(SettingItem {
 +                title: "Private State Directory",
-+                description: "Absolute path to ZedLink's private state directory. The native bridge uses its probe subdirectory.",
++                description: "Absolute path to ZedLink's private state directory. Shared by all windows. Each registered project gets a separate bridge.",
 +                field: Box::new(SettingField {
 +                    organization_override: None,
 +                    json_path: Some("zedlink.state_directory"),
@@ -8017,8 +8302,8 @@ index 82bdbbec38..aabf7044a1 100644
 +                files: USER,
 +            }),
 +            SettingsPageItem::SettingItem(SettingItem {
-+                title: "Project Root",
-+                description: "Absolute path of the project whose explicitly exposed Agent threads may be controlled remotely.",
++                title: "Default Project Root",
++                description: "Managed by setup. Use Projects and Windows to add folders. Changing this path alone does not update gateway routing.",
 +                field: Box::new(SettingField {
 +                    organization_override: None,
 +                    json_path: Some("zedlink.project_root"),
@@ -8091,12 +8376,12 @@ index 82bdbbec38..aabf7044a1 100644
 +        ]
 +    }
 +
-+    fn access_section() -> [SettingsPageItem; 15] {
++    fn access_section() -> [SettingsPageItem; 18] {
 +        [
-+            SettingsPageItem::SectionHeader("Remote Permissions"),
++            SettingsPageItem::SectionHeader("Session Permissions · All Registered Projects"),
 +            SettingsPageItem::SettingItem(SettingItem {
 +                title: "Create Sessions",
-+                description: "Allow paired devices to create new native Agent sessions in this project. Every existing thread still requires /remote-control.",
++                description: "Allow creation in eligible registered projects. Every existing thread still requires /remote-control.",
 +                field: Box::new(SettingField {
 +                    organization_override: None,
 +                    json_path: Some("zedlink.allow_session_creation"),
@@ -8138,9 +8423,10 @@ index 82bdbbec38..aabf7044a1 100644
 +                metadata: None,
 +                files: USER,
 +            }),
++            SettingsPageItem::SectionHeader("Project Files and Git"),
 +            SettingsPageItem::SettingItem(SettingItem {
 +                title: "Browse Project Files",
-+                description: "Allow paired devices to browse, read, and search files inside the configured project root.",
++                description: "Allow paired devices to browse, read, and search files inside the selected shared project.",
 +                field: Box::new(SettingField {
 +                    organization_override: None,
 +                    json_path: Some("zedlink.allow_project_context"),
@@ -8162,7 +8448,7 @@ index 82bdbbec38..aabf7044a1 100644
 +            }),
 +            SettingsPageItem::SettingItem(SettingItem {
 +                title: "Manage Git Changes",
-+                description: "Allow paired devices to inspect diffs and stage or unstage changes in the configured project.",
++                description: "Allow paired devices to inspect diffs and stage or unstage changes in the selected shared project.",
 +                field: Box::new(SettingField {
 +                    organization_override: None,
 +                    json_path: Some("zedlink.allow_git_changes"),
@@ -8206,7 +8492,7 @@ index 82bdbbec38..aabf7044a1 100644
 +            }),
 +            SettingsPageItem::SettingItem(SettingItem {
 +                title: "Change Agent Settings",
-+                description: "Allow paired devices to change the native Agent profile and model thinking option for an exposed thread.",
++                description: "Allow model and reasoning changes offered by the selected agent, and profile changes for native Zed sessions.",
 +                field: Box::new(SettingField {
 +                    organization_override: None,
 +                    json_path: Some("zedlink.allow_agent_settings"),
@@ -8226,9 +8512,10 @@ index 82bdbbec38..aabf7044a1 100644
 +                metadata: None,
 +                files: USER,
 +            }),
++            SettingsPageItem::SectionHeader("Terminals, Clipboard and Tasks"),
 +            SettingsPageItem::SettingItem(SettingItem {
 +                title: "View Project Terminals",
-+                description: "Allow paired devices to inspect terminals open in this configured project. This is read-only unless Send Terminal Input is also enabled. Changes apply immediately. Disabled by default.",
++                description: "Allow inspection of terminals in the selected shared project. This is read-only unless Send Terminal Input is also enabled. Changes apply immediately. Disabled by default.",
 +                field: Box::new(SettingField {
 +                    organization_override: None,
 +                    json_path: Some("zedlink.allow_terminal_read"),
@@ -8337,6 +8624,7 @@ index 82bdbbec38..aabf7044a1 100644
 +                metadata: None,
 +                files: USER,
 +            }),
++            SettingsPageItem::SectionHeader("Debugger Access"),
 +            SettingsPageItem::SettingItem(SettingItem {
 +                title: "View Debugger Sessions",
 +                description: "Allow paired devices to inspect debugger sessions already running in this project. Disabled by default.",
@@ -8412,8 +8700,8 @@ index 82bdbbec38..aabf7044a1 100644
 +    SettingsPage {
 +        title: "ZedLink",
 +        items: concat_sections![
-+            connections_section(),
 +            runtime_section(),
++            connections_section(),
 +            bridge_section(),
 +            access_section()
 +        ],
@@ -8439,7 +8727,7 @@ index 5f47be765c..c3cc7645fb 100644
 +        cell::{Cell as AlacCell, Flags, Hyperlink as AlacHyperlink, LineLength},
          search::{Match, RegexIter, RegexSearch},
 @@ -987,2 +987,69 @@ pub(super) fn make_content(term: &Term<ZedListener>, last_content: &Content) ->
- 
+
 +pub(super) fn styled_content(term: &Term<ZedListener>, max_bytes: usize) -> Vec<(String, Cell)> {
 +    let grid = term.grid();
 +    let mut rows = Vec::new();
@@ -8513,7 +8801,7 @@ index a2c7c3f840..e0e06fd7f9 100644
 --- a/crates/terminal/src/terminal.rs
 +++ b/crates/terminal/src/terminal.rs
 @@ -2512,2 +2512,7 @@ impl Terminal {
- 
+
 +    pub fn get_styled_content(&self, max_bytes: usize) -> Vec<(String, Cell)> {
 +        let term = self.term.lock_unfair();
 +        crate::alacritty::styled_content(&term, max_bytes)
