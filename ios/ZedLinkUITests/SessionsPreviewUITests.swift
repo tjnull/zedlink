@@ -50,6 +50,14 @@ final class SessionsPreviewUITests: XCTestCase {
         app.launch()
         let active = app.buttons["thread-demo-review"]
         XCTAssertTrue(active.waitForExistence(timeout: 10))
+        let projects = app.buttons["session-project-filter"]
+        projects.tap()
+        app.buttons["Orbit API"].firstMatch.tap()
+        XCTAssertTrue(active.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["shared-thread-demo-api-demo-review"].exists)
+        projects.tap()
+        app.buttons["All projects"].firstMatch.tap()
+        XCTAssertTrue(active.waitForExistence(timeout: 5))
         let search = app.searchFields.firstMatch
         search.tap()
         search.typeText("Orbit API")

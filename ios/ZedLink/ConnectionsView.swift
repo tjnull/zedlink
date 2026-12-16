@@ -172,13 +172,13 @@ struct ConnectionsView: View {
                             Button { Task { await session.selectTarget(target.id) } } label: {
                                 HStack {
                                     VStack(alignment: .leading, spacing: 4) {
-                                        Text(target.label).foregroundStyle(ZLTheme.ink)
-                                        Text(session.state == .live ? (target.available ? "Available" : "Unavailable") : "Last known · \(target.available ? "Available" : "Unavailable")").font(.caption).foregroundStyle(ZLTheme.muted)
+                                        Text(target.displayName(in: session.targets)).foregroundStyle(ZLTheme.ink)
+                                        Text(target.stale ? "Last known" : target.available ? "Available" : "Offline").font(.caption).foregroundStyle(ZLTheme.muted)
                                     }
                                     Spacer()
-                                    Text(session.targetID == target.id ? "Selected" : "Switch").font(.caption)
+                                    Text(session.targetID == target.id ? (session.state == .live ? "Selected" : "Reconnect") : "Switch").font(.caption)
                                 }.padding(.vertical, 4)
-                            }.disabled(session.state == .connecting || !target.available || session.targetID == target.id)
+                            }.disabled(session.state == .connecting || !target.available || target.stale || session.demoPreview || (session.targetID == target.id && session.state == .live))
                                 .accessibilityIdentifier("switch-target-\(target.id)")
                         }
                     }

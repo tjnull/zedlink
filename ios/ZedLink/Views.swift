@@ -13,7 +13,15 @@ struct SessionsView: View {
     @State private var showingNewSession = false
     @State private var activitySearch = ""
     @AppStorage("zedlink.compactSessions") private var compact = false
-    @AppStorage("zedlink.groupWorkspaces") private var byWorkspace = false
+    private enum Order: String, CaseIterable {
+        case latest = "Latest activity", recent = "Recently opened", project = "By project", status = "By status"
+    }
+    @AppStorage("zedlink.sessionOrder") private var order: Order =
+        UserDefaults.standard.bool(forKey: "zedlink.groupWorkspaces") ? .project : .latest
+    @State private var projectID: String?
+    private var scopedProject: ZedTarget? {
+        session.targets.first { $0.id == projectID }
+    }
     @State private var collapsed: Set<String> = []
     @State private var showWorkspaces = false
     @State private var openingInboxItem = false
@@ -39,18 +47,22 @@ struct SessionsView: View {
     private var allSessions: [SessionItem] {
         let gateway = session.profile?.gatewayID ?? ""
         let exposed = Set(session.threads.map(\.id))
-        let current = session.visibleThreads.map { thread in
+        // A recovered window can be opened from discovery before the saved session resumes.
+        let recovered = session.state != .live && currentTarget?.hasLiveIdentity == true && currentTarget?.sessions != nil
+        let discovered = recovered ? Set(currentTarget?.sessions?.map(\.id) ?? []) : Set<String>()
+        let current = session.visibleThreads.filter { !discovered.contains($0.id) }.map { thread in
             SessionItem(
                 id: SessionLibrary.key(profile: gateway, target: session.targetID ?? "", thread: thread.id),
-                thread: thread, workspace: currentTarget?.label ?? "Workspace",
+                thread: thread, workspace: currentTarget?.displayName(in: session.targets) ?? "Workspace",
                 remoteTarget: nil, live: session.state == .live && exposed.contains(thread.id)
             )
         }
-        let shared = session.targets.filter { $0.id != session.targetID && $0.available }.flatMap { target in
+        let shared = session.targets.filter { ($0.id != session.targetID || recovered) && $0.available }.flatMap { target in
             (target.sessions ?? []).map { thread in
                 SessionItem(
                     id: SessionLibrary.key(profile: gateway, target: target.id, thread: thread.id),
-                    thread: thread, workspace: target.label, remoteTarget: target, live: session.state == .live && !target.stale
+                    thread: thread, workspace: target.displayName(in: session.targets),
+                    remoteTarget: target, live: target.hasLiveIdentity && session.state != .connecting
                 )
             }
         }
@@ -64,7 +76,11 @@ struct SessionsView: View {
 
     private var matchingSessions: [SessionItem] {
         let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
+        let scope = scopedProject?.id
+        let ranks = Dictionary(library.recent.enumerated().map { ($0.element, $0.offset) }, uniquingKeysWith: min)
         return allSessions.filter { item in
+            if let scope, (item.remoteTarget?.id ?? session.targetID) != scope { return false }
+            if order == .recent && ranks[item.id] == nil { return false }
             let thread = item.thread
             let text = [item.workspace, thread.title, thread.agentName, thread.id].joined(separator: " ")
             guard query.isEmpty || text.localizedCaseInsensitiveContains(query) else { return false }
@@ -74,10 +90,12 @@ struct SessionsView: View {
             switch filter {
             case "Needs attention": return item.live && activity.attention
             case "Running": return item.live && activity.running
+            case "Updated": return library.updated.contains(item.id)
             case "Pinned": return library.pins.contains(item.id)
             default: return true
             }
         }.sorted { left, right in
+            if order == .recent { return (ranks[left.id] ?? Int.max) < (ranks[right.id] ?? Int.max) }
             let leftTime = left.thread.lastActivity ?? .distantPast
             let rightTime = right.thread.lastActivity ?? .distantPast
             if leftTime != rightTime { return leftTime > rightTime }
@@ -93,7 +111,6 @@ struct SessionsView: View {
             if activity.attention || activity.running { return activity.group }
         }
         if library.pins.contains(item.id) { return "Pinned" }
-        if item.live && library.recent.prefix(3).contains(item.id) { return "Recently opened" }
         return "Other sessions"
     }
 
@@ -149,6 +166,8 @@ struct SessionsView: View {
                         .id(SessionLibrary.key(profile: session.profile?.gatewayID ?? "",
                                                target: session.targetID ?? "", thread: thread))
                 }
+                .onChange(of: session.profile?.gatewayID) { _, _ in projectID = nil }
+                .onChange(of: order) { _, _ in collapsed.removeAll() }
                 .onChange(of: session.threads, initial: true) { _, threads in
                     library.observe(threads, profile: session.profile?.gatewayID ?? "", target: session.targetID ?? "", selected: navigationPath.last)
                 }
@@ -172,10 +191,24 @@ struct SessionsView: View {
     }
     private var sessionList: some View {
         let rows = matchingSessions
-        let grouped = Dictionary(grouping: rows) { item in
-            byWorkspace ? (item.remoteTarget?.id ?? session.targetID ?? "") : sessionSection(item)
+        let grouped = Dictionary(grouping: rows) { item -> String in
+            switch order {
+            case .project: return item.remoteTarget?.id ?? session.targetID ?? ""
+            case .status: return sessionSection(item)
+            default: return order.rawValue
+            }
         }
-        let sections = byWorkspace ? session.targets.map(\.id) : ["Needs attention", "Running", "Pinned", "Recently opened", "Other sessions"]
+        let sections: [String]
+        switch order {
+        case .project:
+            sections = grouped.keys.sorted {
+                let a = grouped[$0]?.first?.workspace ?? $0
+                let b = grouped[$1]?.first?.workspace ?? $1
+                return a.localizedStandardCompare(b) == .orderedAscending
+            }
+        case .status: sections = ["Needs attention", "Running", "Pinned", "Other sessions"]
+        default: sections = [order.rawValue]
+        }
         return List {
             VStack(alignment: .leading, spacing: 0) {
                 connectionHeader
@@ -188,6 +221,7 @@ struct SessionsView: View {
                 if !session.overviewIssue.isEmpty {
                     Text(session.overviewIssue).font(.footnote).foregroundStyle(ZLTheme.warning).padding(.horizontal)
                 }
+                sessionControls
                 filterBar
                 Hairline()
                 if rows.isEmpty { emptyState }
@@ -203,25 +237,24 @@ struct SessionsView: View {
     }
 
     @ViewBuilder private func sessionGroup(_ key: String, items: [SessionItem]) -> some View {
-        let label = byWorkspace ? (items.first?.workspace ?? key) : key
+        let label = order == .project ? (items.first?.workspace ?? key) : key
         let closed = collapsed.contains(key) && search.isEmpty
-        let ordered = !byWorkspace && key == "Recently opened" ? library.recent.prefix(3).compactMap { id in
-            items.first { $0.id == id }
-        } : items
-        Button {
-            if closed { collapsed.remove(key) } else { collapsed.insert(key) }
-        } label: {
-            HStack {
-                SectionLabel(label)
-                Text("\(items.count)").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-                Spacer()
-                Image(systemName: closed ? "chevron.right" : "chevron.down").font(.caption)
-            }.padding(.horizontal).frame(minHeight: 44).contentShape(Rectangle())
+        if order == .project || order == .status {
+            Button {
+                if closed { collapsed.remove(key) } else { collapsed.insert(key) }
+            } label: {
+                HStack {
+                    SectionLabel(label)
+                    Text("\(items.count)").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                    Spacer()
+                    Image(systemName: closed ? "chevron.right" : "chevron.down").font(.caption)
+                }.padding(.horizontal).frame(minHeight: 44).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain).disabled(!search.isEmpty).accessibilityAddTraits(.isHeader)
+            .listRowInsets(EdgeInsets()).listRowBackground(ZLTheme.background).listRowSeparator(.hidden)
         }
-        .buttonStyle(.plain).disabled(!search.isEmpty).accessibilityAddTraits(.isHeader)
-        .listRowInsets(EdgeInsets()).listRowBackground(ZLTheme.background).listRowSeparator(.hidden)
         if !closed {
-            ForEach(ordered) { item in
+            ForEach(items) { item in
                 sessionRow(item)
                     .listRowInsets(EdgeInsets()).listRowBackground(ZLTheme.background)
                     .swipeActions(edge: .leading) {
@@ -247,7 +280,8 @@ struct SessionsView: View {
     private func sessionRow(_ item: SessionItem) -> some View {
         let pinned = library.pins.contains(item.id)
         let row = SessionRow(thread: item.thread, workspace: item.workspace, live: item.live,
-                             updated: library.updated.contains(item.id), compact: compact)
+                             updated: library.updated.contains(item.id), compact: compact,
+                             openedAt: order == .recent ? library.openedAt[item.id] : nil)
         return HStack(spacing: 0) {
             if let target = item.remoteTarget {
                 Button {
@@ -351,7 +385,7 @@ struct SessionsView: View {
                             let sameEpoch = workspace?.instanceID == notice.instance && workspace?.epoch == notice.epoch
                             let thread = sameEpoch || session.demoPreview ? rows.first { $0.id == notice.thread } : nil
                             inboxLabel(title: thread?.title ?? notice.kind.title,
-                                       subtitle: [workspace?.label, thread?.agentName].compactMap { $0 }.joined(separator: " · "),
+                                       subtitle: [workspace?.displayName(in: session.targets), thread?.agentName].compactMap { $0 }.joined(separator: " · "),
                                        status: thread == nil ? "" : notice.kind.title, symbol: notice.kind.symbol,
                                        date: notice.created, unread: !session.readNotices.contains(notice.id))
                         }
@@ -395,10 +429,38 @@ struct SessionsView: View {
         }
     }
 
+    private var sessionControls: some View {
+        HStack {
+            Menu {
+                Button("All projects") { projectID = nil; collapsed.removeAll() }
+                ForEach(session.targets) { target in
+                    Button {
+                        projectID = target.id
+                        collapsed.removeAll()
+                    } label: {
+                        Text(target.displayName(in: session.targets))
+                        if target.id == projectID { Image(systemName: "checkmark") }
+                    }
+                }
+            } label: {
+                Label(scopedProject?.displayName(in: session.targets) ?? "All projects",
+                      systemImage: "folder").lineLimit(1).frame(minHeight: 44)
+            }.accessibilityIdentifier("session-project-filter")
+            Spacer()
+            Menu {
+                Picker("Sort sessions", selection: $order) {
+                    ForEach(Order.allCases, id: \.self) { choice in Text(choice.rawValue).tag(choice) }
+                }
+            } label: {
+                Label(order.rawValue, systemImage: "arrow.up.arrow.down").frame(minHeight: 44)
+            }.accessibilityIdentifier("session-order")
+        }.font(.subheadline).padding(.horizontal, 16)
+    }
+
     private var filterBar: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 4) {
-                ForEach(["All", "Needs attention", "Running", "Pinned", "Archived"], id: \.self) { label in
+                ForEach(["All", "Needs attention", "Running", "Pinned", "Updated", "Archived"], id: \.self) { label in
                     Button { filter = label; dismissZedLinkKeyboard() } label: {
                         Text(label)
                             .font(.subheadline.weight(filter == label ? .semibold : .regular))
@@ -420,7 +482,11 @@ struct SessionsView: View {
         return VStack(alignment: .leading, spacing: 8) {
             if hasSessions {
                 Text("No matching sessions").font(.headline)
+                if order == .recent { Text("Open a session to see it here while it is shared or saved.").font(.footnote) }
                 Button("Show all sessions") {
+                    order = .latest
+                    projectID = nil
+                    collapsed.removeAll()
                     search = ""
                     filter = "All"
                     dismissZedLinkKeyboard()
@@ -454,13 +520,12 @@ struct SessionsView: View {
                         Button {
                             Task { await session.selectTarget(target.id) }
                         } label: {
-                            Text(target.label + " · " + status)
+                            Text(target.displayName(in: session.targets) + " · " + status)
                             if target.id == session.targetID { Image(systemName: "checkmark") }
-                        }.disabled(!target.available || session.demoPreview)
+                        }.disabled(!target.available || target.stale || session.demoPreview || session.state == .connecting)
                     }
                 }
                 Button("Workspace overview", systemImage: "square.grid.2x2") { showWorkspaces = true }
-                Toggle("Group by workspace", isOn: $byWorkspace)
                 Toggle("Compact rows", isOn: $compact)
                 Button("Refresh sessions", systemImage: "arrow.clockwise") { Task { await session.refresh() } }
                     .disabled(session.profile == nil)
@@ -470,11 +535,19 @@ struct SessionsView: View {
                 HStack(spacing: 5) {
                     Text(session.profile?.name ?? "Choose a connection").lineLimit(1)
                     Image(systemName: "chevron.right").font(.caption2)
-                    Text(currentTarget?.label ?? "Workspace").lineLimit(1)
+                    Text(currentTarget?.displayName(in: session.targets) ?? "Workspace").lineLimit(1)
                     Image(systemName: "chevron.down").font(.caption2)
                 }.font(.caption).frame(minHeight: 44).foregroundStyle(ZLTheme.ink)
             }.accessibilityIdentifier("zed-target-picker")
             Spacer(minLength: 0)
+            if session.targets.count > 1 {
+                Button {
+                    showWorkspaces = true
+                } label: {
+                    Text("\(session.targets.filter { $0.hasLiveIdentity }.count)/\(session.targets.count) online")
+                        .font(.caption.monospacedDigit()).frame(minHeight: 44)
+                }.accessibilityHint("View project status")
+            }
             if !session.demoPreview { ConnectionStatusView(state: session.state) }
         }.buttonStyle(.borderless).padding(.horizontal, 16).background(ZLTheme.surface)
     }
@@ -509,11 +582,11 @@ private struct NewSessionView: View {
                     if let project = session.targets.first(where: { $0.id == session.targetID }) {
                         Menu {
                             ForEach(session.targets) { workspace in
-                                Button(workspace.label) { Task { await choose(workspace.id) } }
+                                Button(workspace.displayName(in: session.targets)) { Task { await choose(workspace.id) } }
                                     .disabled(!workspace.available || workspace.stale || session.demoPreview)
                             }
                         } label: {
-                            LabeledContent("Workspace", value: project.label)
+                            LabeledContent("Workspace", value: project.displayName(in: session.targets))
                         }.accessibilityIdentifier("new-session-workspace")
                         .disabled(switching || session.creatingThread)
                     }
@@ -552,6 +625,7 @@ private struct SessionRow: View {
     let live: Bool
     let updated: Bool
     let compact: Bool
+    let openedAt: Date?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private var activity: SessionActivity { SessionActivity(thread) }
     private var tint: Color { activity.attention ? ZLTheme.warning : activity.running ? ZLTheme.focus : ZLTheme.muted }
@@ -573,7 +647,7 @@ private struct SessionRow: View {
                 Text(thread.title).font(.body.weight(.medium)).foregroundStyle(ZLTheme.ink).lineLimit(compact ? 1 : 2)
                 Text(workspace + " · " + thread.agentName)
                     .font(.caption).foregroundStyle(ZLTheme.muted)
-                if !compact || activity.running || activity.attention || updated || !live { statusLine }
+                if !compact || openedAt != nil || activity.running || activity.attention || updated || !live { statusLine }
             }.frame(maxWidth: .infinity, alignment: .leading)
             Image(systemName: "chevron.right").font(.caption).foregroundStyle(ZLTheme.muted)
                 .accessibilityHidden(true)
@@ -583,7 +657,9 @@ private struct SessionRow: View {
     private var statusLine: some View {
         let status = Text(activityLabel).foregroundColor(tint)
         let detail: Text
-        if updated {
+        if let openedAt {
+            detail = Text("Opened \(openedAt, style: .relative) ago").foregroundColor(ZLTheme.muted)
+        } else if updated {
             detail = Text("New activity").foregroundColor(ZLTheme.focus)
         } else if live && activity.running, let ms = thread.runningObservedMS {
             detail = Text("Observed for \(ms / 1000)s")
@@ -985,7 +1061,7 @@ private struct SessionRow: View {
             Text(lastKnownTitle.isEmpty ? "Agent thread" : lastKnownTitle)
                 .font(.headline).lineLimit(2)
             if let workspace = session.targets.first(where: { $0.id == session.targetID }) {
-                Text(workspace.label).font(.caption).foregroundStyle(ZLTheme.muted).lineLimit(1)
+                Text(workspace.displayName(in: session.targets)).font(.caption).foregroundStyle(ZLTheme.muted).lineLimit(1)
             }
             if session.state != .live { ConnectionStatusView(state: session.state) }
             if session.state == .live && !session.controlsIssue.isEmpty {

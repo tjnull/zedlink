@@ -85,9 +85,31 @@ final class SessionActivityTests: XCTestCase {
         let library = SessionLibrary(defaults: defaults)
         library.opened(first)
         library.opened(other)
-        library.opened(first)
-        XCTAssertEqual(library.recent, [first, other])
-        XCTAssertEqual(SessionLibrary(defaults: defaults).recent, [first, other])
+        let date = Date(timeIntervalSince1970: 123456)
+        library.opened(first, at: date)
+        let restored = SessionLibrary(defaults: defaults)
+        XCTAssertEqual(restored.recent, [first, other])
+        XCTAssertEqual(restored.openedAt[first], date)
+        for i in 0..<100 { restored.opened(String(i)) }
+        XCTAssertEqual(restored.openedAt.count, 100)
+        XCTAssertNil(restored.openedAt[first])
+    }
+
+    func testOfflineProjectDoesNotDisableAnotherWindowOrReuseItsSessionID() {
+        let row = NativeThread(id: "same", title: "Review", status: "Idle", currentTurnID: nil)
+        let offline = ZedTarget(id: "one", label: "app", available: false)
+        let live = ZedTarget(id: "two", label: "app", available: true, instanceID: "zed", epoch: "1", sessions: [row])
+        let all = [offline, live]
+        XCTAssertNotEqual(offline.displayName(in: all), live.displayName(in: all))
+        XCTAssertTrue(all.contains { $0.matches(live, thread: row.id) })
+        XCTAssertFalse(offline.matches(live, thread: row.id))
+        XCTAssertFalse(live.matches(live, thread: "hidden"))
+        var changed = live
+        changed.epoch = "2"
+        XCTAssertFalse(changed.matches(live, thread: row.id))
+        changed = live
+        changed.stale = true
+        XCTAssertFalse(changed.matches(live, thread: row.id))
     }
 }
 

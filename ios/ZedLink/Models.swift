@@ -38,6 +38,20 @@ struct ZedTarget: Identifiable, Equatable {
     var lastSync: Date?
     var stale = false
 
+    var hasLiveIdentity: Bool {
+        available && !stale && instanceID?.isEmpty == false && epoch?.isEmpty == false
+    }
+
+    func displayName(in targets: [Self]) -> String {
+        targets.contains { $0.label == label && $0.id != id } ? "\(label) · \(id.suffix(6))" : label
+    }
+
+    func matches(_ other: Self, thread: String) -> Bool {
+        hasLiveIdentity && other.hasLiveIdentity && id == other.id &&
+            instanceID == other.instanceID && epoch == other.epoch &&
+            sessions?.contains { $0.id == thread } == true
+    }
+
     func retainingSummary(from old: Self?) -> Self {
         guard available, sessions == nil, let old, old.id == id, old.sessions != nil,
               instanceID != nil, instanceID == old.instanceID, epoch == old.epoch else { return self }

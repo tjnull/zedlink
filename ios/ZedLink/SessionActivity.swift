@@ -24,12 +24,14 @@ enum SessionActivity: String, CaseIterable {
     @Published private(set) var pins: Set<String>
     @Published private(set) var updated: Set<String> = []
     @Published private(set) var recent: [String]
+    @Published private(set) var openedAt: [String: Date]
     private var signatures: [String: NativeThread] = [:]
     private let defaults: UserDefaults
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
         archived = Set(defaults.stringArray(forKey: "zedlink.sessionArchive") ?? [])
         pins = Set(defaults.stringArray(forKey: "zedlink.sessionPins") ?? [])
+        openedAt = defaults.dictionary(forKey: "zedlink.sessionOpenedAt") as? [String: Date] ?? [:]
         recent = defaults.stringArray(forKey: "zedlink.sessionRecent") ?? []
     }
     static func key(profile: String, target: String, thread: String) -> String {
@@ -56,8 +58,12 @@ enum SessionActivity: String, CaseIterable {
         }
     }
     func seen(_ key: String) { updated.remove(key) }
-    func opened(_ key: String) {
-        recent = [key] + Array(recent.filter { $0 != key }.prefix(19))
+    func opened(_ key: String, at date: Date = Date()) {
+        recent = [key] + Array(recent.filter { $0 != key }.prefix(99))
+        let retained = Set(recent)
+        openedAt = openedAt.filter { retained.contains($0.key) }
+        openedAt[key] = date
+        defaults.set(openedAt, forKey: "zedlink.sessionOpenedAt")
         defaults.set(recent, forKey: "zedlink.sessionRecent")
         seen(key)
     }

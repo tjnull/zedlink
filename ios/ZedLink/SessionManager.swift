@@ -117,6 +117,7 @@ import Network
         guard (1...1200).contains(width), (1...800).contains(height) else { return nil }
         return data
     }
+    private var overviewTask: Task<Void, Never>?
     private var pollTask: Task<Void, Never>?
     private var eventTask: Task<Void, Never>?
     private var cacheTask: Task<Void, Never>?
@@ -166,6 +167,7 @@ import Network
         requestedTerminalID = nil
         generation = UUID()
         resumeTrace?.finish(); resumeTrace = nil
+        overviewTask?.cancel(); overviewTask = nil
         pollTask?.cancel()
         eventTask?.cancel()
         cacheTask?.cancel()
@@ -219,7 +221,7 @@ import Network
     }
 
     func connect(_ nextProfile: ConnectionProfile, target requestedTargetID: String? = nil,
-                 routeRetryAttempt: Int = 0) async {
+                 routeRetryAttempt: Int = 0, openingThread: String? = nil) async {
         let sameProfile = profile?.id == nextProfile.id && profile?.gatewayID.caseInsensitiveCompare(nextProfile.gatewayID) == .orderedSame
         let sameTarget = requestedTargetID == nil || requestedTargetID == targetID
         let previousThread = sameProfile && sameTarget ? selectedThreadID : nil
@@ -267,8 +269,14 @@ import Network
             }
             guard current == generation else { return }
             let discoveryClient = GatewayClient(profile: nextProfile, token: token)
+            // Workspace discovery must outlive a failed resume of the selected Zed window.
+            defer {
+                if current == generation && foregroundActive {
+                    startWorkspaceOverview(current, discovery: discoveryClient)
+                }
+            }
             if let initialTarget {
-                let rememberedThread = previousThread ?? UserDefaults.standard.string(forKey: selectedThreadKey(nextProfile, targetID: initialTarget))
+                let rememberedThread = openingThread ?? previousThread ?? UserDefaults.standard.string(forKey: selectedThreadKey(nextProfile, targetID: initialTarget))
                 var params: [String: Any] = [:]
                 if let rememberedThread { params["thread_id"] = rememberedThread }
                 if sameProfile, sameTarget, let previousInstance, let previousEpoch {
@@ -310,6 +318,9 @@ import Network
                 guard let configured = targets.first(where: { $0.id == preferredTarget }) else {
                     throw GatewayFailure.native("The saved workspace is no longer configured. Choose a workspace in Connections.")
                 }
+                guard configured.available else {
+                    throw GatewayFailure.native("\(configured.label) is offline. Choose another project or reopen that window in Zed.")
+                }
                 selectedTarget = configured
             } else {
                 guard let configured = targets.first(where: { $0.available }) ?? targets.first else {
@@ -326,12 +337,12 @@ import Network
                 cachedConversations = await ConversationCache.shared.list(gatewayID: nextProfile.gatewayID, targetID: selectedTarget.id)
                 guard current == generation else { return }
             }
-            UserDefaults.standard.set(selectedTarget.id, forKey: targetKey(nextProfile))
             let nextClient = GatewayClient(profile: nextProfile, token: token, targetID: selectedTarget.id)
             let info = try await nextClient.rpc("instance.info")
             guard current == generation,
                   let instance = info["instance_id"] as? String,
                   let nextEpoch = info["epoch"] as? String else { return }
+            UserDefaults.standard.set(selectedTarget.id, forKey: targetKey(nextProfile))
             client = nextClient
             instanceID = instance
             epoch = nextEpoch
@@ -353,7 +364,7 @@ import Network
                 persistPending(for: nextProfile)
                 delivery = "Delivery unknown. Reconcile before retrying; the request was not resent."
             }
-            let rememberedThread = previousThread ?? UserDefaults.standard.string(forKey: selectedThreadKey(nextProfile, targetID: selectedTarget.id))
+            let rememberedThread = openingThread ?? previousThread ?? UserDefaults.standard.string(forKey: selectedThreadKey(nextProfile, targetID: selectedTarget.id))
             selectedThreadID = rememberedThread
             try await loadThreads(includeSummaries: false)
             guard current == generation else { return }
@@ -544,12 +555,24 @@ import Network
         }
     }
 
-    private func refreshTargets(current: UUID) async {
-        guard current == generation, let client, let profile else { return }
+    private func startWorkspaceOverview(_ current: UUID, discovery: GatewayClient) {
+        overviewTask?.cancel()
+        overviewTask = Task { [weak self] in
+            while !Task.isCancelled, let self, self.foregroundActive, self.generation == current {
+                await self.refreshTargets(current: current, discovery: discovery)
+                guard current == self.generation else { return }
+                await self.refreshNoticeInbox()
+                do { try await Task.sleep(for: .seconds(5)) } catch { return }
+            }
+        }
+    }
+
+    private func refreshTargets(current: UUID, discovery: GatewayClient? = nil) async {
+        guard current == generation, let source = discovery ?? client else { return }
         let request = UUID()
         overviewRequest = request
         do {
-            let result = try await GatewayClient(profile: profile, token: client.token).rpc("instance.list", params: ["include_sessions": true])
+            let result = try await source.rpc("instance.list", params: ["include_sessions": true])
             guard current == generation, overviewRequest == request else { return }
             guard let rows = result["targets"] as? [[String: Any]] else { throw GatewayFailure.invalidResponse }
             let previous = targets
@@ -651,14 +674,18 @@ import Network
     }
 
     func openShared(_ thread: NativeThread, in target: ZedTarget) async -> Bool {
-        guard let profile, state != .connecting, targets.contains(where: { $0.id == target.id && $0.available }) else { return false }
-        await connect(profile, target: target.id)
+        guard let profile, state != .connecting, targets.contains(where: { $0.matches(target, thread: thread.id) }) else {
+            issue = "The project changed. Refresh the session list and try again."
+            return false
+        }
+        guard canLeaveWorkspace else { return false }
+        await connect(profile, target: target.id, openingThread: thread.id)
         guard self.profile?.id == profile.id, state == .live, targetID == target.id else { return false }
         guard instanceID == target.instanceID, epoch == target.epoch, threads.contains(where: { $0.id == thread.id }) else {
             issue = "The workspace changed. Refresh and choose a shared session again."
             return false
         }
-        await select(thread.id)
+        if snapshot?.threadID != thread.id || selectedThreadID != thread.id { await select(thread.id) }
         return self.profile?.id == profile.id && targetID == target.id && instanceID == target.instanceID &&
             epoch == target.epoch && selectedThreadID == thread.id && snapshot?.threadID == thread.id
     }
@@ -719,6 +746,7 @@ import Network
         pathMonitorGeneration = UUID()
         pathMonitor?.cancel(); pathMonitor = nil
         generation = UUID()
+        overviewTask?.cancel(); overviewTask = nil
         pollTask?.cancel(); pollTask = nil
         eventTask?.cancel(); eventTask = nil
         eventStreamLive = false
@@ -753,8 +781,17 @@ import Network
         }
     }
 
+    private var canLeaveWorkspace: Bool {
+        if pending != nil || !attachments.isEmpty || !contextPaths.isEmpty || creatingThread {
+            issue = "Finish pending work or remove attachments before switching projects."
+            return false
+        }
+        return true
+    }
+
     func selectTarget(_ id: String) async {
-        guard let profile, targets.contains(where: { $0.id == id && $0.available }) else { return }
+        guard let profile, state != .connecting, targets.contains(where: { $0.id == id && $0.available }),
+              id == targetID || canLeaveWorkspace else { return }
         await connect(profile, target: id)
     }
 
@@ -766,8 +803,8 @@ import Network
         let sharedReview = NativeThread(id: "demo-review", title: "Review API changes", status: "Generating",
                                         currentTurnID: 1, agentName: "Hermes Agent", isExternalACP: true, inputCount: 1)
         targets = [
-            ZedTarget(id: "demo-workspace", label: "Orbit Notes", available: true),
-            ZedTarget(id: "demo-api", label: "Orbit API", available: true, sessions: [sharedReview])
+            ZedTarget(id: "demo-workspace", label: "Orbit Notes", available: true, instanceID: "demo-notes", epoch: "demo-epoch"),
+            ZedTarget(id: "demo-api", label: "Orbit API", available: true, instanceID: "demo-instance", epoch: "demo-epoch", sessions: [sharedReview])
         ]
         capabilities = ["thread.create"]
         noticeInbox = [AgentNotice([
@@ -1916,13 +1953,7 @@ import Network
 
     private func pollLoop(_ current: UUID) async {
         var consecutiveFailures = 0
-        var nextOverview = Date.distantPast
         while !Task.isCancelled && current == generation {
-            if foregroundActive && Date() >= nextOverview {
-                nextOverview = Date().addingTimeInterval(5)
-                Task { [weak self] in await self?.refreshTargets(current: current) }
-                Task { [weak self] in await self?.refreshNoticeInbox() }
-            }
             do {
                 if let id = selectedThreadID, let client {
                     let result = try await client.rpc("thread.events", params: [
@@ -2039,7 +2070,8 @@ import Network
         let expectedEpoch = data["epoch"]
         if target != targetID || state != .live {
             // An alert is an explicit workspace selection. This uses the active paired route.
-            await connect(profile, target: target)
+            guard target == targetID || canLeaveWorkspace else { return false }
+            await connect(profile, target: target, openingThread: thread)
         } else {
             let current = generation
             do {

@@ -11,10 +11,12 @@ struct WorkspaceOverview: View {
                     Text(session.overviewIssue).foregroundStyle(ZLTheme.warning)
                 }
                 ForEach(session.targets) { target in
-                    let rows = target.id == session.targetID ? session.threads : target.sessions
+                    let selected = target.id == session.targetID && session.state == .live
+                    let rows = selected ? session.threads : target.sessions
                     VStack(alignment: .leading, spacing: 6) {
-                        Text(target.label).font(.headline)
-                        if target.stale || session.state != .live {
+                        Text(target.displayName(in: session.targets)).font(.headline)
+                        if selected { Label("Selected project", systemImage: "checkmark.circle").foregroundStyle(.secondary) }
+                        if target.stale && !selected {
                             Label("Last known state", systemImage: "clock")
                         } else if !target.available {
                             Label("Offline · check the Zed window", systemImage: "wifi.slash")
@@ -29,11 +31,20 @@ struct WorkspaceOverview: View {
                         } else {
                             Label("Session list unavailable", systemImage: "arrow.clockwise")
                         }
+                        if !selected && target.hasLiveIdentity && !session.demoPreview {
+                            Button("Switch to project") {
+                                Task {
+                                    await session.selectTarget(target.id)
+                                    if session.targetID == target.id && session.state == .live { dismiss() }
+                                }
+                            }.buttonStyle(.bordered).disabled(session.state == .connecting)
+                        }
                         if let date = target.lastSync {
                             Text("Last sync \(date, style: .relative) ago").font(.caption).foregroundStyle(.secondary)
                         }
                     }.font(.subheadline)
                 }
+                if !session.issue.isEmpty { Text(session.issue).font(.footnote).foregroundStyle(ZLTheme.warning) }
                 if !session.noticeInboxIssue.isEmpty { Text(session.noticeInboxIssue).font(.footnote) }
             }
             .navigationTitle("Workspaces").navigationBarTitleDisplayMode(.inline)
@@ -58,7 +69,7 @@ struct AlertPreferencesView: View {
             }
             ForEach(session.targets) { target in
                 let rows = target.id == session.targetID ? session.threads : (target.sessions ?? [])
-                Section(target.label) {
+                Section(target.displayName(in: session.targets)) {
                     mute("Mute workspace", key: [target.id, "workspace", ""])
                     ForEach(Set(rows.map(\.agentName)).sorted(), id: \.self) { agent in
                         mute("Mute \(agent)", key: [target.id, "agent", agent])
