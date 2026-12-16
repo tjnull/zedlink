@@ -137,15 +137,32 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 @Composable internal fun AgentSettingsDialog(state: AppState, model: ZedLinkViewModel, close: () -> Unit) {
     SettingsDetailDialog("Agent settings", close) {
         val thread = state.threads.firstOrNull { it.id == state.selectedThreadId }
-        if (thread?.isExternalAcp == true) {
-            Text("${thread.agentName} manages its model and configuration in desktop Zed.")
-            return@SettingsDetailDialog
-        }
+        SettingsValue("Commands", "${state.commands.size} reported")
+        SettingsValue("Image input", when (state.supportsImages) { true -> "Supported"; false -> "Unavailable"; null -> "Unknown" })
+        SettingsValue("Subagents", state.snapshot?.subagents?.size?.let { "$it visible" } ?: "Unknown")
+        SettingsValue("Approval controls", if (!state.readOnly && "approval.respond" in state.capabilities) "Available" else "Unavailable")
+        SettingsValue("Activity history", if (state.inbox != null) "Available" else "Unverified")
         val settings = state.threadSettings
-        if (settings == null || settings.models.isEmpty()) Text("This agent does not advertise a remote model selector. Configure it in desktop Zed.")
+        val editable = state.live && !state.readOnly && state.snapshot?.status == "Idle" &&
+            !state.updatingModel && "thread.settings.update" in state.capabilities
+        settings?.selectors.orEmpty().forEach { selector ->
+            val current = selector.choices.firstOrNull { it.id == selector.current }
+            SettingsValue(selector.name, current?.name ?: "Unknown")
+            var search by remember(selector.id, selector.revision) { mutableStateOf("") }
+            if (selector.choices.size > 6) {
+                OutlinedTextField(search, { search = it }, singleLine = true, label = { Text("Search ${selector.name}") })
+            }
+            selector.choices.filter { (it.name + " " + it.group.orEmpty()).contains(search, true) }.forEach { choice ->
+                TextButton(enabled = editable && selector.accepts(choice.id),
+                    onClick = { model.updateAgentSettings(selection = selector to choice.id) }) {
+                    Text((if (choice.id == selector.current) "✓ " else "") +
+                        listOfNotNull(choice.group, choice.name).joinToString(" · "))
+                }
+            }
+        }
+        if (settings?.selectors.orEmpty().none { it.category == "model" } && settings?.models.isNullOrEmpty()) Text("This agent does not advertise a remote model selector. Configure it in desktop Zed.")
         settings?.let {
             SettingsValue("Context", if (it.usedTokens != null && it.maxTokens != null) "${it.usedTokens} / ${it.maxTokens} tokens" else "Unavailable")
-            val editable = state.live && state.snapshot?.status == "Idle" && !state.updatingModel && "thread.settings.update" in state.capabilities
             if (it.profiles.isNotEmpty()) {
                 SettingsValue("Agent profile", it.profiles.firstOrNull { profile -> profile.id == it.profileId }?.name ?: "Unavailable")
                 it.profiles.forEach { profile -> TextButton(onClick = { model.updateAgentSettings(profileId = profile.id) }, enabled = editable) { Text((if (profile.id == it.profileId) "✓ " else "") + profile.name) } }
@@ -155,7 +172,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
                 if (!it.thinkingCanDisable) Text("This model requires thinking.", color = Muted, fontSize = 12.sp)
             }
             it.models.forEach { option ->
-                TextButton(onClick = { model.selectModel(option) }, enabled = state.live && state.snapshot?.status == "Idle" && !state.updatingModel && "thread.settings.update" in state.capabilities) {
+                TextButton(onClick = { model.selectModel(option) }, enabled = editable) {
                     Text((if (option.modelId == it.modelId && option.providerId == it.providerId) "✓ " else "") + "${option.name} · ${option.providerId}")
                 }
             }

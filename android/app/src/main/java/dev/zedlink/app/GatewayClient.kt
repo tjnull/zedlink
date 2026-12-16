@@ -45,7 +45,7 @@ class GatewayClient(private val profile: ConnectionProfile, private val token: S
             .put("request_id", requestId)
             .put("method", method)
             .put("params", params)
-        if (method != "instance.list" && targetId != null) body.put("target_id", targetId)
+        if (method != "instance.list" && !method.startsWith("notifications.") && targetId != null) body.put("target_id", targetId)
         val envelope = request("/v1/rpc", body, authorized = true)
         if (envelope.optInt("version") != 1 || envelope.optString("request_id") != requestId) {
             throw GatewayException("Gateway response did not match this request.")

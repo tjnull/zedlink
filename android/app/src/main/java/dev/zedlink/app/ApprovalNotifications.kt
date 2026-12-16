@@ -100,7 +100,8 @@ class ApprovalNotifications(private val context: Context) {
     }
 
     private fun activity(state: AppState, threadId: String, token: String, type: String, title: String, body: String) {
-        if (!enabled || !activityDeliveryStatus().allowed) return
+        if (!enabled || !activityDeliveryStatus().allowed ||
+            state.inbox?.policy?.silent(state, threadId, type == "turn_status" || type == "compaction") == true) return
         val fields = routing(state, threadId) ?: return
         val eventScope = listOf(fields.getValue("gateway"), fields.getValue("target"), fields.getValue("instance"),
             fields.getValue("epoch"), threadId).joinToString(":")
@@ -145,7 +146,8 @@ class ApprovalNotifications(private val context: Context) {
     }
 
     fun update(state: AppState) {
-        if (!enabled || !deliveryStatus().allowed) {
+        if (!enabled || !deliveryStatus().allowed ||
+            state.inbox?.policy?.silent(state, state.snapshot?.threadId.orEmpty(), false) == true) {
             clear(); return
         }
         val snapshot = state.snapshot ?: return

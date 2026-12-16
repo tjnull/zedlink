@@ -88,7 +88,22 @@ data class ConnectionDraft(
                         verticalAlignment = Alignment.CenterVertically) {
                         Column(Modifier.weight(1f)) {
                             Text(target.label)
-                            Text((if (state.live) "" else "Last known · ") + if (target.available) "Available" else "Unavailable", color = Muted, fontSize = 12.sp)
+                            val rows = if (target.id == state.targetId && state.live) state.threads else target.sessions
+                            val summary = when {
+                                !target.available -> "Offline · check Zed"
+                                rows == null -> "Session list unavailable"
+                                rows.isEmpty() -> "No shared sessions · use /remote-control"
+                                else -> {
+                                    val running = rows.count { SessionActivity.from(it).running }
+                                    val attention = rows.count { SessionActivity.from(it).attention }
+                                    "${rows.size} shared · $running running · $attention need attention"
+                                }
+                            }
+                            Text((if (state.live && !target.stale) "" else "Last known · ") + summary, color = Muted, fontSize = 12.sp)
+                            target.lastSyncMs?.let {
+                                Text("Last sync · " + java.text.DateFormat.getTimeInstance().format(java.util.Date(it)),
+                                    color = Muted, fontSize = 11.sp)
+                            }
                         }
                         Icon(if (target.id == state.targetId) Icons.Default.Check else Icons.Default.ChevronRight,
                             if (target.id == state.targetId) "Selected workspace" else "Switch workspace",

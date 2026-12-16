@@ -1,5 +1,7 @@
 package dev.zedlink.app
 
+import androidx.compose.material.icons.filled.Notifications
+
 import android.animation.ValueAnimator
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
@@ -82,7 +84,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.ui.draw.clip
 
-private enum class Tab { Sessions, Connections, Settings }
+private enum class Tab { Sessions, Activity, Connections, Settings }
 
 @Composable
 fun ZedLinkApp(model: ZedLinkViewModel) {
@@ -109,6 +111,7 @@ fun ZedLinkApp(model: ZedLinkViewModel) {
                     when {
                         state.selectedThreadId != null -> ConversationScreen(state, model)
                         tab == Tab.Sessions -> SessionsScreen(state, model) { selectTab(Tab.Connections) }
+                        tab == Tab.Activity -> ActivityScreen(state, model)
                         tab == Tab.Connections -> ConnectionsScreen(state, model)
                         else -> SettingsScreen(state, model) { selectTab(Tab.Connections) }
                     }
@@ -133,7 +136,7 @@ fun ZedLinkApp(model: ZedLinkViewModel) {
 private fun PrimaryBar(selected: Tab, onSelect: (Tab) -> Unit) {
     HorizontalDivider(color = Line)
     NavigationBar(containerColor = Surface, tonalElevation = 0.dp) {
-        listOf(Triple(Tab.Sessions, Icons.Default.Forum, "Sessions"), Triple(Tab.Connections, Icons.Default.Language, "Connections"),
+        listOf(Triple(Tab.Sessions, Icons.Default.Forum, "Sessions"), Triple(Tab.Activity, Icons.Default.Notifications, "Activity"), Triple(Tab.Connections, Icons.Default.Language, "Connections"),
             Triple(Tab.Settings, Icons.Default.Settings, "Settings")).forEach { (tab, icon, label) ->
             NavigationBarItem(selected = selected == tab, onClick = { onSelect(tab) },
                 icon = { Icon(icon, contentDescription = null) }, label = { Text(label) })
@@ -145,7 +148,7 @@ private fun PrimaryBar(selected: Tab, onSelect: (Tab) -> Unit) {
 private fun PrimaryRail(selected: Tab, onSelect: (Tab) -> Unit) {
     NavigationRail(Modifier.navigationBarsPadding(), containerColor = Surface, windowInsets = WindowInsets(0, 0, 0, 0)) {
         Spacer(Modifier.height(16.dp))
-        listOf(Triple(Tab.Sessions, Icons.Default.Forum, "Sessions"), Triple(Tab.Connections, Icons.Default.Language, "Connections"),
+        listOf(Triple(Tab.Sessions, Icons.Default.Forum, "Sessions"), Triple(Tab.Activity, Icons.Default.Notifications, "Activity"), Triple(Tab.Connections, Icons.Default.Language, "Connections"),
             Triple(Tab.Settings, Icons.Default.Settings, "Settings")).forEach { (tab, icon, label) ->
             NavigationRailItem(selected = selected == tab, onClick = { onSelect(tab) },
                 icon = { Icon(icon, contentDescription = null) }, label = { Text(label) })
@@ -157,6 +160,8 @@ private fun PrimaryRail(selected: Tab, onSelect: (Tab) -> Unit) {
 private fun SessionsScreen(state: AppState, model: ZedLinkViewModel, showConnections: () -> Unit) {
     var query by rememberSaveable { mutableStateOf("") }
     var filter by rememberSaveable { mutableStateOf("All") }
+    var collapsed by remember(state.profile?.gatewayId, state.targetId, query, filter) { mutableStateOf(emptySet<String>()) }
+    fun toggle(key: String) { collapsed = if (key in collapsed) collapsed - key else collapsed + key }
     var showingNew by remember { mutableStateOf(false) }
     val focusManager = LocalFocusManager.current
     val threads = state.threads.filter {
@@ -177,7 +182,10 @@ private fun SessionsScreen(state: AppState, model: ZedLinkViewModel, showConnect
     }
     LazyColumn(Modifier.fillMaxSize()) {
         item {
-            Header("Sessions", "") {
+            Header("Sessions", state.inbox?.let { "${it.unread} unread" }.orEmpty()) {
+                if (state.live && "thread.create" in state.capabilities && !state.readOnly) {
+                    IconButton(onClick = { showingNew = true }) { Icon(Icons.Default.Add, "New Agent session") }
+                }
                 IconButton(onClick = model::refresh, enabled = state.profile != null) { Icon(Icons.Default.Refresh, "Refresh sessions") }
             }
             if (state.profile != null) ConnectionStrip(state, model)
@@ -197,15 +205,11 @@ private fun SessionsScreen(state: AppState, model: ZedLinkViewModel, showConnect
                 }
             }
             Spacer(Modifier.height(6.dp))
-            if (state.live && "thread.create" in state.capabilities) {
-                OutlinedButton(onClick = { showingNew = true }, modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp)) {
-                    Icon(Icons.Default.Add, null); Spacer(Modifier.width(8.dp)); Text("New Agent session")
-                }
-            }
+
         }
         if (recentThreads.isNotEmpty()) {
-            item { SectionHeading("RECENTLY OPENED", recentThreads.size.toString()) }
-            items(recentThreads, key = { "recent:${it.id}" }) { thread ->
+            item { SectionHeading("RECENTLY OPENED", recentThreads.size, "recent" in collapsed) { toggle("recent") } }
+            if ("recent" !in collapsed) items(recentThreads, key = { "recent:${it.id}" }) { thread ->
                 ThreadRow(thread, state.live, thread.id in state.pinnedThreads, thread.id in state.updatedThreads, { model.toggleSessionPin(thread.id) }) {
                     focusManager.clearFocus(force = true); model.selectThread(thread.id)
                 }
@@ -234,8 +238,8 @@ private fun SessionsScreen(state: AppState, model: ZedLinkViewModel, showConnect
         listOf("Needs attention", "Running", "Ready & other").forEach { group ->
             val rows = threads.filter { SessionActivity.from(it).group == group && it.id !in recentIds }
             if (rows.isNotEmpty()) {
-                item { SectionHeading(group.uppercase(), rows.size.toString()) }
-                items(rows, key = { it.id }) { thread ->
+                item { SectionHeading(group.uppercase(), rows.size, group in collapsed) { toggle(group) } }
+                if (group !in collapsed) items(rows, key = { it.id }) { thread ->
                     ThreadRow(thread, state.live, thread.id in state.pinnedThreads, thread.id in state.updatedThreads, { model.toggleSessionPin(thread.id) }) {
                         focusManager.clearFocus(force = true); model.selectThread(thread.id)
                     }
@@ -243,9 +247,10 @@ private fun SessionsScreen(state: AppState, model: ZedLinkViewModel, showConnect
             }
         }
         others.forEach { (target, rows) ->
-            item { SectionHeading(target.label, rows.size.toString()) }
-            items(rows) { thread ->
-                ThreadRow(thread, state.live, thread.id in target.pins, thread.id in target.updated,
+            val key = "workspace:${target.id}"
+            item { SectionHeading(target.label + if (target.stale) " · stale" else "", rows.size, key in collapsed) { toggle(key) } }
+            if (key !in collapsed) items(rows) { thread ->
+                ThreadRow(thread, state.live && !target.stale, thread.id in target.pins, thread.id in target.updated,
                     { model.toggleWorkspacePin(target, thread.id) }) {
                     focusManager.clearFocus(force = true)
                     model.selectTarget(target.id, thread.id)
@@ -261,7 +266,8 @@ private fun NewSessionDialog(state: AppState, model: ZedLinkViewModel, dismiss: 
     var title by remember { mutableStateOf("") }
     var agentId by remember { mutableStateOf("zed-agent") }
     var expanded by remember { mutableStateOf(false) }
-    LaunchedEffect(Unit) { model.loadCreateOptions() }
+    var choosingWorkspace by remember { mutableStateOf(false) }
+    LaunchedEffect(state.targetId, state.live) { if (state.live) model.loadCreateOptions() }
     LaunchedEffect(state.createAgents) {
         if (state.createAgents.none { it.id == agentId }) agentId = state.createAgents.firstOrNull()?.id ?: "zed-agent"
     }
@@ -270,6 +276,18 @@ private fun NewSessionDialog(state: AppState, model: ZedLinkViewModel, dismiss: 
         title = { Text("New Agent session") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                if (state.targets.size > 1) Box {
+                    OutlinedButton(onClick = { choosingWorkspace = true }, enabled = !state.connecting) {
+                        Text(state.targets.firstOrNull { it.id == state.targetId }?.label ?: "Choose workspace")
+                    }
+                    DropdownMenu(expanded = choosingWorkspace, onDismissRequest = { choosingWorkspace = false }) {
+                        state.targets.forEach { target ->
+                            DropdownMenuItem(text = { Text(target.label) }, enabled = target.available && !target.stale,
+                                onClick = { choosingWorkspace = false; if (target.id != state.targetId) model.selectTarget(target.id) })
+                        }
+                    }
+                }
+                if (!state.live) Text(state.status)
                 OutlinedTextField(title, { title = it }, label = { Text("Optional title") }, singleLine = true)
                 Box {
                     OutlinedButton(onClick = { expanded = true }, Modifier.fillMaxWidth()) {
@@ -286,7 +304,7 @@ private fun NewSessionDialog(state: AppState, model: ZedLinkViewModel, dismiss: 
             }
         },
         confirmButton = {
-            TextButton(enabled = state.createAgents.isNotEmpty() && !state.creatingThread, onClick = {
+            TextButton(enabled = state.live && !state.readOnly && "thread.create" in state.capabilities && state.createAgents.any { it.id == agentId } && !state.creatingThread, onClick = {
                 model.createThread(title, agentId); dismiss()
             }) { Text("CREATE") }
         },
@@ -1180,7 +1198,14 @@ private fun ComposerDraftField(state: AppState, model: ZedLinkViewModel, modifie
         action()
     }
 }
-@Composable private fun SectionHeading(label: String, value: String) { Row(Modifier.fillMaxWidth().padding(16.dp, 14.dp, 16.dp, 7.dp)) { Text(label, style = monoLabel()); Spacer(Modifier.weight(1f)); Text(value, color = Subtle, style = monoLabel()) } }
+@Composable private fun SectionHeading(label: String, count: Int, collapsed: Boolean, toggle: () -> Unit) {
+    Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).semantics { stateDescription = if (collapsed) "Collapsed" else "Expanded" }
+        .clickable(role = Role.Button, onClick = toggle).padding(horizontal = 16.dp),
+        verticalAlignment = Alignment.CenterVertically) {
+        Text(label, Modifier.weight(1f), style = monoLabel())
+        Text("$count " + if (collapsed) "▸" else "▾", color = Subtle, style = monoLabel())
+    }
+}
 @Composable internal fun Notice(text: String) {
     var expanded by remember(text) { mutableStateOf(false) }
     var dismissed by remember(text) { mutableStateOf(false) }

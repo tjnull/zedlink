@@ -12,7 +12,7 @@ data class ZedTarget(
     val id: String, val label: String, val available: Boolean,
     val instance: String? = null, val epoch: String? = null,
     val sessions: List<NativeThread>? = null, val pins: Set<String> = emptySet(),
-    val updated: Set<String> = emptySet(),
+    val updated: Set<String> = emptySet(), val stale: Boolean = false, val lastSyncMs: Long? = null,
 )
 data class AgentOption(val id: String, val name: String, val kind: String)
 
@@ -28,7 +28,7 @@ data class NativeThread(
 )
 
 internal fun ZedTarget.matchesSession(target: String?, instanceId: String?, currentEpoch: String?, threadId: String, threads: List<NativeThread>): Boolean =
-    available && id == target && !instance.isNullOrBlank() && !epoch.isNullOrBlank() &&
+    available && !stale && id == target && !instance.isNullOrBlank() && !epoch.isNullOrBlank() &&
         instance == instanceId && epoch == currentEpoch && threads.any { it.id == threadId }
 
 enum class SessionActivity(val label: String) {
@@ -103,11 +103,18 @@ data class NativeEditReview(
 }
 data class NativeModelOption(val id: String, val modelId: String, val providerId: String, val name: String)
 data class NativeAgentProfile(val id: String, val name: String)
+data class AgentChoice(val id: String, val name: String, val group: String?)
+data class AgentSelector(val id: String, val name: String, val category: String, val revision: String,
+                         val current: String?, val choices: List<AgentChoice>, val editable: Boolean) {
+    fun accepts(value: String) = editable && revision.isNotBlank() && category in setOf("model", "thought_level") &&
+        value != current && choices.count { it.id == value } == 1
+}
 data class NativeThreadSettings(
     val modelId: String?, val providerId: String?, val models: List<NativeModelOption>,
     val usedTokens: Int?, val maxTokens: Int?,
     val profileId: String? = null, val profiles: List<NativeAgentProfile> = emptyList(),
     val thinkingEnabled: Boolean? = null, val thinkingSupported: Boolean = false, val thinkingCanDisable: Boolean = false,
+    val selectors: List<AgentSelector> = emptyList(),
 )
 data class NativeRewindPoint(val id: String, val entryIndex: Int, val entriesRemoved: Int)
 data class NativeSubagent(val id: String, val title: String, val status: String, val currentTurnId: Int?, val entries: List<String>,

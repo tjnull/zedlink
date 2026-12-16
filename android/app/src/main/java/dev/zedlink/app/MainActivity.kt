@@ -63,6 +63,8 @@ class MainActivity : ComponentActivity() {
         else model.notificationPermissionResult(true)
     }
     private fun handleNotification(intent: Intent) {
+        intent.getStringExtra("zedlink_event")?.let { model.reviewActivity(it) }
+        intent.removeExtra("zedlink_event")
         val receipt = model.approvalNotifications.consume(intent)
         if (receipt == null && intent.hasExtra("zedlink_notification_receipt")) model.expiredNotification()
         receipt?.let { (data, action) ->
