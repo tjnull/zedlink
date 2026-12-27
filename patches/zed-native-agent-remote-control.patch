@@ -1,43 +1,63 @@
 diff --git a/Cargo.lock b/Cargo.lock
-index 2da8b67677..2fa5356126 100644
+index b7fbdc6303..f585fa5896 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
-@@ -484,3 +484,5 @@ dependencies = [
+@@ -482,7 +482,9 @@ dependencies = [
+  "command_palette_hooks",
+  "component",
   "context_server",
 + "dap",
   "db",
 + "debugger_ui",
   "editor",
-@@ -543,3 +545,5 @@ dependencies = [
+  "eval_utils",
+  "extension",
+@@ -541,7 +543,9 @@ dependencies = [
+  "serde_json",
+  "serde_json_lenient",
   "settings",
 + "sha2 0.10.9",
   "shlex 2.0.1",
 + "smol",
   "streaming_diff",
-@@ -562,2 +566,3 @@ dependencies = [
+  "task",
+  "telemetry",
+@@ -560,6 +564,7 @@ dependencies = [
+  "vim",
+  "watch",
   "workspace",
 + "worktree",
   "zed_actions",
-@@ -16746,3 +16751,5 @@ dependencies = [
+ ]
+ 
+@@ -17043,7 +17048,9 @@ dependencies = [
+  "serde_json",
+  "settings",
   "shell_command_parser",
 + "smol",
   "strum 0.28.0",
 + "task",
   "telemetry",
+  "theme",
+  "theme_settings",
 diff --git a/README.md b/README.md
 index 9f641fb384..24840eec03 100644
 --- a/README.md
 +++ b/README.md
-@@ -1 +1,4 @@
+@@ -1,3 +1,6 @@
 +> [!IMPORTANT]
 +> Remove this line to confirm you've reviewed this PR before submitting.
 +
  # Zed
+ 
+ [![Zed](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/zed-industries/zed/main/assets/badge/v0.json)](https://zed.dev)
 diff --git a/assets/settings/default.json b/assets/settings/default.json
-index 42e347291d..8596de5b3d 100644
+index 6395cf26ce..0b397f649e 100644
 --- a/assets/settings/default.json
 +++ b/assets/settings/default.json
-@@ -2997,2 +2997,33 @@
+@@ -3006,6 +3006,37 @@
+   //   - "proxy": "socks5h://localhost:10808"
+   //   - "proxy": "http://127.0.0.1:10809"
    "proxy": "",
 +  // Configure the private local bridge used by ZedLink. Only Agent threads
 +  // explicitly exposed with /remote-control become available remotely.
@@ -71,12 +91,16 @@ index 42e347291d..8596de5b3d 100644
 +    "connection_origin_tls_name": "",
 +  },
    // Set to configure aliases for the command palette.
+   // When typing a query which is a key of this object, the value will be used instead.
+   //
 diff --git a/crates/acp_thread/src/acp_thread.rs b/crates/acp_thread/src/acp_thread.rs
-index 6927468e98..f7d49d1f63 100644
+index 9e6cec6afb..7668a12c4d 100644
 --- a/crates/acp_thread/src/acp_thread.rs
 +++ b/crates/acp_thread/src/acp_thread.rs
-@@ -4522,2 +4522,11 @@ impl AcpThread {
-
+@@ -4566,6 +4566,15 @@ impl AcpThread {
+         }
+     }
+ 
 +    pub fn current_turn_id(&self) -> Option<u64> {
 +        if let Some(turn) = &self.running_turn {
 +            return Some(u64::from(turn.id));
@@ -87,76 +111,300 @@ index 6927468e98..f7d49d1f63 100644
 +    }
 +
      /// Whether the agent reports this session's foreground state, rather than Zed
+     /// deriving it from its own prompt turns.
+     pub fn uses_reported_activity(&self) -> bool {
+diff --git a/crates/agent/src/thread.rs b/crates/agent/src/thread.rs
+index 6ea2d735eb..08413ab6ca 100644
+--- a/crates/agent/src/thread.rs
++++ b/crates/agent/src/thread.rs
+@@ -119,11 +119,9 @@ pub enum SandboxStatusRefresh {
+     Pending(Task<VerifiedSandboxStatus>),
+ }
+ 
+-/// Auto-compaction is only available for models whose context window is at least
+-/// this large. For smaller models there isn't enough headroom for a compaction
+-/// pass to be worthwhile, so we leave the thread uncompacted and let the UI warn
+-/// the user instead.
+-pub const MIN_COMPACTION_CONTEXT_WINDOW: u64 = 80_000;
++// A 64K shared window with 8K reserved for replies leaves 56K for input.
++// This is an eligibility check, separate from the configured usage threshold.
++const MIN_COMPACTION_CONTEXT_WINDOW: u64 = 56 * 1024;
+ 
+ // Using the heuristic that 1 token is about 4 bytes, keep the last 80K bytes of user-message content (~20k tokens).
+ const COMPACTION_RETAINED_USER_MESSAGES_BYTE_BUDGET: usize = 80_000;
+@@ -620,6 +618,32 @@ fn codeblock_tag(full_path: &Path, line_range: Option<&RangeInclusive<u32>>) ->
+     result
+ }
+ 
++const GREP_REQUEST_BYTE_LIMIT: usize = 32 * 1024;
++
++fn bounded_grep_text(text: &str) -> String {
++    const LINE_LIMIT: usize = 2048;
++    const TRUNCATED: &str = "\n[Search results truncated. Narrow the search by path or pattern.]";
++
++    let mut result = String::with_capacity(GREP_REQUEST_BYTE_LIMIT);
++    for line in text.split_inclusive('\n') {
++        let (prefix, suffix) = if line.len() > LINE_LIMIT {
++            (
++                &line[..line.floor_char_boundary(LINE_LIMIT)],
++                "… [line truncated]\n",
++            )
++        } else {
++            (line, "")
++        };
++        if result.len() + prefix.len() + suffix.len() + TRUNCATED.len() > GREP_REQUEST_BYTE_LIMIT {
++            result.push_str(TRUNCATED);
++            break;
++        }
++        result.push_str(prefix);
++        result.push_str(suffix);
++    }
++    result
++}
++
+ impl AgentMessage {
+     pub fn to_markdown(&self) -> String {
+         let mut markdown = String::new();
+@@ -733,6 +757,16 @@ impl AgentMessage {
+ 
+         for tool_result in self.tool_results.values() {
+             let mut tool_result = tool_result.clone();
++            // Bound the request copy so retries and compaction of saved threads are safe
++            // even when one grep match spans an entire minified file.
++            if tool_result.tool_name.as_ref() == GrepTool::NAME
++                && let [LanguageModelToolResultContent::Text(text)] =
++                    tool_result.content.as_mut_slice()
++                && text.len() > GREP_REQUEST_BYTE_LIMIT
++            {
++                *text = bounded_grep_text(text).into();
++                tool_result.output = None;
++            }
+             // Surprisingly, the API fails if we return an empty string here.
+             // It thinks we are sending a tool use without a tool result.
+             if tool_result.is_content_empty() {
+@@ -4737,13 +4771,11 @@ impl Thread {
+         self.running_turn.is_none()
+     }
+ 
+-    pub(crate) fn auto_compaction_enabled(&self, cx: &App) -> bool {
++    pub fn auto_compaction_enabled(&self, cx: &App) -> bool {
+         AgentSettings::get_global(cx).auto_compact.enabled
+-            && self.input_token_capacity().is_some_and(|max_input_tokens| {
+-                // Models with a small context window don't leave enough headroom for a
+-                // compaction pass; the UI warns the user about the token limit instead.
+-                max_input_tokens >= MIN_COMPACTION_CONTEXT_WINDOW
+-            })
++            && self
++                .input_token_capacity()
++                .is_some_and(|capacity| capacity >= MIN_COMPACTION_CONTEXT_WINDOW)
+     }
+ 
+     pub(crate) fn subagent_partial_output(&self) -> String {
+@@ -7812,6 +7844,42 @@ mod tests {
+         });
+     }
+ 
++    #[test]
++    fn grep_request_preserves_later_matches_and_original_history() {
++        let text = format!("first\n{}\nlast\n", "界".repeat(1_000_000));
++        let id = LanguageModelToolUseId::from("grep-id");
++        let result = LanguageModelToolResult {
++            tool_use_id: id.clone(),
++            tool_name: GrepTool::NAME.into(),
++            is_error: false,
++            content: vec![LanguageModelToolResultContent::Text(text.clone().into())],
++            output: Some(json!(text)),
++        };
++        let mut message = AgentMessage::default();
++        message.tool_results.insert(id.clone(), result.clone());
++        let request = message.to_request();
++        let [user] = request.as_slice() else {
++            panic!("expected a user message");
++        };
++        let [language_model::MessageContent::ToolResult(sent)] = user.content.as_slice() else {
++            panic!("expected a tool result");
++        };
++        assert_eq!(sent.tool_use_id, id);
++        assert!(sent.output.is_none());
++        let limited = sent.text_contents();
++        assert!(limited.len() <= GREP_REQUEST_BYTE_LIMIT);
++        assert!(limited.starts_with("first\n"));
++        assert!(limited.ends_with("[line truncated]\nlast\n"));
++        assert_eq!(message.tool_results.get(&id), Some(&result));
++    }
++
++    #[test]
++    fn grep_request_limits_many_short_lines() {
++        let limited = bounded_grep_text(&"short match\n".repeat(10_000));
++        assert!(limited.len() <= GREP_REQUEST_BYTE_LIMIT);
++        assert!(limited.contains("Search results truncated"));
++    }
++
+     #[test]
+     fn test_summary_compaction_renders_for_request_and_markdown() {
+         let message = Message::Compaction(CompactionInfo::Summary("Older context".into()));
+@@ -8346,6 +8414,45 @@ mod tests {
+         });
+     }
+ 
++    #[gpui::test]
++    async fn test_auto_compaction_on_64k_model(cx: &mut TestAppContext) {
++        let (thread, _event_stream, fake) = setup_thread_for_test(cx).await;
++        let model = fake.update_model("fake", |model| {
++            model.max_token_count = 65_536;
++            model.max_input_tokens = 65_536;
++            model.max_output_tokens = Some(8_192);
++        });
++        let id = ClientUserMessageId::new();
++        cx.update(|cx| {
++            set_auto_compact_settings(
++                cx,
++                agent_settings::AutoCompactSettings {
++                    enabled: true,
++                    threshold: AutoCompactThreshold::TokensUsed(40_960),
++                },
++            );
++            thread.update(cx, |thread, cx| {
++                thread.set_model(model, cx);
++                assert_eq!(thread.input_token_capacity(), Some(57_344));
++                thread
++                    .messages
++                    .push(user_text_message(id.clone(), "question"));
++                thread.messages.push(agent_text_message("answer"));
++                for (input_tokens, expected) in [(40_959, None), (40_960, Some(2))] {
++                    insert_request_token_usage(
++                        thread,
++                        id.clone(),
++                        language_model::TokenUsage {
++                            input_tokens,
++                            ..Default::default()
++                        },
++                    );
++                    assert_eq!(thread.compaction_message_target_ix(cx), expected);
++                }
++            });
++        });
++    }
++
+     #[gpui::test]
+     async fn test_compaction_unavailable_for_small_context_window(cx: &mut TestAppContext) {
+         let (thread, _event_stream, fake) = setup_thread_for_test(cx).await;
 diff --git a/crates/agent_ui/Cargo.toml b/crates/agent_ui/Cargo.toml
 index e6be8b373d..82fe43e434 100644
 --- a/crates/agent_ui/Cargo.toml
 +++ b/crates/agent_ui/Cargo.toml
-@@ -51,2 +51,4 @@ context_server.workspace = true
+@@ -49,6 +49,8 @@ command_palette_hooks.workspace = true
+ component.workspace = true
+ context_server.workspace = true
  db.workspace = true
 +debugger_ui.workspace = true
 +dap.workspace = true
  editor.workspace = true
-@@ -100,2 +102,4 @@ serde.workspace = true
+ eval_utils = { workspace = true, optional = true }
+ extension.workspace = true
+@@ -98,6 +100,8 @@ schemars.workspace = true
+ search.workspace = true
+ serde.workspace = true
  serde_json.workspace = true
 +sha2.workspace = true
 +smol.workspace = true
  serde_json_lenient.workspace = true
-@@ -117,2 +121,3 @@ uuid.workspace = true
+ settings.workspace = true
+ streaming_diff.workspace = true
+@@ -115,6 +119,7 @@ url.workspace = true
+ util.workspace = true
+ uuid.workspace = true
  watch.workspace = true
 +worktree.workspace = true
  workspace.workspace = true
+ git_ui_core.workspace = true
+ zed_actions.workspace = true
 diff --git a/crates/agent_ui/src/agent_ui.rs b/crates/agent_ui/src/agent_ui.rs
-index c55646c5b2..11e3b52dc7 100644
+index 711b46ce51..e9bc2bf6f6 100644
 --- a/crates/agent_ui/src/agent_ui.rs
 +++ b/crates/agent_ui/src/agent_ui.rs
-@@ -36,2 +36,4 @@ mod ui;
+@@ -35,6 +35,8 @@ pub mod thread_worktree_archive;
+ pub mod threads_archive_view;
+ mod ui;
  mod unicode_confusables;
 +#[cfg(unix)]
 +mod zedlink_probe;
-
-@@ -688,2 +690,6 @@ pub fn init(
+ 
+ use std::rc::Rc;
+ use std::sync::Arc;
+@@ -686,6 +688,10 @@ pub fn init(
+         init_language_model_settings(cx);
+     }
      agent_panel::init(cx);
 +    #[cfg(unix)]
 +    if !is_eval {
 +        zedlink_probe::init(cx);
 +    }
      context_server_configuration::init(language_registry, fs.clone(), cx);
+     thread_metadata_store::init(cx);
+     terminal_thread_metadata_store::init(cx);
 diff --git a/crates/agent_ui/src/completion_provider.rs b/crates/agent_ui/src/completion_provider.rs
-index 2f5ecb7d42..6cb0bf10b9 100644
+index cef5324e85..0dbe728e51 100644
 --- a/crates/agent_ui/src/completion_provider.rs
 +++ b/crates/agent_ui/src/completion_provider.rs
-@@ -201,2 +201,4 @@ pub enum PromptLocalCommand {
+@@ -199,6 +199,8 @@ impl PromptContextAction {
+ pub enum PromptLocalCommand {
+     ThumbsUp,
      ThumbsDown,
 +    #[cfg(unix)]
 +    RemoteControl,
  }
-@@ -208,2 +210,4 @@ impl PromptLocalCommand {
+ 
+ impl PromptLocalCommand {
+@@ -206,6 +208,8 @@ impl PromptLocalCommand {
+         match self {
+             Self::ThumbsUp => "helpful",
              Self::ThumbsDown => "not-helpful",
 +            #[cfg(unix)]
 +            Self::RemoteControl => "remote-control",
          }
-@@ -215,2 +219,4 @@ impl PromptLocalCommand {
+     }
+ 
+@@ -213,6 +217,8 @@ impl PromptLocalCommand {
+         match self {
+             Self::ThumbsUp => "Positive Feedback",
              Self::ThumbsDown => "Negative Feedback",
 +            #[cfg(unix)]
 +            Self::RemoteControl => "Remote Control",
          }
-@@ -226,2 +232,6 @@ impl PromptLocalCommand {
+     }
+ 
+@@ -224,6 +230,10 @@ impl PromptLocalCommand {
+             Self::ThumbsDown => {
+                 "Rate this response as not helpful. Sends the current conversation to the Zed team."
              }
 +            #[cfg(unix)]
 +            Self::RemoteControl => {
 +                "Share or stop sharing this Zed Agent or ACP thread with ZedLink."
 +            }
          }
-@@ -233,2 +243,4 @@ impl PromptLocalCommand {
+     }
+ 
+@@ -231,6 +241,8 @@ impl PromptLocalCommand {
+         match self {
+             Self::ThumbsUp => IconName::ThumbsUp,
              Self::ThumbsDown => IconName::ThumbsDown,
 +            #[cfg(unix)]
 +            Self::RemoteControl => IconName::Link,
          }
-@@ -1467,2 +1479,3 @@ impl<T: PromptCompletionProviderDelegate> CompletionProvider for PromptCompletio
+     }
+ }
+@@ -1465,6 +1477,7 @@ impl<T: PromptCompletionProviderDelegate> CompletionProvider for PromptCompletio
+                     Option<Hsla>,
+                     Arc<dyn Fn(CompletionIntent, &mut Window, &mut App) -> bool + Send + Sync>,
                  );
 +                let editor_for_local_command = editor.clone();
                  let slash_candidates: Task<Vec<(SlashCompletionCandidate, Option<SkillInfo>)>> = {
-@@ -1639,6 +1652,8 @@ impl<T: PromptCompletionProviderDelegate> CompletionProvider for PromptCompletio
+                     let source = source.clone();
+                     cx.spawn(async move |_this, cx| {
+@@ -1637,16 +1650,31 @@ impl<T: PromptCompletionProviderDelegate> CompletionProvider for PromptCompletio
+                                     insert_text_mode: None,
+                                     confirm: Some(Arc::new({
                                          let source = source.clone();
 -                                        move |intent, _window, cx| {
 -                                            cx.defer({
@@ -168,7 +416,9 @@ index 2f5ecb7d42..6cb0bf10b9 100644
 +                                                let editor = editor.clone();
 +                                                move |window, cx| match intent {
                                                      CompletionIntent::Complete
-@@ -1648,3 +1663,16 @@ impl<T: PromptCompletionProviderDelegate> CompletionProvider for PromptCompletio
+                                                     | CompletionIntent::CompleteWithInsert
+                                                     | CompletionIntent::CompleteWithReplace => {
+                                                         source.run_local_command(command, cx);
                                                      }
 -                                                    CompletionIntent::Compose => {}
 +                                                    CompletionIntent::Compose => {
@@ -186,23 +436,31 @@ index 2f5ecb7d42..6cb0bf10b9 100644
 +                                                        }
 +                                                    }
                                                  }
+                                             });
+                                             false
 diff --git a/crates/agent_ui/src/conversation_view.rs b/crates/agent_ui/src/conversation_view.rs
-index f7832b5c42..73615dcff0 100644
+index acbcc7df45..a768c5a2de 100644
 --- a/crates/agent_ui/src/conversation_view.rs
 +++ b/crates/agent_ui/src/conversation_view.rs
-@@ -1525,2 +1525,6 @@ impl ConversationView {
-
+@@ -1540,6 +1540,10 @@ impl ConversationView {
+                             conversation
+                         });
+ 
 +                        #[cfg(unix)]
 +                        if resume_session_id.is_none() && !recovering {
 +                            crate::zedlink_probe::watch_new_thread(&thread, cx);
 +                        }
                          let current = this.new_thread_view(
+                             thread,
+                             conversation.clone(),
 diff --git a/crates/agent_ui/src/conversation_view/message_queue.rs b/crates/agent_ui/src/conversation_view/message_queue.rs
 index 5984ffd186..99980c13a5 100644
 --- a/crates/agent_ui/src/conversation_view/message_queue.rs
 +++ b/crates/agent_ui/src/conversation_view/message_queue.rs
-@@ -7,2 +7,8 @@ pub struct QueueEntryId(usize);
-
+@@ -5,10 +5,17 @@ use super::*;
+ #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+ pub struct QueueEntryId(usize);
+ 
 +impl QueueEntryId {
 +    pub fn as_usize(self) -> usize {
 +        self.0
@@ -210,26 +468,39 @@ index 5984ffd186..99980c13a5 100644
 +}
 +
  pub struct QueueEntry {
-@@ -11,2 +17,3 @@ pub struct QueueEntry {
+     pub id: QueueEntryId,
+     pub content: Vec<acp_v2::ContentBlock>,
      pub tracked_buffers: Vec<Entity<Buffer>>,
 +    pub remote_request_id: Option<String>,
      /// When true, this message interrupts the agent at the next turn boundary
+     /// instead of waiting for generation to fully complete. Only the front
+     /// entry's value matters, since messages are delivered in FIFO order.
 diff --git a/crates/agent_ui/src/conversation_view/thread_view.rs b/crates/agent_ui/src/conversation_view/thread_view.rs
-index 3cad48c440..0b20f62312 100644
+index 9a3703cf68..9836b0fa97 100644
 --- a/crates/agent_ui/src/conversation_view/thread_view.rs
 +++ b/crates/agent_ui/src/conversation_view/thread_view.rs
-@@ -788,2 +788,4 @@ pub struct ThreadView {
+@@ -787,6 +787,8 @@ pub struct ThreadView {
+     _sandbox_status_refresh_task: Option<Task<()>>,
+     pub hovered_edited_file_buttons: Option<usize>,
      pub current_submission: Option<SubmissionId>,
 +    remote_submission: Option<(SubmissionId, String, usize)>,
 +    remote_submissions: std::collections::VecDeque<(SubmissionId, String, usize)>,
      revealed_unsettled_submissions: HashSet<SubmissionId>,
-@@ -1336,2 +1338,4 @@ impl ThreadView {
+     submission_reveal_tasks: HashMap<SubmissionId, Task<()>>,
+     pub _subscriptions: Vec<Subscription>,
+@@ -1397,6 +1399,8 @@ impl ThreadView {
+             _sandbox_status_refresh_task: None,
+             hovered_edited_file_buttons: None,
              current_submission,
 +            remote_submission: None,
 +            remote_submissions: std::collections::VecDeque::new(),
              revealed_unsettled_submissions,
-@@ -1455,2 +1459,84 @@ impl ThreadView {
-
+             submission_reveal_tasks: HashMap::default(),
+             message_editor,
+@@ -1518,6 +1522,88 @@ impl ThreadView {
+         }
+     }
+ 
 +    pub(crate) fn send_remote_skill(
 +        &mut self,
 +        skill: crate::completion_provider::AvailableSkill,
@@ -313,12 +584,17 @@ index 3cad48c440..0b20f62312 100644
 +    }
 +
      fn run_local_command(
-@@ -1464,3 +1550,3 @@ impl ThreadView {
+         &mut self,
+         command: PromptLocalCommand,
+@@ -1527,26 +1613,45 @@ impl ThreadView {
+         match command {
+             PromptLocalCommand::ThumbsUp => {
                  self.handle_feedback_click(ThreadFeedback::Positive, window, cx);
 -                self.show_local_command_toast("Thanks for your feedback!", cx);
 +                self.show_local_command_toast(Ok("Thanks for your feedback!"), cx);
              }
-@@ -1469,2 +1555,18 @@ impl ThreadView {
+             PromptLocalCommand::ThumbsDown => {
+                 self.handle_feedback_click(ThreadFeedback::Negative, window, cx);
              }
 +            #[cfg(unix)]
 +            PromptLocalCommand::RemoteControl => {
@@ -337,8 +613,8 @@ index 3cad48c440..0b20f62312 100644
 +                cx.notify();
 +            }
          }
-@@ -1472,4 +1574,7 @@ impl ThreadView {
-
+     }
+ 
 -    fn show_local_command_toast(&self, message: impl Into<SharedString>, cx: &mut Context<Self>) {
 -        // Shown after positive feedback, replacing the inline button state.
 +    fn show_local_command_toast(
@@ -347,7 +623,7 @@ index 3cad48c440..0b20f62312 100644
 +        cx: &mut Context<Self>,
 +    ) {
          let Some(workspace) = self.workspace.upgrade() else {
-@@ -1477,9 +1582,9 @@ impl ThreadView {
+             return;
          };
 +        let (message, icon, color) = match result {
 +            Ok(message) => (message, IconName::Check, Color::Success),
@@ -363,8 +639,12 @@ index 3cad48c440..0b20f62312 100644
 +            let toast = StatusToast::new(message, cx, move |this, _cx| {
 +                this.icon(Icon::new(icon).size(IconSize::Small).color(color))
              });
-@@ -2221,2 +2326,28 @@ impl ThreadView {
-
+             workspace.toggle_status_toast(toast, cx);
+         });
+@@ -2318,6 +2423,32 @@ impl ThreadView {
+         false
+     }
+ 
 +    fn run_local_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
 +        let draft = self.message_editor.read(cx).text(cx);
 +        #[cfg(unix)]
@@ -392,25 +672,34 @@ index 3cad48c440..0b20f62312 100644
 +    }
 +
      pub fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-@@ -2231,5 +2362,3 @@ impl ThreadView {
-         }
--        let thread = &self.thread;
--
--        if self.is_loading_contents {
-+        if self.is_loading_contents || self.run_local_draft(window, cx) {
+         if self.message_editor.read(cx).editor().read(cx).read_only(cx) {
+             self.handle_thread_error(
+@@ -2332,10 +2463,9 @@ impl ThreadView {
              return;
-@@ -2237,2 +2366,3 @@ impl ThreadView {
-
-+        let thread = &self.thread;
+         }
+ 
+-        if !self.can_send_external_source_prompt(cx) {
++        if !self.can_send_external_source_prompt(cx) || self.run_local_draft(window, cx) {
+             return;
+         }
+-
+         let thread = &self.thread;
          let message_editor = self.message_editor.clone();
-@@ -2315,2 +2445,6 @@ impl ThreadView {
-
+ 
+@@ -2415,6 +2545,10 @@ impl ThreadView {
+         self.send_impl(message_editor, window, cx)
+     }
+ 
 +    pub(crate) fn is_loading_message_contents(&self) -> bool {
 +        self.is_loading_contents
 +    }
 +
      /// Sends a bare `/command` turn and queues everything the user typed after
-@@ -2426,2 +2560,54 @@ impl ThreadView {
+     /// it as a follow-up message. The queued remainder auto-processes when the
+     /// command turn stops, so e.g. `/compact do X` compacts and then runs `do X`
+@@ -2526,6 +2660,58 @@ impl ThreadView {
+         is_native_command: bool,
+         window: &mut Window,
          cx: &mut Context<Self>,
 +    ) {
 +        self.send_content_with_remote_origin(contents_task, is_native_command, None, window, cx);
@@ -465,24 +754,34 @@ index 3cad48c440..0b20f62312 100644
 +        window: &mut Window,
 +        cx: &mut Context<Self>,
      ) {
-@@ -2514,3 +2700,4 @@ impl ThreadView {
+         let session_id = self.thread.read(cx).session_id().clone();
+         let parent_session_id = self.thread.read(cx).parent_session_id().cloned();
+@@ -2614,7 +2800,8 @@ impl ThreadView {
+             }
+ 
              let turn_start_time = Instant::now();
 -            let send = thread.update(cx, |thread, cx| {
 +            let (send, entry_start_index) = thread.update(cx, |thread, cx| {
 +                let entry_start_index = thread.entries().len();
                  thread.action_log().update(cx, |action_log, cx| {
-@@ -2532,3 +2719,3 @@ impl ThreadView {
-
+                     for buffer in tracked_buffers {
+                         action_log.buffer_read(buffer, cx)
+@@ -2632,16 +2819,25 @@ impl ThreadView {
+                     side = side
+                 );
+ 
 -                if is_native_command {
 +                let send = if is_native_command {
                      thread.send_command(contents, cx)
-@@ -2536,3 +2723,4 @@ impl ThreadView {
+                 } else {
                      thread.send(contents, cx)
 -                }
 +                };
 +                (send, entry_start_index)
              })?;
-@@ -2542,2 +2730,10 @@ impl ThreadView {
+             let submission_id = send.id;
+ 
+             let _ = this.update(cx, |this, cx| {
                  this.current_submission = Some(submission_id);
 +                this.remote_submission = remote_request_id.map(|request_id| {
 +                    let record = (submission_id, request_id, entry_start_index);
@@ -493,18 +792,22 @@ index 3cad48c440..0b20f62312 100644
 +                    record
 +                });
                  this.sync_generating_indicator(cx);
-@@ -2608,7 +2804,6 @@ impl ThreadView {
-         }
--        let thread = &self.thread;
--
--        if self.is_loading_contents {
-+        if self.is_loading_contents || self.run_local_draft(window, cx) {
+                 cx.notify();
+             });
+@@ -2711,8 +2907,7 @@ impl ThreadView {
+         if self.is_loading_contents {
              return;
          }
-+        let thread = &self.thread;
-
-@@ -2662,2 +2857,133 @@ impl ThreadView {
-
+-
+-        if !self.can_send_external_source_prompt(cx) {
++        if !self.can_send_external_source_prompt(cx) || self.run_local_draft(window, cx) {
+             return;
+         }
+ 
+@@ -2765,6 +2960,137 @@ impl ThreadView {
+         cx.notify();
+     }
+ 
 +    pub(crate) fn zedlink_error_summary(&self) -> Option<(&'static str, String, String, bool)> {
 +        self.thread_error.as_ref().map(|error| match error {
 +            ThreadError::ZedPaymentRequired => (
@@ -637,7 +940,11 @@ index 3cad48c440..0b20f62312 100644
 +    }
 +
      fn emit_thread_error_telemetry(&self, error: &ThreadError, cx: &mut Context<Self>) {
-@@ -2966,2 +3292,25 @@ impl ThreadView {
+         let (error_kind, acp_error_code, message): (&str, Option<SharedString>, SharedString) =
+             match error {
+@@ -3069,6 +3395,29 @@ impl ThreadView {
+         window: &mut Window,
+         cx: &mut Context<Self>,
      ) {
 +        self.add_to_queue_with_remote_origin(content, tracked_buffers, None, window, cx);
 +    }
@@ -663,24 +970,43 @@ index 3cad48c440..0b20f62312 100644
 +        cx: &mut Context<Self>,
 +    ) -> QueueEntryId {
          // The ID must be allocated up front so the editor event subscription
-@@ -2999,2 +3348,3 @@ impl ThreadView {
+         // can capture it before the entry (which owns the subscription) exists.
+         let id = self.message_queue.next_id();
+@@ -3102,12 +3451,14 @@ impl ThreadView {
+             id,
+             content,
              tracked_buffers,
 +            remote_request_id,
              steer: false,
-@@ -3005,2 +3355,3 @@ impl ThreadView {
+             editor,
+             _subscription: subscription,
+         });
+         self.sync_queue_flag_to_native_thread(cx);
          cx.notify();
 +        id
      }
-@@ -3069,2 +3420,3 @@ impl ThreadView {
+ 
+     fn handle_queue_editor_event(
+@@ -3172,6 +3523,7 @@ impl ThreadView {
+                     }
+                     entry.content = content;
                      entry.tracked_buffers = tracked_buffers;
 +                    entry.remote_request_id = None;
                  }
-@@ -3190,2 +3542,3 @@ impl ThreadView {
-
+                 cx.notify();
+             })?;
+@@ -3293,6 +3645,7 @@ impl ThreadView {
+             }
+         }
+ 
 +        let remote_request_id = entry.remote_request_id.clone();
          // A queued message can itself be a built-in command (e.g. the user typed
-@@ -3232,3 +3585,9 @@ impl ThreadView {
-
+         // `/compact` while a turn was generating). Detect that so we run it as a
+         // command turn without echoing it as a user message, matching the
+@@ -3335,7 +3688,13 @@ impl ThreadView {
+             Ok(Some((entry.content, entry.tracked_buffers)))
+         });
+ 
 -        self.send_content(contents_task, is_native_command, window, cx);
 +        self.send_content_with_remote_origin(
 +            contents_task,
@@ -690,16 +1016,52 @@ index 3cad48c440..0b20f62312 100644
 +            cx,
 +        );
      }
-@@ -8488,2 +8847,7 @@ impl ThreadView {
-
+ 
+     pub fn move_queued_message_to_main_editor(
+@@ -8680,6 +9039,11 @@ impl ThreadView {
+             commands.push(PromptLocalCommand::ThumbsDown);
+         }
+ 
 +        #[cfg(unix)]
 +        if self.parent_session_id.is_none() && crate::zedlink_probe::is_available(cx) {
 +            commands.push(PromptLocalCommand::RemoteControl);
 +        }
 +
          commands
-@@ -14165,3 +14529,27 @@ impl Render for ThreadView {
-
+     }
+ 
+@@ -14035,21 +14399,16 @@ impl ThreadView {
+     }
+ 
+     fn render_token_limit_callout(&self, cx: &mut Context<Self>) -> Option<Callout> {
+-        if self.token_limit_callout_dismissed || self.as_native_thread(cx).is_none() {
++        if self.token_limit_callout_dismissed
++            || self
++                .as_native_thread(cx)?
++                .read(cx)
++                .auto_compaction_enabled(cx)
++        {
+             return None;
+         }
+ 
+         let token_usage = self.thread.read(cx).token_usage()?;
+-
+-        // When auto-compaction is available (the model's context window is large
+-        // enough), the thread is compacted automatically before it reaches the
+-        // limit, so there's no need to warn the user. Models with a context
+-        // window that's too small can't be auto-compacted, so we fall back to
+-        // the normal warning.
+-        if token_usage.max_tokens >= agent::MIN_COMPACTION_CONTEXT_WINDOW {
+-            return None;
+-        }
+-
+         let ratio = token_usage.ratio();
+ 
+         let (severity, icon, title) = match ratio {
+@@ -14419,7 +14778,31 @@ impl Render for ThreadView {
+                 }
+             });
+ 
 -        v_flex()
 +        let container = v_flex();
 +        #[cfg(unix)]
@@ -727,22 +1089,43 @@ index 3cad48c440..0b20f62312 100644
 +        );
 +        container
              .key_context("AcpThread")
+             .track_focus(&self.focus_handle)
+             .on_action(cx.listener(|this, _: &menu::Cancel, _, cx| {
 diff --git a/crates/agent_ui/src/message_editor.rs b/crates/agent_ui/src/message_editor.rs
-index 722767b647..b5b218733b 100644
+index 1f0d595f31..e0b1afcfa6 100644
 --- a/crates/agent_ui/src/message_editor.rs
 +++ b/crates/agent_ui/src/message_editor.rs
-@@ -797,4 +797,3 @@ impl MessageEditor {
-
+@@ -786,8 +786,16 @@ impl MessageEditor {
+             .all(char::is_whitespace)
+     }
+ 
 -    #[cfg(test)]
 -    pub fn mention_set(&self) -> &Entity<MentionSet> {
++    pub fn is_completions_menu_visible(&self, cx: &App) -> bool {
++        self.editor
++            .read(cx)
++            .context_menu()
++            .borrow()
++            .as_ref()
++            .is_some_and(|menu| matches!(menu, CodeContextMenu::Completions(_)) && menu.visible())
++    }
++
 +    pub(crate) fn mention_set(&self) -> &Entity<MentionSet> {
          &self.mention_set
-@@ -2234,3 +2233,3 @@ fn image_preview_task_for_mention(
-
+     }
+ 
+@@ -2219,7 +2227,7 @@ fn image_preview_task_for_mention(
+     )
+ }
+ 
 -fn mention_to_content_block(
 +pub(crate) fn mention_to_content_block(
      uri: &MentionUri,
-@@ -3236,2 +3235,35 @@ mod tests {
+     mention: Option<&Mention>,
+     supports_embedded_context: bool,
+@@ -3221,6 +3229,39 @@ mod tests {
+             invoked.borrow().as_slice(),
+             &[PromptLocalCommand::ThumbsDown],
          );
 +
 +        #[cfg(unix)]
@@ -778,12 +1161,14 @@ index 722767b647..b5b218733b 100644
 +            );
 +        }
      }
+ 
+     /// Opening slash-command autocomplete must emit
 diff --git a/crates/agent_ui/src/zedlink_probe.rs b/crates/agent_ui/src/zedlink_probe.rs
 new file mode 100644
-index 0000000000..9c55ddc0ec
+index 0000000000..63d0cc3a3c
 --- /dev/null
 +++ b/crates/agent_ui/src/zedlink_probe.rs
-@@ -0,0 +1,6084 @@
+@@ -0,0 +1,6138 @@
 +use std::{
 +    cell::{Cell, RefCell},
 +    collections::{HashMap, HashSet, VecDeque},
@@ -813,7 +1198,7 @@ index 0000000000..9c55ddc0ec
 +    repository::{DiffType, RepoPath},
 +    status::{FileStatus, StageStatus},
 +};
-+use gpui::{App, AppContext, ClipboardItem, Entity, Global, Subscription, Task};
++use gpui::{App, AppContext, ClipboardItem, Entity, Global, Subscription, Task, TaskExt as _};
 +use language_model::LanguageModelRegistry;
 +use project::{TaskSourceKind, debugger::session::ThreadId};
 +use serde::Deserialize;
@@ -1001,7 +1386,11 @@ index 0000000000..9c55ddc0ec
 +            ]);
 +        }
 +        if self.attachments {
-+            capabilities.extend(["thread.attachments", "thread.rewind_image"]);
++            capabilities.extend([
++                "thread.attachments",
++                "thread.attachments.image_only",
++                "thread.rewind_image",
++            ]);
 +            capabilities.push("thread.rewind");
 +        }
 +        if self.project_context {
@@ -2477,24 +2866,41 @@ index 0000000000..9c55ddc0ec
 +            if !state.exposed_threads.borrow().contains(&record.thread_id) {
 +                return error(&request.request_id, "THREAD_NOT_EXPOSED");
 +            }
-+            let entry_index = loaded_thread_views(&state.project_root, cx)
++            let (entry_index, accepted) = loaded_thread_views(&state.project_root, cx)
 +                .into_iter()
 +                .find(|(thread, _)| thread.read(cx).session_id().to_string() == record.thread_id)
 +                .and_then(|(thread, view)| {
 +                    let (submission_id, entry_start_index) = view
 +                        .read(cx)
 +                        .remote_submission_for_request(original_request_id)?;
-+                    remote_submission_entry_index(thread.read(cx), submission_id, entry_start_index)
-+                });
++                    let thread = thread.read(cx);
++                    // An entry boundary alone can match a later, unrelated desktop turn.
++                    let accepted = thread.submission(submission_id).is_some_and(|submission| {
++                        matches!(&submission.state, SubmissionState::Accepted { .. })
++                    });
++                    Some((
++                        remote_submission_entry_index(thread, submission_id, entry_start_index),
++                        accepted,
++                    ))
++                })
++                .unwrap_or_default();
 +            success(
 +                &request.request_id,
 +                json!({"known": true, "outcome": record.outcome,
++                    "thread_id": record.thread_id,
++                    "submission_accepted": accepted,
 +                    "native_request_id": original_request_id,
 +                    "queue_entry_id": record.queue_entry_id,
 +                    "entry_index": entry_index, "provisional": true}),
 +            )
 +        }
 +        "thread.list" => {
++            let selected = loaded_project_workspaces(&state.project_root, cx)
++                .into_iter()
++                .filter_map(|workspace| workspace.read(cx).panel::<AgentPanel>(cx))
++                .filter_map(|panel| panel.read(cx).active_thread_view(cx))
++                .map(|view| view.entity_id())
++                .collect::<HashSet<_>>();
 +            let mut seen = HashSet::new();
 +            let threads = loaded_thread_views(&state.project_root, cx)
 +                .into_iter()
@@ -2514,6 +2920,7 @@ index 0000000000..9c55ddc0ec
 +                            let (approvals, inputs) = attention_counts(thread, view.read(cx).server_view.upgrade().as_ref(), cx);
 +                            json!({
 +                                "thread_id": id,
++                                "desktop_selected": selected.contains(&view.entity_id()),
 +                                "last_sequence": latest.map_or(0, |record| record.last_sequence),
 +                                "last_activity_ms": latest.and_then(|record| record.last_activity_ms),
 +                                "running_observed_ms": latest.and_then(|record| record.running_since).map(|start| start.elapsed().as_millis()),
@@ -2898,31 +3305,24 @@ index 0000000000..9c55ddc0ec
 +        }
 +    }
 +
-+    let panel = workspace::AppState::global(cx)
-+        .workspace_store
-+        .read(cx)
-+        .workspaces()
-+        .filter_map(|workspace| workspace.upgrade())
++    let panel = loaded_project_workspaces(&state.project_root, cx)
++        .into_iter()
 +        .find_map(|workspace| {
-+            let workspace = workspace.read(cx);
-+            let project = workspace.project().clone();
-+            let matches_project = single_local_root(project.read(cx), cx).as_deref()
-+                == Some(state.project_root.as_path());
-+            matches_project
-+                .then(|| {
-+                    workspace
-+                        .panel::<AgentPanel>(cx)
-+                        .map(|panel| (panel, project))
-+                })
-+                .flatten()
++            let panel = workspace.read(cx).panel::<AgentPanel>(cx)?;
++            Some((workspace, panel))
 +        });
-+    let Some((panel, project)) = panel else {
++    let Some((workspace, panel)) = panel else {
 +        return error(&request.request_id, "INSTANCE_UNAVAILABLE");
 +    };
 +    let agent = if agent_id == agent::ZED_AGENT_ID.as_ref() {
 +        Agent::NativeAgent
 +    } else {
-+        let store = project.read(cx).agent_server_store().clone();
++        let store = workspace
++            .read(cx)
++            .project()
++            .read(cx)
++            .agent_server_store()
++            .clone();
 +        if !store
 +            .read(cx)
 +            .external_agents()
@@ -2935,26 +3335,40 @@ index 0000000000..9c55ddc0ec
 +        }
 +    };
 +
-+    let created = cx.with_window(panel.entity_id(), |window, cx| {
-+        panel.update(cx, |panel, cx| {
++    let created = cx.with_window(workspace.entity_id(), |window, cx| {
++        let conversation = panel.update(cx, |panel, cx| {
 +            let thread_id = panel.create_thread_with_options(
 +                CreateThreadOptions {
 +                    title: title.clone().map(Into::into),
-+                    agent: Some(agent),
++                    agent: Some(agent.clone()),
 +                    ..Default::default()
 +                },
 +                AgentThreadSource::AgentPanel,
 +                window,
 +                cx,
 +            );
-+            let conversation = panel
-+                .conversation_views()
-+                .into_iter()
-+                .find(|conversation| conversation.read(cx).thread_id == thread_id);
-+            (thread_id, conversation)
-+        })
++            // Creation retains a background view. Select that same view before
++            // returning, so retries never reopen it over a later desktop choice.
++            let conversation = panel.retained_threads().get(&thread_id)?.clone();
++            panel.load_agent_thread(
++                agent,
++                thread_id,
++                None,
++                None,
++                false,
++                AgentThreadSource::AgentPanel,
++                window,
++                cx,
++            );
++            cx.notify();
++            Some(conversation)
++        })?;
++        workspace.update(cx, |workspace, cx| {
++            workspace.reveal_panel::<AgentPanel>(window, cx);
++        });
++        Some(conversation)
 +    });
-+    let Some((_thread_id, Some(conversation))) = created else {
++    let Some(Some(conversation)) = created else {
 +        return error(&request.request_id, "INSTANCE_UNAVAILABLE");
 +    };
 +
@@ -3062,16 +3476,9 @@ index 0000000000..9c55ddc0ec
 +    else {
 +        return error(&request.request_id, "THREAD_NOT_EXPOSED");
 +    };
-+    let renamed = thread.update(cx, |thread, cx| {
-+        if !thread.can_set_title(cx) {
-+            return false;
-+        }
-+        thread.set_title(title.into(), cx).detach();
-+        true
++    thread.update(cx, |thread, cx| {
++        thread.set_title(title.into(), cx).detach_and_log_err(cx);
 +    });
-+    if !renamed {
-+        return error(&request.request_id, "UNSUPPORTED_CAPABILITY");
-+    }
 +    success(
 +        &request.request_id,
 +        json!({"thread_id": thread_id, "title": title, "outcome": "requested"}),
@@ -3269,8 +3676,8 @@ index 0000000000..9c55ddc0ec
 +                    AuthorizationKind::ActionChoice => "action_choice",
 +                },
 +                "permission_options": permission_options_value(options),
-+                "can_approve_once": details_available && options.allow_once_option_id().is_some(),
-+                "can_deny_once": options.deny_once_option_id().is_some(),
++                "can_approve_once": details_available && options.first_option_of_kind(acp::PermissionOptionKind::AllowOnce).is_some(),
++                "can_deny_once": options.first_option_of_kind(acp::PermissionOptionKind::RejectOnce).is_some(),
 +            });
 +            if let Some(subagent_id) = subagent_id {
 +                approval["subagent_id"] = json!(subagent_id);
@@ -4489,6 +4896,8 @@ index 0000000000..9c55ddc0ec
 +                .join("\n");
 +            json!({
 +                "index": index,
++                "queue_entry_id": entry.id.as_usize(),
++                "native_request_id": entry.remote_request_id.as_deref(),
 +                "preview": preview.chars().take(500).collect::<String>(),
 +                "steer": entry.steer,
 +            })
@@ -4570,13 +4979,35 @@ index 0000000000..9c55ddc0ec
 +}
 +
 +fn clear_queue(request: &ProbeRequest, state: &ProbeState, cx: &mut App) -> Value {
++    if !matches_instance(request, state) {
++        return error(&request.request_id, "INSTANCE_UNAVAILABLE");
++    }
 +    let Some(thread_id) = request.params.get("thread_id").and_then(Value::as_str) else {
 +        return error(&request.request_id, "INVALID_REQUEST");
 +    };
 +    let Some((_, view)) = exposed_thread_view(thread_id, state, cx) else {
 +        return error(&request.request_id, "THREAD_NOT_EXPOSED");
 +    };
-+    let count = view.read(cx).message_queue.len();
++    let queue = &view.read(cx).message_queue;
++    let count = queue.len();
++    if let Some(expected) = request.params.get("expected_queue_entry_ids") {
++        let current = queue
++            .iter()
++            .map(|entry| entry.id.as_usize())
++            .collect::<Vec<_>>();
++        if *expected != json!(current) {
++            return error(&request.request_id, "REQUEST_CONFLICT");
++        }
++    }
++    for entry in queue.iter() {
++        if let Some(id) = &entry.remote_request_id
++            && let Some(record) = state.submissions.borrow_mut().get_mut(id)
++            && record.thread_id == thread_id
++            && record.queue_entry_id == Some(entry.id.as_usize())
++        {
++            record.outcome = "removed";
++        }
++    }
 +    view.update(cx, |view, cx| {
 +        view.message_queue.clear();
 +        view.sync_queue_flag_to_native_thread(cx);
@@ -5499,7 +5930,7 @@ index 0000000000..9c55ddc0ec
 +    let Some(text) = request.params.get("text").and_then(Value::as_str) else {
 +        return error(&request.request_id, "INVALID_REQUEST");
 +    };
-+    if text.trim().is_empty() || text.len() > 3000 {
++    if text.len() > 3000 {
 +        return error(&request.request_id, "INVALID_REQUEST");
 +    }
 +    if request.params.get("instance_id").and_then(Value::as_str) != Some(state.instance_id.as_str())
@@ -5666,10 +6097,18 @@ index 0000000000..9c55ddc0ec
 +        return error(&request.request_id, "INSTANCE_UNAVAILABLE");
 +    }
 +
-+    let mut content = vec![acp::ContentBlock::Text(acp::TextContent::new(text))];
-+    match attachment_content(request, state, cx) {
-+        Ok(attachments) => content.extend(attachments),
++    let mut content = match attachment_content(request, state, cx) {
++        Ok(attachments) => attachments,
 +        Err(code) => return error(&request.request_id, code),
++    };
++    if !text.trim().is_empty() {
++        content.insert(0, acp::ContentBlock::Text(acp::TextContent::new(text)));
++    } else if content.is_empty()
++        || !content
++            .iter()
++            .all(|block| matches!(block, acp::ContentBlock::Image(image) if !image.data.is_empty()))
++    {
++        return error(&request.request_id, "INVALID_REQUEST");
 +    }
 +    if let Some(command) = selected_command
 +        .filter(|command| command.get("category").and_then(Value::as_str) == Some("skill"))
@@ -6869,30 +7308,40 @@ index 0000000000..9c55ddc0ec
 +    json!({"version": 1, "request_id": request_id, "error": {"code": code}})
 +}
 diff --git a/crates/debugger_ui/src/debugger_panel.rs b/crates/debugger_ui/src/debugger_panel.rs
-index 0d12d0f2ea..3683a58d08 100644
+index cdad7d0a49..812645ae16 100644
 --- a/crates/debugger_ui/src/debugger_panel.rs
 +++ b/crates/debugger_ui/src/debugger_panel.rs
-@@ -141,4 +141,3 @@ impl DebugPanel {
-
+@@ -139,8 +139,7 @@ impl DebugPanel {
+         });
+     }
+ 
 -    #[cfg(test)]
 -    pub(crate) fn sessions(&self) -> impl Iterator<Item = Entity<DebugSession>> {
 +    pub fn sessions(&self) -> impl Iterator<Item = Entity<DebugSession>> {
          self.sessions_with_children.keys().cloned()
+     }
+ 
 diff --git a/crates/debugger_ui/src/debugger_ui.rs b/crates/debugger_ui/src/debugger_ui.rs
 index 35096898de..5a28e274b5 100644
 --- a/crates/debugger_ui/src/debugger_ui.rs
 +++ b/crates/debugger_ui/src/debugger_ui.rs
-@@ -22,3 +22,3 @@ mod new_process_modal;
+@@ -20,7 +20,7 @@ pub mod debugger_panel;
+ mod dropdown_menus;
+ mod new_process_modal;
  mod persistence;
 -pub(crate) mod session;
 +pub mod session;
-
+ 
+ #[cfg(any(test, feature = "test-support"))]
+ pub mod tests;
 diff --git a/crates/project/src/task_inventory.rs b/crates/project/src/task_inventory.rs
 index 1dff2482ad..141c16c42f 100644
 --- a/crates/project/src/task_inventory.rs
 +++ b/crates/project/src/task_inventory.rs
-@@ -323,2 +323,27 @@ impl Inventory {
-
+@@ -321,6 +321,31 @@ impl Inventory {
+         })
+     }
+ 
 +    pub fn configured_tasks_for_worktree(
 +        &self,
 +        worktree: WorktreeId,
@@ -6919,19 +7368,27 @@ index 1dff2482ad..141c16c42f 100644
 +    }
 +
      pub fn scenario_scheduled(
+         &mut self,
+         scenario: DebugScenario,
 diff --git a/crates/settings/src/vscode_import.rs b/crates/settings/src/vscode_import.rs
-index 60dece06bd..b1b37a68f7 100644
+index 04757dd398..f96a42c17c 100644
 --- a/crates/settings/src/vscode_import.rs
 +++ b/crates/settings/src/vscode_import.rs
-@@ -249,2 +249,3 @@ impl VsCodeSettings {
+@@ -248,6 +248,7 @@ impl VsCodeSettings {
+             modeline_lines: None,
+             feature_flags: None,
              instrumentation: None,
 +            zedlink: None,
          }
+     }
+ 
 diff --git a/crates/settings_content/src/settings_content.rs b/crates/settings_content/src/settings_content.rs
-index 8e587dcd35..6d978d8c3a 100644
+index 68e607f7af..c5f2c71c08 100644
 --- a/crates/settings_content/src/settings_content.rs
 +++ b/crates/settings_content/src/settings_content.rs
-@@ -338,2 +338,195 @@ pub struct SettingsContent {
+@@ -504,6 +504,199 @@ pub struct SettingsContent {
+     /// Settings for developer-oriented instrumentation tools (profilers,
+     /// tracers, etc.) that can be toggled at runtime.
      pub instrumentation: Option<InstrumentationSettingsContent>,
 +
 +    /// Configuration for the local ZedLink bridge used to expose explicitly
@@ -7127,26 +7584,36 @@ index 8e587dcd35..6d978d8c3a 100644
 +    #[strum(serialize = "Custom Private HTTPS")]
 +    Custom,
  }
-@@ -415,3 +608,3 @@ fallible_options::flattened_deserialize!(SettingsContent {
+ 
+ /// Configuration for developer-oriented instrumentation tools that collect
+@@ -581,7 +774,7 @@ fallible_options::flattened_deserialize!(SettingsContent {
+         journal, log, line_indicator_format, language_models, copilot, outline_panel, project_panel,
+         node, proxy, reduce_motion, server_url, credentials_url, session, telemetry, terminal,
          title_bar, vim_mode, calls, which_key, vim, modeline_lines, feature_flags,
 -        instrumentation,
 +        instrumentation, zedlink,
      },
+     // A malformed permission policy must not be dropped in favor of default allowances.
+     defaults: { experimental },
 diff --git a/crates/settings_ui/Cargo.toml b/crates/settings_ui/Cargo.toml
 index 62865a2a2a..3d3c1bbb26 100644
 --- a/crates/settings_ui/Cargo.toml
 +++ b/crates/settings_ui/Cargo.toml
-@@ -64,3 +64,5 @@ settings.workspace = true
+@@ -62,7 +62,9 @@ serde.workspace = true
+ serde_json.workspace = true
+ settings.workspace = true
  shell_command_parser.workspace = true
 +smol.workspace = true
  strum.workspace = true
 +task.workspace = true
  telemetry.workspace = true
+ theme.workspace = true
+ theme_settings.workspace = true
 diff --git a/crates/settings_ui/src/page_data.rs b/crates/settings_ui/src/page_data.rs
-index 82bdbbec38..054aace16c 100644
+index f5af877fca..01555971ec 100644
 --- a/crates/settings_ui/src/page_data.rs
 +++ b/crates/settings_ui/src/page_data.rs
-@@ -1,11 +1,20 @@
+@@ -1,13 +1,22 @@
 -use gpui::{Action as _, App};
 +use gpui::{
 +    Action as _, AnyElement, App, Context, PromptButton, PromptLevel, ReadGlobal, ScrollHandle,
@@ -7170,8 +7637,12 @@ index 82bdbbec38..054aace16c 100644
 +    prelude::*,
 +};
 +use util::ResultExt as _;
-
-@@ -25,2 +34,88 @@ const DEFAULT_STRING: String = String::new();
+ 
+ use crate::{
+     ActionLink, DynamicItem, PROJECT, SettingField, SettingItem, SettingsFieldMetadata,
+@@ -23,6 +32,92 @@ const DEFAULT_STRING: String = String::new();
+ /// A default empty string reference. Useful in `pick` functions for cases either in dynamic item fields, or when dealing with `settings::Maybe`
+ /// to avoid the "NO DEFAULT" case.
  const DEFAULT_EMPTY_STRING: Option<&String> = Some(&DEFAULT_STRING);
 +const TAILSCALE_DNS_ADMIN_URL: &str = "https://login.tailscale.com/admin/dns";
 +
@@ -7259,13 +7730,19 @@ index 82bdbbec38..054aace16c 100644
 +        Err(poisoned) => poisoned.into_inner(),
 +    }
 +}
-
-@@ -79,2 +174,3 @@ pub(crate) fn settings_data(cx: &App) -> Vec<SettingsPage> {
+ 
+ const DEFAULT_AUDIO_OUTPUT: AudioOutputDeviceName = AudioOutputDeviceName(None);
+ const DEFAULT_EMPTY_AUDIO_OUTPUT: Option<&AudioOutputDeviceName> = Some(&DEFAULT_AUDIO_OUTPUT);
+@@ -77,11 +172,1906 @@ pub(crate) fn settings_data(cx: &App) -> Vec<SettingsPage> {
+         version_control_page(),
+         collaboration_page(),
          ai_page(cx),
 +        zedlink_page(),
          network_page(),
-@@ -84,2 +180,1896 @@ pub(crate) fn settings_data(cx: &App) -> Vec<SettingsPage> {
-
+         developer_page(cx),
+     ]
+ }
+ 
 +fn run_zedlink_in_terminal(
 +    action: &'static str,
 +    label: &'static str,
@@ -9161,25 +9638,37 @@ index 82bdbbec38..054aace16c 100644
 +}
 +
  fn developer_page(cx: &App) -> SettingsPage {
+     use feature_flags::FeatureFlagAppExt as _;
+ 
 diff --git a/crates/settings_ui/src/settings_ui.rs b/crates/settings_ui/src/settings_ui.rs
-index b59b03276e..9a61c20306 100644
+index 86aab95045..7197a7db2f 100644
 --- a/crates/settings_ui/src/settings_ui.rs
 +++ b/crates/settings_ui/src/settings_ui.rs
-@@ -642,2 +642,3 @@ fn init_renderers(cx: &mut App) {
+@@ -640,6 +640,7 @@ fn init_renderers(cx: &mut App) {
+         .add_basic_renderer::<settings::NotifyWhenAgentWaiting>(render_dropdown)
+         .add_basic_renderer::<settings::PlaySoundWhenAgentDone>(render_dropdown)
          .add_basic_renderer::<settings::ThinkingBlockDisplay>(render_dropdown)
 +        .add_basic_renderer::<settings::ZedLinkConnectionProvider>(render_dropdown)
          .add_basic_renderer::<settings::ImageFileSizeUnit>(render_dropdown)
+         .add_basic_renderer::<settings::StatusStyle>(render_dropdown)
+         .add_basic_renderer::<settings::GitPanelClickBehavior>(render_dropdown)
 diff --git a/crates/terminal/src/alacritty.rs b/crates/terminal/src/alacritty.rs
-index 5f47be765c..c3cc7645fb 100644
+index 56803d65ca..21ae5d0846 100644
 --- a/crates/terminal/src/alacritty.rs
 +++ b/crates/terminal/src/alacritty.rs
-@@ -20,3 +20,3 @@ use alacritty_terminal::{
+@@ -18,7 +18,7 @@ use alacritty_terminal::{
+     sync::FairMutex,
+     term::{
          Config, Osc52, RenderableCursor, SEMANTIC_ESCAPE_CHARS, Term, TermMode,
 -        cell::{Cell as AlacCell, Flags, Hyperlink as AlacHyperlink},
 +        cell::{Cell as AlacCell, Flags, Hyperlink as AlacHyperlink, LineLength},
          search::{Match, RegexIter, RegexSearch},
-@@ -987,2 +987,69 @@ pub(super) fn make_content(term: &Term<ZedListener>, last_content: &Content) ->
-
+     },
+     tty,
+@@ -979,6 +979,73 @@ pub(super) fn make_content(term: &Term<ZedListener>, last_content: &Content) ->
+     }
+ }
+ 
 +pub(super) fn styled_content(term: &Term<ZedListener>, max_bytes: usize) -> Vec<(String, Cell)> {
 +    let grid = term.grid();
 +    let mut rows = Vec::new();
@@ -9248,15 +9737,21 @@ index 5f47be765c..c3cc7645fb 100644
 +}
 +
  pub(super) fn content_text(term: &Term<ZedListener>) -> String {
+     let start = AlacPoint::new(term.topmost_line(), Column(0));
+     let end = AlacPoint::new(term.bottommost_line(), term.last_column());
 diff --git a/crates/terminal/src/terminal.rs b/crates/terminal/src/terminal.rs
-index a2c7c3f840..e0e06fd7f9 100644
+index 9d62f87249..d508480e52 100644
 --- a/crates/terminal/src/terminal.rs
 +++ b/crates/terminal/src/terminal.rs
-@@ -2512,2 +2512,7 @@ impl Terminal {
-
+@@ -2520,6 +2520,11 @@ impl Terminal {
+         f(renderable_cells(&term))
+     }
+ 
 +    pub fn get_styled_content(&self, max_bytes: usize) -> Vec<(String, Cell)> {
 +        let term = self.term.lock_unfair();
 +        crate::alacritty::styled_content(&term, max_bytes)
 +    }
 +
      pub fn get_content(&self) -> String {
+         let term = self.term.lock_unfair();
+         content_text(&term)

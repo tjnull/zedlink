@@ -187,6 +187,11 @@ def main():
                 return result.get('thread_id')
             thread_id = until(create)
             identity = {**base, 'thread_id': thread_id}
+            renamed_title = 'Renamed disposable agent smoke'
+            assert rpc(socket_path, 'thread.rename', {**identity, 'title': renamed_title})['outcome'] == 'requested'
+            until(lambda: any(row['thread_id'] == thread_id and row['title'] == renamed_title
+                              for row in rpc(socket_path, 'thread.list', base)['threads']))
+            print('PASS: native thread rename through Zed 1.33 title API')
             # Change a model and level without sending any prompts, then restore the loopback model.
             initial = rpc(socket_path, 'thread.settings', identity)
             assert initial['model']['id'] == 'zedlink-fixture' and not initial['selectors']
@@ -293,6 +298,7 @@ def main():
                 assert not sentinel.exists(), 'Tool executed before approval'
                 approval = approvals[0]
                 assert approval['authorization_kind'] == 'permission_grant'
+                assert approval['can_approve_once'] and approval['can_deny_once']
                 assert approval['permission_options']['decisions']
                 rpc(socket_path, 'approval.respond', {**identity, 'approval_id': approval['approval_id'],
                     'turn_id': approval['turn_id'], 'decision': decision})

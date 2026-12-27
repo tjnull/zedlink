@@ -2,7 +2,7 @@
 set -euo pipefail
 
 project_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-pinned_zed_revision="d62d34e7670e83f6972ce583a54530bab66e8d9e"
+pinned_zed_revision="3b41dc26161f439597e42a189131869c46775d8c"
 
 actual_revision="$(git -C "$project_root/zed-source" rev-parse HEAD)"
 if [[ "$actual_revision" != "$pinned_zed_revision" ]] &&
@@ -18,10 +18,20 @@ if [[ -z "$zed_toolchain" ]] || ! rustup run "$zed_toolchain" rustc --version >/
   exit 1
 fi
 
+if [[ -z "${LK_CUSTOM_WEBRTC:-}" ]]; then
+  webrtc_cache="${XDG_CACHE_HOME:-$HOME/.cache}/zedlink-webrtc/linux-x64-release"
+  if [[ -f "$webrtc_cache/webrtc.ninja" && -d "$webrtc_cache/include" && -d "$webrtc_cache/lib" ]]; then
+    export LK_CUSTOM_WEBRTC="$webrtc_cache"
+  else
+    printf 'Missing existing WebRTC SDK. Set LK_CUSTOM_WEBRTC to a disk-backed SDK outside the project; no SDK was downloaded.\n' >&2
+    exit 1
+  fi
+fi
+
 RUSTUP_TOOLCHAIN="$zed_toolchain" cargo fmt --manifest-path "$project_root/zed-source/Cargo.toml" \
   --package acp_thread --package agent --package agent_ui --package settings \
   --package settings_content --package settings_ui -- --check
-CARGO_INCREMENTAL=0 RUSTUP_TOOLCHAIN="$zed_toolchain" cargo check --manifest-path "$project_root/zed-source/Cargo.toml" \
+CARGO_BUILD_JOBS=1 CARGO_INCREMENTAL=0 RUSTUP_TOOLCHAIN="$zed_toolchain" cargo check --manifest-path "$project_root/zed-source/Cargo.toml" \
   -p agent_ui -p settings_ui --offline
 git -C "$project_root/zed-source" apply --reverse --check \
   "$project_root/patches/zed-native-agent-remote-control.patch"

@@ -2,20 +2,21 @@
 
 [← Wiki home](README.md)
 
-This guide installs the Linux host components: patched Zed **1.31.0** (upstream `d62d34e7670e83f6972ce583a54530bab66e8d9e`), the local gateway, and Zed tasks. Pairing comes later.
+This guide installs the Linux host components: patched Zed **1.33.0** (upstream `3b41dc26161f439597e42a189131869c46775d8c`), the local gateway, and Zed tasks. Pairing comes later.
 
 ## Requirements
 
 - A Linux workstation supported by Zed.
-- Git, Python 3, Cargo, and the already installed Rust **1.100.0** toolchain pinned by Zed 1.31.0. Setup checks for this toolchain and does not download it automatically.
-- The [Zed Linux build dependencies](https://github.com/zed-industries/zed/blob/d62d34e7670e83f6972ce583a54530bab66e8d9e/docs/src/development/linux.md).
+- Git, Python 3, Cargo, and the already installed Rust **1.100.0** toolchain pinned by Zed 1.33.0. Setup checks for this toolchain and does not download it automatically.
+- The [Zed Linux build dependencies](https://github.com/zed-industries/zed/blob/3b41dc26161f439597e42a189131869c46775d8c/docs/src/development/linux.md).
+- An existing WebRTC SDK outside the checkout. Set `LK_CUSTOM_WEBRTC` to its directory, or use the existing `~/.cache/zedlink-webrtc/linux-x64-release` cache. Build/check scripts stop if neither is available instead of bootstrapping an SDK inside the project.
 - A model already working in desktop Zed.
 - A private route that can carry trusted HTTPS. Tailscale with MagicDNS is the recommended first setup.
 - Enough disk space for a Zed source checkout and build artifacts.
 
 The first Zed build can take a while. ZedLink does not download model weights or copy model credentials.
 
-Zed 1.31.0 was compiled locally on Linux with Rust 1.100.0. Real-Zed fixtures passed native streaming, duplicate-send protection, replay, cancellation, tool denial/approval, and paired localhost HTTPS/ACP checks. Physical-phone and actual configured-model tests have not been repeated for this version.
+Zed 1.31.0 was compiled locally on Linux with Rust 1.100.0. Real-Zed fixtures passed native streaming, duplicate-send protection, replay, cancellation, tool denial/approval, and paired localhost HTTPS/ACP checks. The source and integration patch now target 1.33.0. Compilation and runtime validation for 1.33.0 are pending; the 1.31.0 results do not validate the updated release. See `docs/VALIDATION_REPORT.md`.
 
 ## 1. Clone the repository
 

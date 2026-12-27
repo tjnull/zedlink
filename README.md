@@ -26,7 +26,7 @@ Continue a desktop Zed Agent conversation from a browser or phone. Expose a thre
 Both films use the gateway and native Zed thread with a scripted local model. The mobile film uses Chromium’s touch-enabled phone viewport. [Recording details](assets/recordings/README.md)
 
 > [!IMPORTANT]
-> ZedLink requires a patched Zed build. The Linux installer builds Zed 1.31.0 from pinned upstream source and applies the integration patch. The browser client is the most complete path today. [Host installation](wiki/Installation.md)
+> ZedLink requires a patched Zed build. The Linux installer targets Zed 1.33.0 from pinned upstream source and applies the integration patch. The browser client is the most complete path today. [Host installation](wiki/Installation.md)
 
 ## Choose your client
 
@@ -125,7 +125,7 @@ python3 tools/test_gateway_transport.py
 python3 tools/check_public_release.py
 ```
 
-Start with [CONTRIBUTING.md](CONTRIBUTING.md), [development and testing](wiki/Development.md), and the [Zed upstream proposal](wiki/Zed-Upstream-Proposal.md). The bridge is based on pinned upstream revision `d62d34e7670e83f6972ce583a54530bab66e8d9e` (Zed 1.31.0); see the proposal for the extension API gaps and core contribution path.
+Start with [CONTRIBUTING.md](CONTRIBUTING.md), [development and testing](wiki/Development.md), and the [Zed upstream proposal](wiki/Zed-Upstream-Proposal.md). The bridge is based on pinned upstream revision `3b41dc26161f439597e42a189131869c46775d8c` (Zed 1.33.0); see the proposal for the extension API gaps and core contribution path.
 
 ## Credits
 

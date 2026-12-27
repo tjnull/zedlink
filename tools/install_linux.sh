@@ -4,7 +4,7 @@ set -euo pipefail
 project_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 source_root="$project_root/zed-source"
 patch="$project_root/patches/zed-native-agent-remote-control.patch"
-pinned_revision="d62d34e7670e83f6972ce583a54530bab66e8d9e"
+pinned_revision="3b41dc26161f439597e42a189131869c46775d8c"
 zed_upstream="https://github.com/zed-industries/zed.git"
 
 if [[ ! -d "$source_root/.git" ]]; then
@@ -44,6 +44,9 @@ if [[ -z "${LK_CUSTOM_WEBRTC:-}" ]]; then
   webrtc_cache="${XDG_CACHE_HOME:-$HOME/.cache}/zedlink-webrtc/linux-x64-release"
   if [[ -f "$webrtc_cache/webrtc.ninja" && -d "$webrtc_cache/include" && -d "$webrtc_cache/lib" ]]; then
     export LK_CUSTOM_WEBRTC="$webrtc_cache"
+  else
+    printf 'Missing existing WebRTC SDK. Set LK_CUSTOM_WEBRTC to a disk-backed SDK outside the project; no SDK was downloaded.\n' >&2
+    exit 1
   fi
 fi
 
