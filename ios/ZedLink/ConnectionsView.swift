@@ -32,21 +32,25 @@ struct ConnectionsView: View {
     @State private var checks: [ConnectionCheck] = []
     @State private var checkedThreads: [String] = []
     @Binding var draft: ConnectionDraft
-    private var currentProfile: ConnectionProfile? { session.profile ?? profiles.preferredProfile }
+    private var currentProfile: ConnectionProfile? { session.demoPreview ? nil : (session.profile ?? profiles.preferredProfile) }
     private var currentIsLive: Bool { session.state == .live && session.profile?.id == currentProfile?.id }
 
     var body: some View {
         NavigationStack {
             List {
                 Section("Saved connections") {
-                    if profiles.profiles.isEmpty {
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text("No connections").font(.headline)
-                            Text("Use Pair a device on your workstation, then scan its QR or paste its pairing link here.")
-                                .font(.subheadline).foregroundStyle(ZLTheme.muted)
+                    if session.demoPreview || profiles.profiles.isEmpty {
+                        HStack(spacing: 14) {
+                            ZLGlyph(symbol: "link", size: 42)
+                            VStack(alignment: .leading, spacing: 5) {
+                                Text(session.demoPreview ? "Demo preview" : "No connections").font(.headline)
+                                Text(session.demoPreview ? "Pairing is disabled in the preview." :
+                                    "Choose Pair a device on your desktop, then scan the QR code or paste the link here.")
+                                    .font(.subheadline).foregroundStyle(ZLTheme.muted)
+                            }
                         }.padding(.vertical, 8)
                     }
-                    ForEach(profiles.profiles) { profile in
+                    ForEach(session.demoPreview ? [] : profiles.profiles) { profile in
                         HStack(spacing: 8) {
                             Button {
                                 profiles.markUsed(profile)
@@ -55,6 +59,7 @@ struct ConnectionsView: View {
                                 }
                             } label: {
                                 HStack(spacing: 10) {
+                                    ZLGlyph(symbol: "desktopcomputer")
                                     VStack(alignment: .leading, spacing: 4) {
                                         Text(profile.name).font(.headline).foregroundStyle(ZLTheme.ink)
                                         Text(profile.endpoint).font(.caption.monospaced()).foregroundStyle(ZLTheme.muted)
@@ -75,26 +80,18 @@ struct ConnectionsView: View {
                             .accessibilityLabel("Details for \(profile.name)")
                         }
                     }
-                    Button("Add connection") { showingAdd = true }
+                    Button("Add connection", systemImage: "plus") { showingAdd = true }
                         .frame(minHeight: 44).accessibilityIdentifier("add-connection")
                 }
                 if let profile = currentProfile {
                     Section("Current connection") {
-                        HStack(alignment: .top) {
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text(profile.name).font(.headline)
-                                Text(profile.route.rawValue).font(.subheadline).foregroundStyle(ZLTheme.muted)
-                            }
-                            Spacer()
-                            if session.profile?.id == profile.id { ConnectionStatusView(state: session.state) }
-                            else { Text("Saved").font(.caption).foregroundStyle(ZLTheme.muted) }
-                        }
-                        VStack(alignment: .leading, spacing: 5) {
-                            Text("Private HTTPS address").font(.footnote).foregroundStyle(ZLTheme.muted)
+                        DisclosureGroup {
                             Text(profile.endpoint).font(.footnote.monospaced()).textSelection(.enabled)
                                 .fixedSize(horizontal: false, vertical: true)
+                            Text(profile.route.guidance).font(.footnote).foregroundStyle(ZLTheme.muted)
+                        } label: {
+                            LabeledContent(profile.name, value: profile.route.rawValue)
                         }
-                        Text(profile.route.guidance).font(.footnote).foregroundStyle(ZLTheme.muted)
                         if session.profile?.id == profile.id, !session.issue.isEmpty {
                             Label {
                                 VStack(alignment: .leading, spacing: 4) {
@@ -121,10 +118,12 @@ struct ConnectionsView: View {
                         .accessibilityIdentifier("check-connection")
                     }
 
-                    Section("Connection path") {
-                        pathRow("Phone to gateway", checkID: "https", liveDetail: "Connected earlier; check again for current reachability", pendingDetail: "Run checks to verify the HTTPS route")
-                        pathRow("Paired device", checkID: "device", liveDetail: "Authorized when this session connected", pendingDetail: "Run checks to verify this device's credential")
-                        pathRow("Desktop Zed", checkID: "zed", liveDetail: "Selected workspace responded when this session connected", pendingDetail: "Run checks to verify the selected Zed workspace")
+                    Section {
+                        DisclosureGroup("Connection path") {
+                            pathRow("Phone to gateway", checkID: "https", liveDetail: "Connected earlier; check again for current reachability", pendingDetail: "Run checks to verify the HTTPS route")
+                            pathRow("Paired device", checkID: "device", liveDetail: "Authorized when this session connected", pendingDetail: "Run checks to verify this device's credential")
+                            pathRow("Desktop Zed", checkID: "zed", liveDetail: "Selected workspace responded when this session connected", pendingDetail: "Run checks to verify the selected Zed workspace")
+                        }
                     }
 
                     if checkedProfileID == profile.id, !checks.isEmpty {
@@ -139,33 +138,35 @@ struct ConnectionsView: View {
                         } header: { Text("Latest checks") }
                     }
 
-                    Section("Remote control sessions") {
-                        if checkedProfileID == profile.id,
-                           checks.first(where: { $0.id == "sessions" })?.passed == true {
-                            Text(checkedThreads.isEmpty
-                                 ? "No sessions exposed at the last check. Use /remote-control in a desktop Agent thread."
-                                 : "\(checkedThreads.count) exposed session\(checkedThreads.count == 1 ? "" : "s") at the last check.")
-                                .font(.footnote).foregroundStyle(ZLTheme.muted)
-                            ForEach(checkedThreads.indices, id: \.self) { index in
-                                Label(checkedThreads[index], systemImage: "bubble.left.and.bubble.right")
-                                    .font(.subheadline).lineLimit(2)
+                    Section {
+                        DisclosureGroup("Remote control sessions") {
+                            if checkedProfileID == profile.id,
+                               checks.first(where: { $0.id == "sessions" })?.passed == true {
+                                Text(checkedThreads.isEmpty
+                                     ? "No sessions exposed at the last check. Use /remote-control in a desktop Agent thread."
+                                     : "\(checkedThreads.count) exposed session\(checkedThreads.count == 1 ? "" : "s") at the last check.")
+                                    .font(.footnote).foregroundStyle(ZLTheme.muted)
+                                ForEach(checkedThreads.indices, id: \.self) { index in
+                                    Label(checkedThreads[index], systemImage: "bubble.left.and.bubble.right")
+                                        .font(.subheadline).lineLimit(2)
+                                }
+                            } else if currentIsLive {
+                                Text(session.threads.isEmpty
+                                     ? "Zed is connected. No sessions are exposed. In a desktop Agent thread, use /remote-control to share it."
+                                     : "\(session.threads.count) exposed session\(session.threads.count == 1 ? "" : "s") from the selected workspace.")
+                                    .font(.footnote).foregroundStyle(ZLTheme.muted)
+                                ForEach(session.threads) { thread in
+                                    Label(thread.title, systemImage: "bubble.left.and.bubble.right")
+                                        .font(.subheadline).lineLimit(2)
+                                }
+                            } else {
+                                Text("Connect to Zed to see which Agent sessions are enabled for remote control.")
+                                    .font(.footnote).foregroundStyle(ZLTheme.muted)
                             }
-                        } else if currentIsLive {
-                            Text(session.threads.isEmpty
-                                 ? "Zed is connected. No sessions are exposed. In a desktop Agent thread, use /remote-control to share it."
-                                 : "\(session.threads.count) exposed session\(session.threads.count == 1 ? "" : "s") from the selected workspace.")
-                                .font(.footnote).foregroundStyle(ZLTheme.muted)
-                            ForEach(session.threads) { thread in
-                                Label(thread.title, systemImage: "bubble.left.and.bubble.right")
-                                    .font(.subheadline).lineLimit(2)
-                            }
-                        } else {
-                            Text("Connect to Zed to see which Agent sessions are enabled for remote control.")
-                                .font(.footnote).foregroundStyle(ZLTheme.muted)
                         }
                     }
                 }
-                if let profile = session.profile {
+                if !session.demoPreview, let profile = session.profile {
                     Section("Workspaces · \(profile.name)") {
                         if session.targets.isEmpty { Text("Connect to load workspaces.").font(.caption).foregroundStyle(ZLTheme.muted) }
                         ForEach(session.targets) { target in
@@ -183,8 +184,8 @@ struct ConnectionsView: View {
                         }
                     }
                 }
-            }.listStyle(.insetGrouped).scrollContentBackground(.hidden).background(ZLTheme.background)
-                .navigationTitle("Connections").navigationBarTitleDisplayMode(.inline)
+            }.zlGroupedList()
+                .navigationTitle("Connections").navigationBarTitleDisplayMode(.large)
                 .sheet(isPresented: $showingAdd) { AddConnectionView(draft: $draft) }
                 .onChange(of: currentProfile) { _, _ in resetChecks() }
                 .onChange(of: session.targetID) { _, _ in resetChecks() }
@@ -402,7 +403,9 @@ private struct ConnectionDetailView: View {
             } message: {
                 if let profile {
                     let linked = profiles.profiles.contains { $0.id != profile.id && $0.gatewayID.caseInsensitiveCompare(profile.gatewayID) == .orderedSame }
-                    Text(linked ? "Only this saved address is removed. Other addresses retain their shared gateway credential. Remote access is not revoked." : "This removes the saved address and its local credential. Pair again to reconnect. Remote access is not revoked; revoke the device separately on the workstation.")
+                    Text(linked
+                         ? "This deletes this address, its drafts and delivery records. Other addresses keep the shared credential. Remote access stays enabled."
+                         : "This deletes the address, drafts, delivery records, local history and credential. To revoke remote access, remove the device on the workstation.")
                 }
             }
     }
@@ -457,10 +460,12 @@ struct AddConnectionView: View {
                         }
                     }
                 }
-                if !draft.editing { Section("Quick setup") {
-                    Button("Scan workstation QR") { Task { await scanPairingLink() } }
+                if session.demoPreview {
+                    Text("Demo preview · Network checks and pairing disabled").font(.footnote).foregroundStyle(ZLTheme.warning)
+                } else if !draft.editing { Section("Quick setup") {
+                    Button("Scan workstation QR", systemImage: "qrcode.viewfinder") { Task { await scanPairingLink() } }
                         .disabled(!DataScannerViewController.isSupported || busy).accessibilityIdentifier("scan-pairing-qr")
-                    Button("Use pairing link from clipboard") {
+                    Button("Use pairing link from clipboard", systemImage: "doc.on.clipboard") {
                         if let link = UIPasteboard.general.string { applyPairingLink(link) }
                         else { issue = "Copy the desktop pairing link first." }
                     }.disabled(busy)
@@ -484,7 +489,7 @@ struct AddConnectionView: View {
                         .disabled(busy)
                         .accessibilityIdentifier("gateway-endpoint")
                     Button("Test HTTPS endpoint") { Task { await testEndpoint() } }
-                        .disabled(busy).accessibilityIdentifier("test-connection")
+                        .disabled(busy || session.demoPreview).accessibilityIdentifier("test-connection")
                     
                     DisclosureGroup("Gateway identity", isExpanded: $showingIdentity) {
                         if !observedID.isEmpty {
@@ -501,7 +506,7 @@ struct AddConnectionView: View {
                 Section(draft.editing ? "Save connection" : "Pair this iPhone") {
                     if savedGateway != nil {
                         Button(draft.editing ? "Save changes and connect" : "Save another address") { Task { await saveExistingRoute() } }
-                            .disabled(busy || observedID.isEmpty || observedID.caseInsensitiveCompare(expectedID) != .orderedSame)
+                            .disabled(session.demoPreview || busy || observedID.isEmpty || observedID.caseInsensitiveCompare(expectedID) != .orderedSame)
                             .accessibilityIdentifier("save-existing-route")
                         Text("This gateway is already paired. Save this address as another connection and reuse its protected Keychain credential.")
                             .font(.footnote).foregroundStyle(.secondary)
@@ -520,7 +525,7 @@ struct AddConnectionView: View {
                     Text(pairingNextStep)
                         .font(.footnote).foregroundStyle(ZLTheme.muted)
                     Button("Pair and save") { Task { await pair() } }
-                        .disabled(busy || observedID.isEmpty || observedID.caseInsensitiveCompare(candidate.gatewayID) != .orderedSame || code.isEmpty)
+                        .disabled(session.demoPreview || busy || observedID.isEmpty || observedID.caseInsensitiveCompare(candidate.gatewayID) != .orderedSame || code.isEmpty)
                         .buttonStyle(ZLPrimaryButtonStyle())
                         .accessibilityIdentifier("pair-and-save")
                     }

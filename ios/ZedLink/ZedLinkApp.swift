@@ -63,7 +63,8 @@ import SwiftUI
             }
             .task {
                 #if DEBUG
-                if ProcessInfo.processInfo.arguments.contains("--zedlink-demo") ||
+                if Bundle.main.object(forInfoDictionaryKey: "ZedLinkSessionPreview") as? Bool == true ||
+                    ProcessInfo.processInfo.arguments.contains("--zedlink-demo") ||
                     ProcessInfo.processInfo.arguments.contains("--zedlink-model-demo") ||
                     ProcessInfo.processInfo.arguments.contains("--zedlink-image-demo") {
                     session.loadDemoPreview()
@@ -90,6 +91,7 @@ import SwiftUI
                     Task {
                         await ApprovalNotifications.shared.refreshStatus()
                         await session.refresh()
+                        if session.state == .live { await session.syncAPNs() }
                     }
                 } else if phase != .active {
                     Task { await session.persistConversation() }

@@ -305,7 +305,16 @@ private struct InlineSelectableMarkdownText: UIViewRepresentable {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
-    final class Coordinator {
+    @Environment(\.openURL) private var openURL
+    final class Coordinator: NSObject, UITextViewDelegate {
+        var openLink: OpenURLAction?
+        func textView(_ textView: UITextView, shouldInteractWith URL: URL,
+                      in characterRange: NSRange, interaction: UITextItemInteraction) -> Bool {
+            guard LocalPage.accepts(URL), let openLink else { return true }
+            if interaction == .invokeDefaultAction { openLink(URL) }
+            return false
+        }
+
         var value: String?
         var style: SelectableMarkdownStyle?
         var markdown: Bool?
@@ -335,6 +344,8 @@ private struct InlineSelectableMarkdownText: UIViewRepresentable {
 
     func makeUIView(context: Context) -> UITextView {
         let view = UITextView()
+        context.coordinator.openLink = openURL
+        view.delegate = context.coordinator
         view.isEditable = false
         view.isSelectable = true
         view.isScrollEnabled = false
@@ -350,6 +361,7 @@ private struct InlineSelectableMarkdownText: UIViewRepresentable {
     }
 
     func updateUIView(_ view: UITextView, context: Context) {
+        context.coordinator.openLink = openURL
         guard !context.coordinator.matches(self, traits: view.traitCollection) else { return }
         let parsed = markdown ? MarkdownDocument.cachedInline(value) : AttributedString(value)
         let styled = Self.styled(parsed, style: style, traits: view.traitCollection)

@@ -1,21 +1,75 @@
 import SwiftUI
 import UIKit
+import ImageIO
+
+struct DraftPhoto: Identifiable {
+    let id = UUID()
+    let image: UIImage
+    let scope: [String]
+    var replacing: UUID? = nil
+
+    static func decode(_ data: Data) -> UIImage? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: 1600,
+            kCGImageSourceShouldCacheImmediately: true
+        ]
+        guard let pixels = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { return nil }
+        return UIImage(cgImage: pixels)
+    }
+}
+
+struct DraftThumbnail: View {
+    let attachment: PromptAttachment
+    let edit: (UIImage) -> Void
+    let remove: () -> Void
+    @State private var preview: UIImage?
+
+    var body: some View {
+        HStack(spacing: 0) {
+            Button {
+                if let preview { edit(preview) }
+            } label: {
+                if let preview {
+                    Image(uiImage: preview).resizable().scaledToFill()
+                        .frame(width: 60, height: 56).clipped()
+                        .overlay(alignment: .bottomTrailing) {
+                            Image(systemName: "pencil").font(.caption.bold()).foregroundStyle(.white)
+                                .padding(4).background(.black.opacity(0.65), in: Circle()).padding(3)
+                        }
+                } else {
+                    Image(systemName: "photo").frame(width: 60, height: 56)
+                }
+            }
+            .accessibilityLabel("Edit attached image")
+            .accessibilityIdentifier("edit-attachment")
+            Button(action: remove) { Image(systemName: "xmark").frame(width: 44, height: 48) }
+                .accessibilityLabel("Remove attached image").accessibilityIdentifier("remove-attachment")
+        }
+        .buttonStyle(.plain).background(ZLTheme.raised, in: RoundedRectangle(cornerRadius: 12))
+        .clipShape(RoundedRectangle(cornerRadius: 12))
+        .task(id: attachment.id) { preview = UIImage(data: attachment.data) }
+    }
+}
 
 struct ImageAnnotationView: View {
     let image: UIImage
     let cancel: () -> Void
-    let attach: (Data) -> Void
+    let attach: (Data) -> String?
+    @State private var problem: String?
     @State private var strokes: [[CGPoint]] = []
     @State private var active: [CGPoint] = []
 
     var body: some View {
         NavigationStack {
             VStack(spacing: 12) {
-                Text("Draw to mark an area, or attach the image as it is.")
+                Label("Draw on the photo to highlight details.", systemImage: "pencil.tip")
                     .font(.caption).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading)
                 GeometryReader { geometry in
                     ZStack {
-                        Image(uiImage: image).resizable().aspectRatio(contentMode: .fill)
+                        Image(uiImage: image).resizable().scaledToFit()
                         Canvas { context, size in
                             for points in strokes + [active] where points.count > 1 {
                                 var path = Path()
@@ -38,24 +92,31 @@ struct ImageAnnotationView: View {
                     .clipped()
                 }
                 .aspectRatio(image.size.width / max(image.size.height, 1), contentMode: .fit)
+                if let problem {
+                    Label(problem, systemImage: "exclamationmark.circle").font(.footnote).foregroundStyle(ZLTheme.warning)
+                }
                 HStack {
                     Button("Undo") { if !strokes.isEmpty { strokes.removeLast() } }.disabled(strokes.isEmpty)
                     Button("Clear") { strokes = []; active = [] }.disabled(strokes.isEmpty && active.isEmpty)
                     Spacer()
                     Button("Attach") {
-                        guard let data = annotatedJPEG() else { return }
-                        attach(data)
-                    }.buttonStyle(ZLPrimaryButtonStyle())
+                        guard let data = annotatedJPEG() else {
+                            problem = "Couldn’t prepare this photo. Try a smaller image."
+                            return
+                        }
+                        problem = attach(data)
+                    }.buttonStyle(ZLPrimaryButtonStyle()).accessibilityIdentifier("attach-photo")
                 }
             }
-            .padding()
-            .navigationTitle("Review image")
+            .padding().background(ZLTheme.background)
+            .navigationTitle("Review photo")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Cancel", action: cancel) } }
         }
     }
 
     private func annotatedJPEG() -> Data? {
+        if strokes.isEmpty { return promptJPEG(image) }
         let size = image.size
         guard size.width > 0, size.height > 0 else { return nil }
         let scale = min(1, 1600 / max(size.width, size.height))

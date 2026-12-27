@@ -33,6 +33,16 @@ enum GatewayFailure: LocalizedError {
             case "INSTANCE_UNAVAILABLE": "Desktop Zed is unavailable."
             case "STALE_SETTINGS": "The choices changed in Zed. Check the updated list before choosing again."
             case "AGENT_SETTINGS_FAILED": "The agent couldn’t confirm the change. Check the current selection in Zed."
+            case "PREVIEW_IN_USE": "This page is already in use by a different device or session."
+            case "STALE_PREVIEW", "PREVIEW_UNCONFIRMED": "Refresh the preview to check the page before trying again."
+            case "PAGE_NOT_SHARED": "Share this exact page on the desktop with tools/share_localhost.py for this project, then retry."
+            case "INVALID_PREVIEW_URL": "Choose a local HTTP or HTTPS page without credentials."
+            case "PREVIEW_ACCESS_DENIED": "Check that this conversation is still shared and project access is enabled in Zed."
+            case "RENDER_BUSY": "Another preview is loading. Try again in a moment."
+            case "APNS_NOT_CONFIGURED": "Set up Apple Push on the gateway first."
+            case "NOTIFICATIONS_DISABLED", "SUBSCRIPTION_EXPIRED": "Register this iPhone again, then retry the push test."
+            case "TEST_PENDING": "A test is already scheduled. Lock the phone to check delivery."
+            case "PUSH_FAILED": "Apple Push failed. Check the gateway key, signed app bundle ID, APNs environment and network."
             case "THREAD_BUSY": "Wait for the current turn or settings change to finish."
             case "RESYNC_REQUIRED": "Event history changed; refreshing the native snapshot."
             default: code
@@ -88,7 +98,7 @@ struct GatewayClient {
         request.httpMethod = method ?? (payload == nil ? "GET" : "POST")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         if let payload {
-            request.httpBody = try JSONSerialization.data(withJSONObject: payload)
+            request.httpBody = try JSONSerialization.data(withJSONObject: payload, options: .withoutEscapingSlashes)
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         }
         if authorized {
@@ -174,12 +184,24 @@ struct GatewayClient {
         return result
     }
 
-    func apnsStatus() async throws -> (supported: Bool, enabled: Bool) {
+    func stopActivity() async throws {
+        try await verifyIdentity()
+        _ = try await call("/v1/notifications/activity", authorized: true, method: "DELETE")
+    }
+
+    func followActivity(token: String, scope: [String: String], turn: Int) async throws {
+        try await verifyIdentity()
+        let response = try await call("/v1/notifications/activity",
+            payload: ["token": token, "turn": turn, "scope": scope], authorized: true)
+        guard response["enabled"] as? Bool == true else { throw GatewayFailure.native("TURN_UNAVAILABLE") }
+    }
+
+    func apnsStatus() async throws -> (supported: Bool, enabled: Bool, topic: String?, test: String?) {
         try await verifyIdentity()
         let result = try await call("/v1/notifications/apns", authorized: true)
         guard let supported = result["supported"] as? Bool,
               let enabled = result["enabled"] as? Bool else { throw GatewayFailure.invalidResponse }
-        return (supported, enabled)
+        return (supported, enabled, result["topic"] as? String, result["last_test"] as? String)
     }
 
     func registerAPNs(token: String, environment: String) async throws {
@@ -194,10 +216,12 @@ struct GatewayClient {
         guard result["enabled"] as? Bool == false else { throw GatewayFailure.invalidResponse }
     }
 
-    func testAPNs() async throws {
+    func testAPNs() async throws -> Bool {
         try await verifyIdentity()
-        let result = try await call("/v1/notifications/apns/test", payload: [:], authorized: true)
+        let result = try await call("/v1/notifications/apns/test", payload: ["delay_seconds": 10], authorized: true)
+        if result["scheduled"] as? Bool == true { return true }
         guard result["delivered"] as? Bool == true else { throw GatewayFailure.invalidResponse }
+        return false // Older gateways run the test immediately.
     }
 
     func eventStream(threadID: String, afterSequence: Int) throws -> AsyncThrowingStream<[String: Any], Error> {

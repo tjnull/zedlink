@@ -4,6 +4,97 @@ import SwiftUI
 @testable import ZedLink
 
 final class SessionActivityTests: XCTestCase {
+    @MainActor func testProjectOrderIsLocalToGatewayAndAvailability() throws {
+        let name = "ProjectOrder-" + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        let library = SessionLibrary(defaults: defaults)
+        let projects = ["a","b","c","d"].map { ZedTarget(id: $0, label: $0, available: $0 != "d") }
+        library.visited("a", gateway: "one")
+        library.visited("c", gateway: "one")
+        library.toggleFavorite("d", gateway: "one")
+        library.toggleFavorite("b", gateway: "one")
+        let restored = SessionLibrary(defaults: defaults)
+        XCTAssertEqual(restored.ranked(projects, gateway: "one").map(\.id), ["b","c","a","d"])
+        XCTAssertEqual(restored.ranked(projects, gateway: "two").map(\.id), ["a","b","c","d"])
+        restored.toggleFavorite("b", gateway: "one")
+        XCTAssertEqual(restored.ranked(projects, gateway: "one").first?.id, "c")
+    }
+
+    func testErrorShortcutsUseToolStatusAndWidgetStatesDecode() throws {
+        let meta = NativeEntryMeta.page([["kind": "tool", "status": "failed"],
+                                         ["kind": "tool", "status": "canceled"],
+                                         ["kind": "user", "status": "failed"]], count: 3)
+        XCTAssertEqual(meta.map { $0?.toolFailed == true }, [true, false, false])
+        let value = try JSONDecoder().decode(AgentActivityAttributes.ContentState.self, from: Data(#"{"phase":"approval"}"#.utf8))
+        XCTAssertEqual(value.title, "Approval needed")
+    }
+
+    func testCurrentOnlyShowsDesktopSelectionOrWorkInProgress() throws {
+        let rows = NativeThread.parse([
+            ["thread_id": "retained", "status": "Idle", "desktop_selected": false, "had_error": true],
+            ["thread_id": "selected", "status": "Idle", "desktop_selected": true],
+            ["thread_id": "older-bridge", "status": "Idle"],
+            ["thread_id": "busy", "status": "Generating"],
+            ["thread_id": "approval", "approval_count": 1],
+            ["thread_id": "input", "input_count": 1]
+        ])
+        func visible(_ filter: SessionFilter, live: Bool = true, archived: Bool = false) -> [String] {
+            rows.filter {
+                filter.includes($0, live: live, archived: archived, pinned: true, updated: true, saved: true)
+            }.map(\.id)
+        }
+        XCTAssertEqual(visible(.current), ["selected", "busy", "approval", "input"])
+        XCTAssertEqual(visible(.running), ["busy"])
+        XCTAssertEqual(visible(.shared).count, 6)
+        XCTAssertTrue(visible(.current, archived: true).isEmpty)
+        XCTAssertEqual(visible(.running, archived: true), ["busy"])
+        XCTAssertEqual(visible(.archived, archived: true).count, 6)
+        XCTAssertTrue(visible(.saved, live: false, archived: true).isEmpty)
+        XCTAssertTrue(visible(.current, live: false).isEmpty)
+        XCTAssertTrue(visible(.shared, live: false).isEmpty)
+        XCTAssertEqual(visible(.saved, live: false).count, 6)
+    }
+
+    func testAdaptiveConversationUsesAvailableWidthAndKeepsRoomForMessages() throws {
+        XCTAssertNil(ConversationLayout.sidebarWidth(available: 430, compactHeight: false, accessibilityText: false))
+        XCTAssertNil(ConversationLayout.sidebarWidth(available: 890, compactHeight: true, accessibilityText: false))
+        XCTAssertNil(ConversationLayout.sidebarWidth(available: 890, compactHeight: false, accessibilityText: true))
+        for width in [CGFloat(740), 840, 890, 1024] {
+            let sidebar = try XCTUnwrap(ConversationLayout.sidebarWidth(available: width, compactHeight: false, accessibilityText: false))
+            XCTAssertGreaterThanOrEqual(sidebar, 296)
+            XCTAssertGreaterThan(width - sidebar, 440)
+        }
+    }
+
+    @MainActor func testLocalDeletionClearsDraftAndLibraryForOnlyThisWorkspace() async throws {
+        let name = "deletion-" + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        let library = SessionLibrary(defaults: defaults)
+        let session = SessionManager()
+        session.loadDemoPreview()
+        await session.select("demo-docs")
+        session.contextPaths.insert("README.md")
+        let key = SessionLibrary.key(profile: "demo", target: "demo-workspace", thread: "demo-docs")
+        let other = SessionLibrary.key(profile: "demo", target: "other", thread: "demo-docs")
+        library.toggle(key); library.toggleArchive(key); library.opened(key)
+        library.toggle(other); library.opened(other)
+        XCTAssertFalse(session.deleteLocalSession(key: other, target: "demo-workspace", thread: "demo-docs", library: library))
+        XCTAssertTrue(session.deleteLocalSession(key: key, target: "demo-workspace", thread: "demo-docs", library: library))
+        XCTAssertNil(session.selectedThreadID)
+        XCTAssertFalse(session.hasDraftFiles("demo-docs"))
+        XCTAssertTrue(session.threads.contains { $0.id == "demo-docs" })
+        let restored = SessionLibrary(defaults: defaults)
+        XCTAssertEqual(restored.removed, [key])
+        XCTAssertEqual(restored.pins, [other])
+        XCTAssertEqual(restored.recent, [other])
+        XCTAssertNil(restored.openedAt[key])
+        XCTAssertTrue(restored.archived.isEmpty)
+        restored.restore(key)
+        XCTAssertTrue(SessionLibrary(defaults: defaults).removed.isEmpty)
+    }
+
     func testPartialOverviewOnlyRetainsMatchingLifetime() {
         let row = NativeThread(id: "same", title: "Saved", status: "Idle", currentTurnID: nil)
         let old = ZedTarget(id: "one", label: "Project", available: true, instanceID: "i", epoch: "e", sessions: [row])
@@ -203,6 +294,60 @@ final class NativeContentTests: XCTestCase {
         XCTAssertEqual(saved.endpoint, alternate.endpoint)
     }
 
+    @MainActor
+    func testRemovingProfileOnlyForgetsItsDraftsAndLastSharedSelection() throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let profile = ConnectionProfile(name: "Local", route: .local, endpoint: "https://demo.invalid", gatewayID: "DEMO")
+        let local = ["zedlink.draft.\(profile.id).a.t", "zedlink.pending.\(profile.id).a", "zedlink.target.\(profile.id)"]
+        let shared = "zedlink.selected.demo.a"
+        let other = "zedlink.draft.\(UUID()).a.t"
+        for key in local + [shared, other] { defaults.set("fixture", forKey: key) }
+        ProfileStore.forgetSessionData(profile, lastRoute: false, defaults: defaults)
+        for key in local { XCTAssertNil(defaults.object(forKey: key)) }
+        XCTAssertNotNil(defaults.object(forKey: shared))
+        ProfileStore.forgetSessionData(profile, lastRoute: true, defaults: defaults)
+        XCTAssertNil(defaults.object(forKey: shared))
+        XCTAssertNotNil(defaults.object(forKey: other))
+    }
+
+    func testQueueRowsUseStableHandlesAndKeepLegacyEntriesReadOnly() throws {
+        let entry = try XCTUnwrap(NativeQueueEntry(["index": 2, "queue_entry_id": 7, "preview": " ",
+                                                    "original_request_id": "request", "steer": true]))
+        XCTAssertEqual(entry.id, 7)
+        XCTAssertEqual(entry.originalRequestID, "request")
+        XCTAssertEqual(entry.preview, "Attachment")
+        XCTAssertTrue(entry.steer)
+        let legacy = try XCTUnwrap(NativeQueueEntry(["index": 0, "preview": "Earlier editor"]))
+        XCTAssertNil(legacy.queueEntryID)
+        XCTAssertNil(legacy.originalRequestID)
+    }
+
+    func testOnlyMatchingNativeEvidenceResolvesUncertainDelivery() {
+        let pending = PendingSend(id: "request", instanceID: "instance", epoch: "epoch", threadID: "a", text: "hello")
+        var status: [String: Any] = ["known": true, "thread_id": "a", "native_request_id": "device:request",
+                                     "outcome": "unknown", "entry_index": 4]
+        XCTAssertNil(pending.confirmedDelivery(status))
+        status["submission_accepted"] = true
+        XCTAssertNotNil(pending.confirmedDelivery(status))
+        status["thread_id"] = "b"
+        XCTAssertNil(pending.confirmedDelivery(status))
+        status["thread_id"] = "a"
+        status["native_request_id"] = "device:different"
+        XCTAssertNil(pending.confirmedDelivery(status))
+        status["native_request_id"] = "device:request"
+        status["submission_accepted"] = false
+        status["outcome"] = "queued"
+        XCTAssertNil(pending.confirmedDelivery(status))
+        status["queue_entry_id"] = 0
+        XCTAssertNotNil(pending.confirmedDelivery(status))
+        status["outcome"] = "removed"
+        XCTAssertNotNil(pending.confirmedDelivery(status))
+        status["known"] = false
+        XCTAssertNil(pending.confirmedDelivery(status))
+    }
+
     func testAssistantSeparatesPublishedReasoningFromAnswer() {
         let entry = NativeEntryPresentation("""
         ## Assistant
@@ -279,11 +424,89 @@ final class MobileReviewTests: XCTestCase {
         let image = renderer.image { context in
             UIColor.blue.setFill(); context.fill(CGRect(x: 0, y: 0, width: 2400, height: 1200))
         }
-        let data = try XCTUnwrap(promptJPEG(image))
+        let original = try XCTUnwrap(image.pngData())
+        XCTAssertNil(DraftPhoto.decode(Data([1, 2, 3])))
+        let preview = try XCTUnwrap(DraftPhoto.decode(original))
+        XCTAssertEqual(preview.size.width, 1600)
+        XCTAssertEqual(preview.size.height, 800)
+        let data = try XCTUnwrap(promptJPEG(preview))
         XCTAssertLessThanOrEqual(data.count, 1024 * 1024)
         let decoded = try XCTUnwrap(UIImage(data: data))
         XCTAssertLessThanOrEqual(max(decoded.size.width, decoded.size.height), 1600)
         XCTAssertEqual(Array(data.prefix(2)), [0xff, 0xd8])
+    }
+
+    #if DEBUG
+    @MainActor
+    func testDraftPhotosStayWithTheOriginalConversation() async throws {
+        let session = SessionManager()
+        session.loadDemoPreview()
+        await session.select("demo-docs")
+        let scope = session.operationScope
+        let image = UIGraphicsImageRenderer(size: CGSize(width: 16, height: 16)).image { _ in }
+        let data = try XCTUnwrap(promptJPEG(image))
+        XCTAssertNil(session.attachImage(data, replacing: nil, scope: scope))
+        let first = try XCTUnwrap(session.attachments.first)
+        XCTAssertNil(session.attachImage(data, replacing: first.id, scope: scope))
+        XCTAssertEqual(session.attachments.count, 1)
+        XCTAssertNotNil(session.attachImage(data, replacing: first.id, scope: scope))
+        XCTAssertFalse(session.needsCaption)
+        XCTAssertFalse(session.canSend)
+        let edited = session.attachments
+        session.contextPaths.insert("README.md")
+        await session.select("demo-nav")
+        XCTAssertNotNil(session.attachImage(data, replacing: nil, scope: scope))
+        XCTAssertTrue(session.hasDraftFiles("demo-docs"))
+        XCTAssertFalse(session.hasDraftFiles("demo-nav"))
+        let other = ZedTarget(id: "demo-api", label: "Other", available: true, instanceID: "demo-notes", epoch: "demo-epoch")
+        XCTAssertFalse(session.hasDraftFiles("demo-docs", in: other))
+        let retired = ZedTarget(id: "demo-workspace", label: "Original", available: true, instanceID: "demo-notes", epoch: "old")
+        XCTAssertFalse(session.hasDraftFiles("demo-docs", in: retired))
+        XCTAssertTrue(session.attachments.isEmpty)
+        XCTAssertTrue(session.contextPaths.isEmpty)
+        await session.select("demo-docs")
+        XCTAssertEqual(session.attachments, edited)
+        XCTAssertEqual(session.contextPaths, ["README.md"])
+        session.loadDemoPreview()
+        await session.select("demo-docs")
+        XCTAssertTrue(session.attachments.isEmpty)
+        XCTAssertTrue(session.contextPaths.isEmpty)
+    }
+    #endif
+
+    func testPromptLengthUsesTheBytesThatReachDesktopZed() {
+        let limit = String(repeating: "é", count: 1500)
+        XCTAssertEqual(PendingSend.promptBytes(" " + limit + "\n"), PendingSend.maximumPromptBytes)
+        XCTAssertEqual(PendingSend.promptBytes(limit + "🙂"), PendingSend.maximumPromptBytes + 4)
+    }
+
+    func testAttachmentPreflightChecksBridgeModelAndEncodedSize() {
+        let image = PromptAttachment(name: "sample.jpg", mimeType: "image/jpeg", data: Data(repeating: 255, count: 800_000))
+        var request = PendingSend(id: "request", instanceID: "instance", epoch: "epoch", threadID: "thread",
+                                  text: "", attachments: [image])
+        XCTAssertNil(request.attachmentIssue(imageOnly: true, supportsImages: true))
+        XCTAssertNotNil(request.attachmentIssue(imageOnly: false, supportsImages: true))
+        XCTAssertNotNil(request.attachmentIssue(imageOnly: true, supportsImages: false))
+        request.contextPaths = ["sample.txt"]
+        XCTAssertNotNil(request.attachmentIssue(imageOnly: true, supportsImages: true))
+        request.text = "What is in this photo?"
+        XCTAssertNil(request.attachmentIssue(imageOnly: false, supportsImages: nil))
+        request.attachments.append(image)
+        XCTAssertNotNil(request.attachmentIssue(imageOnly: true, supportsImages: true))
+        request.attachments = [image]
+        request.text = String(repeating: "é", count: 1501)
+        XCTAssertNotNil(request.attachmentIssue(imageOnly: true, supportsImages: true))
+    }
+
+    func testPageLinksUseOnlyLiteralWebLoopbackAddresses() throws {
+        let text = "[Demo](http://localhost:5173/app) localhost:5173/app and https://127.0.0.1:8443/ or http://[::1]:8080/."
+        let pages = LocalPage.links(in: text)
+        XCTAssertEqual(pages.map(\.absoluteString), ["http://localhost:5173/app", "https://127.0.0.1:8443/", "http://[::1]:8080/"])
+        XCTAssertTrue(LocalPage.links(in: "localhost http://localhost.example/ https://user@localhost:8080/ http://localhost:99999 file://localhost/a").isEmpty)
+        let first = try XCTUnwrap(pages.first)
+        let source = RemoteImage(scope: ["fixture"], location: .page(first))
+        XCTAssertEqual(source.method, "page.preview")
+        XCTAssertEqual(source.params["url"] as? String, first.absoluteString)
     }
 
     func testTextOnlySubmissionDoesNotRequestAttachmentCapability() {

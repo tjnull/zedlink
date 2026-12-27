@@ -6,7 +6,7 @@ on:
       runner:
         description: Standard macOS runner
         type: choice
-        default: macos-15-intel
+        default: macos-15
         options:
           - macos-15-intel
           - macos-15
@@ -20,6 +20,8 @@ jobs:
     timeout-minutes: 24
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Generate iOS project
         run: |
           xcodegen_archive="$RUNNER_TEMP/xcodegen.zip"
@@ -31,6 +33,7 @@ jobs:
             "$xcodegen_archive" | shasum -a 256 -c
           unzip -q "$xcodegen_archive" -d "$RUNNER_TEMP"
           xcodebuild -version
+          xcrun simctl list runtimes
           cd ios
           "$RUNNER_TEMP/xcodegen/bin/xcodegen" generate
       - name: Boot isolated simulator
@@ -42,11 +45,17 @@ jobs:
           xcrun simctl status_bar "$device_id" override --time '9:41' --dataNetwork wifi --wifiMode active --wifiBars 3 --batteryState charged --batteryLevel 100
       - name: Compile and test iOS
         run: |
-          xcodebuild -project ios/ZedLink.xcodeproj -scheme ZedLink \
+          xcodebuild -quiet -project ios/ZedLink.xcodeproj -scheme ZedLink \
             -configuration Debug -destination "platform=iOS Simulator,id=$ZEDLINK_PREVIEW_DEVICE" \
             -derivedDataPath /tmp/zedlink-preview-derived -resultBundlePath /tmp/zedlink-preview-tests.xcresult \
             -parallel-testing-enabled NO -only-testing:ZedLinkTests \
+            -only-testing:ZedLinkUITests/OnboardingUITests \
             -only-testing:ZedLinkUITests/SessionsPreviewUITests CODE_SIGNING_ALLOWED=NO test
+      - name: Verify embedded Live Activity
+        run: |
+          app=/tmp/zedlink-preview-derived/Build/Products/Debug-iphonesimulator/ZedLink.app
+          test "$(plutil -extract NSSupportsLiveActivities raw "$app/Info.plist")" = true
+          test "$(plutil -extract NSExtension.NSExtensionPointIdentifier raw "$app/PlugIns/ZedLinkActivity.appex/Info.plist")" = com.apple.widgetkit-extension
       - name: Export UI test screenshots
         if: always()
         run: |
@@ -61,4 +70,4 @@ jobs:
           path: |
             /tmp/zedlink-preview-attachments
             /tmp/zedlink-preview-tests.xcresult
-          retention-days: 7
+          retention-days: 2

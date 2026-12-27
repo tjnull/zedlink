@@ -124,10 +124,24 @@ actor CredentialVault {
         let stillUsesCredential = profiles.contains {
             $0.gatewayID.caseInsensitiveCompare(profile.gatewayID) == .orderedSame
         }
+        Self.forgetSessionData(profile, lastRoute: !stillUsesCredential)
         if !stillUsesCredential {
             await CredentialVault.shared.delete(profile)
             await ConversationCache.shared.remove(gatewayID: profile.gatewayID)
             ComposerLibrary.shared.forgetGateway(profile.gatewayID)
+        }
+    }
+
+    static func forgetSessionData(_ profile: ConnectionProfile, lastRoute: Bool,
+                                  defaults: UserDefaults = .standard) {
+        let id = profile.id.uuidString
+        defaults.removeObject(forKey: "zedlink.target.\(id)")
+        let selection = "zedlink.selected.\(profile.gatewayID.lowercased())."
+        for key in defaults.dictionaryRepresentation().keys {
+            if key.hasPrefix("zedlink.draft.\(id).") || key.hasPrefix("zedlink.pending.\(id).") ||
+                (lastRoute && key.hasPrefix(selection)) {
+                defaults.removeObject(forKey: key)
+            }
         }
     }
 

@@ -126,6 +126,7 @@ struct NativeThread: Identifiable, Equatable {
     var lastSequence: Int? = nil
     var lastActivity: Date? = nil
     var runningObservedMS: Int? = nil
+    var desktopSelected = false
 
     static func parse(_ rows: [[String: Any]]) -> [NativeThread] {
         return rows.compactMap { row -> NativeThread? in
@@ -140,6 +141,7 @@ struct NativeThread: Identifiable, Equatable {
             thread.approvalCount = row["approval_count"] as? Int
             thread.inputCount = row["input_count"] as? Int
             thread.lastSequence = row["last_sequence"] as? Int
+            thread.desktopSelected = row["desktop_selected"] as? Bool == true
             thread.runningObservedMS = row["running_observed_ms"] as? Int
             if let ms = row["last_activity_ms"] as? Double { thread.lastActivity = Date(timeIntervalSince1970: ms / 1000) }
             thread.retrying = row["retry_status"] is [String: Any] || row["retrying"] as? Bool == true
@@ -222,6 +224,7 @@ struct NativeEntryMeta: Equatable {
     let elicitationID: String?
 
     var imageIDs: [String] = []
+    var toolFailed = false
 
     static func page(_ raw: Any?, count: Int) -> [NativeEntryMeta?] {
         guard let rows = raw as? [[String: Any]], rows.count == count else {
@@ -231,15 +234,30 @@ struct NativeEntryMeta: Equatable {
             NativeEntryMeta(kind: row["kind"] as? String ?? "other",
                             callID: row["call_id"] as? String,
                             elicitationID: row["elicitation_id"] as? String,
-                            imageIDs: (row["image_ids"] as? [String] ?? []).filter { UInt64($0) != nil })
+                            imageIDs: (row["image_ids"] as? [String] ?? []).filter { UInt64($0) != nil },
+                            toolFailed: row["kind"] as? String == "tool" && row["status"] as? String == "failed")
         }
     }
 }
 
 struct NativeQueueEntry: Identifiable, Equatable {
     let id: Int
+    let queueEntryID: Int?
+    let originalRequestID: String?
     let preview: String
     let steer: Bool
+
+    init?(_ row: [String: Any]) {
+        guard let index = row["index"] as? Int, index >= 0 else { return nil }
+        queueEntryID = (row["queue_entry_id"] as? Int).flatMap { $0 >= 0 ? $0 : nil }
+        id = queueEntryID ?? index
+        originalRequestID = (row["original_request_id"] as? String).flatMap {
+            !$0.isEmpty && $0.utf8.count <= 80 ? $0 : nil
+        }
+        let text = (row["preview"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        preview = text.isEmpty ? "Attachment" : text
+        steer = row["steer"] as? Bool ?? false
+    }
 }
 
 struct NativeEditReview: Equatable {
@@ -475,6 +493,44 @@ struct PendingSend: Codable {
     var text: String?
     var contextPaths: [String] = []
     var attachments: [PromptAttachment] = []
+
+    func confirmedDelivery(_ status: [String: Any]) -> String? {
+        guard status["known"] as? Bool == true, status["thread_id"] as? String == threadID,
+              let nativeID = status["native_request_id"] as? String, nativeID.hasSuffix(":" + id),
+              let outcome = status["outcome"] as? String else { return nil }
+        switch outcome {
+        case "removed": return "Removed from the desktop queue."
+        case "local_completed": return "Desktop action completed."
+        case "desktop_review_required": return "Complete the feedback form in desktop Zed."
+        case "queued" where (status["queue_entry_id"] as? Int ?? -1) >= 0:
+            return "Desktop Zed recorded this follow-up."
+        default:
+            return status["submission_accepted"] as? Bool == true ? "Desktop Zed accepted your message." : nil
+        }
+    }
+
+    static let maximumPromptBytes = 3000
+    static func promptBytes(_ text: String) -> Int {
+        text.trimmingCharacters(in: .whitespacesAndNewlines).utf8.count
+    }
+
+    func attachmentIssue(imageOnly: Bool, supportsImages: Bool?) -> String? {
+        guard !attachments.isEmpty || !contextPaths.isEmpty else { return nil }
+        if !attachments.isEmpty && supportsImages == false {
+            return "Choose a model that supports images or remove the photos."
+        }
+        let prompt = (text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if prompt.isEmpty && (!imageOnly || !contextPaths.isEmpty || attachments.isEmpty) {
+            return "Add a message to send these attachments with this version of Zed."
+        }
+        if prompt.utf8.count > Self.maximumPromptBytes { return "Shorten your message to 3,000 UTF-8 bytes or less." }
+        // Leave room in the 2 MiB RPC for identifiers, the device prefix and framing.
+        guard let encoded = try? JSONSerialization.data(withJSONObject: submissionParams, options: .withoutEscapingSlashes),
+              encoded.count <= 2 * 1024 * 1024 - 4096 else {
+            return "These attachments are too large together. Remove a photo and send it separately."
+        }
+        return nil
+    }
 
     var submissionParams: [String: Any] {
         var params: [String: Any] = ["instance_id": instanceID, "epoch": epoch, "thread_id": threadID, "text": text ?? ""]

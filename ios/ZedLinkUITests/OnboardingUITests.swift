@@ -17,7 +17,9 @@ final class OnboardingUITests: XCTestCase {
         let app = XCUIApplication()
         app.launch()
 
-        let search = app.searchFields.firstMatch
+        XCTAssertTrue(app.buttons["session-search"].waitForExistence(timeout: 10))
+        app.buttons["session-search"].tap()
+        let search = app.textFields["session-query"]
         XCTAssertTrue(search.waitForExistence(timeout: 10))
         search.tap()
         search.typeText("agent")
@@ -45,6 +47,10 @@ final class OnboardingUITests: XCTestCase {
         XCTAssertTrue(app.buttons["Use pairing link from clipboard"].exists)
         XCTAssertTrue(app.textFields["gateway-endpoint"].waitForExistence(timeout: 5))
         XCTAssertTrue(app.buttons["test-connection"].exists)
+        let preview = XCTAttachment(screenshot: app.screenshot())
+        preview.name = "Pairing-fields"
+        preview.lifetime = .keepAlways
+        add(preview)
         app.buttons["Gateway identity"].tap()
         XCTAssertTrue(app.textFields["expected-gateway-id"].exists)
         for _ in 0..<4 {

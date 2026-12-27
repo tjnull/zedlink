@@ -6,12 +6,17 @@ options:
 settings:
   base:
     SWIFT_VERSION: "5.0"
+    MARKETING_VERSION: "1.0"
+    CURRENT_PROJECT_VERSION: "1"
 targets:
   ZedLink:
     type: application
     platform: iOS
     sources:
       - ZedLink
+    dependencies:
+      - target: ZedLinkActivity
+        embed: true
     scheme:
       testTargets:
         - ZedLinkTests
@@ -22,6 +27,7 @@ targets:
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         GENERATE_INFOPLIST_FILE: YES
         INFOPLIST_KEY_CFBundleDisplayName: ZedLink
+        INFOPLIST_FILE: ZedLink-Info.plist
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
         INFOPLIST_KEY_NSMicrophoneUsageDescription: Dictate a draft message or terminal input. Nothing is sent until you choose Send.
         INFOPLIST_KEY_NSSpeechRecognitionUsageDescription: Convert your voice into editable draft text using on-device recognition.
@@ -29,6 +35,8 @@ targets:
         INFOPLIST_KEY_NSPhotoLibraryAddUsageDescription: Save images you choose from ZedLink to Photos.
         INFOPLIST_KEY_NSCameraUsageDescription: Scan the ZedLink pairing QR shown on your workstation.
         INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
+        INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone: "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) ZEDLINK_APNS_$(APNS_ENVIRONMENT)"
         TARGETED_DEVICE_FAMILY: "1"
         CODE_SIGN_STYLE: Automatic
         CODE_SIGN_ENTITLEMENTS: ZedLink/ZedLink.entitlements
@@ -37,6 +45,20 @@ targets:
           APNS_ENVIRONMENT: development
         Release:
           APNS_ENVIRONMENT: production
+  ZedLinkActivity:
+    type: app-extension
+    platform: iOS
+    sources:
+      - ZedLinkActivity/ZedLinkActivity.swift
+      - ZedLink/AgentActivityAttributes.swift
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.zedlink.app.activity
+        INFOPLIST_FILE: ZedLinkActivity/Info.plist
+        SKIP_INSTALL: YES
+        APPLICATION_EXTENSION_API_ONLY: YES
+        TARGETED_DEVICE_FAMILY: "1"
+        CODE_SIGN_STYLE: Automatic
   ZedLinkUITests:
     type: bundle.ui-testing
     platform: iOS

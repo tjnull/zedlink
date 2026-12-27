@@ -36,33 +36,49 @@ final class ZedLinkAPNsDelegate: NSObject, UIApplicationDelegate {
     @Published private(set) var lastError = ""
     @Published private(set) var permitted = false
     @Published private(set) var blocked = false
-    @Published private(set) var nativePushStatus = "Checking gateway…"
+    @Published private(set) var nativePushStatus = "Connect to a gateway to check Apple Push."
+    @Published private(set) var backgroundReady = false
+    @Published private(set) var needsProvider = false
+    @Published private(set) var presentationIssue = ""
+    var summary: String {
+        guard enabled, permitted else { return status }
+        return backgroundReady ? "Apple Push registered" : "In-app updates only · Check background delivery"
+    }
     private(set) var remoteToken: String?
     var onRemoteToken: (() -> Void)?
     var enabled: Bool { UserDefaults.standard.bool(forKey: "zedlink.approvalNotifications") }
 
     func requestRemoteRegistration() {
         guard enabled, permitted else { return }
-        nativePushStatus = "Waiting for iPhone registration…"
+        setNativePushStatus("Waiting for iPhone registration…")
         UIApplication.shared.registerForRemoteNotifications()
     }
 
     func receivedRemoteToken(_ token: String) {
+        guard enabled, !token.isEmpty else { return }
         remoteToken = token
-        nativePushStatus = "Registering with gateway…"
+        setNativePushStatus("Registering with gateway…")
         onRemoteToken?()
     }
 
     func remoteRegistrationFailed(_ message: String) {
-        nativePushStatus = "iPhone push registration failed: \(message)"
+        remoteToken = nil
+        setNativePushStatus("iPhone push registration failed. Check the signed app’s Push Notifications capability. \(message)")
     }
 
-    func setNativePushStatus(_ message: String) { nativePushStatus = message }
+    func setNativePushStatus(_ message: String, ready: Bool = false, needsProvider: Bool = false) {
+        nativePushStatus = message
+        backgroundReady = ready
+        self.needsProvider = needsProvider
+    }
 
-    func receiveInbox(_ events: [AgentNotice], gateway: String, announce: Bool, silenced: Set<String>, unread: Int) {
+    func receiveInbox(_ events: [AgentNotice], gateway: String, announce: Bool, remotePush: Bool,
+                      silenced: Set<String>, unread: Int) {
         if enabled && permitted {
             UNUserNotificationCenter.current().setBadgeCount(unread) { _ in }
         }
+        // An inbox refresh can win the race with APNs. Leave the receipt for willPresent.
+        guard !remotePush else { return }
         for event in events.reversed() {
             guard turnReceipts.claimNotice(gateway: gateway, id: event.id),
                   announce, enabled, permitted, !silenced.contains(event.id) else { continue }
@@ -86,6 +102,15 @@ final class ZedLinkAPNsDelegate: NSObject, UIApplicationDelegate {
         let settings = await UNUserNotificationCenter.current().notificationSettings()
         permitted = [.authorized, .provisional, .ephemeral].contains(settings.authorizationStatus)
         blocked = settings.authorizationStatus == .denied
+        if settings.authorizationStatus == .provisional {
+            presentationIssue = "iOS delivers these alerts quietly. Enable immediate alerts in notification settings."
+        } else if permitted && settings.alertSetting != .enabled && settings.lockScreenSetting != .enabled {
+            presentationIssue = "Banners and Lock Screen alerts are off. Enable them in iPhone Settings."
+        } else if permitted && settings.lockScreenSetting != .enabled {
+            presentationIssue = "Lock Screen alerts are off in iPhone Settings."
+        } else {
+            presentationIssue = ""
+        }
         switch settings.authorizationStatus {
         case .denied: status = "Blocked in iPhone Settings"
         case .notDetermined: status = "Permission not requested"
@@ -150,7 +175,7 @@ final class ZedLinkAPNsDelegate: NSObject, UIApplicationDelegate {
         UserDefaults.standard.set(false, forKey: "zedlink.approvalNotifications")
         UIApplication.shared.unregisterForRemoteNotifications()
         remoteToken = nil
-        nativePushStatus = "Removal pending gateway reconnect…"
+        setNativePushStatus("Removal pending gateway reconnect…")
         status = blocked ? "Blocked in iPhone Settings" : "Local Agent alerts disabled"
         responses.clear()
         clear()
@@ -348,7 +373,17 @@ final class ZedLinkAPNsDelegate: NSObject, UIApplicationDelegate {
 
     nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification,
                                            withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
-        completionHandler([.banner, .list, .sound])
+        // Only one banner when the foreground inbox and APNs deliver the same event.
+        let data = notification.request.content.userInfo
+        if notification.request.trigger is UNPushNotificationTrigger,
+           let gateway = data["gateway"] as? String, let event = data["event"] as? String {
+            Task { @MainActor in
+                let announce = self.enabled && self.turnReceipts.claimNotice(gateway: gateway, id: event)
+                completionHandler(announce ? [.banner, .list, .sound] : [])
+            }
+        } else {
+            completionHandler([.banner, .list, .sound])
+        }
     }
 
     nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse,
