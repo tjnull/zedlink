@@ -54,6 +54,7 @@ jobs:
             -only-testing:ZedLinkUITests/SessionsPreviewUITests CODE_SIGNING_ALLOWED=NO test \
             | awk '/Test (Case|Suite)|Executed [0-9]+ tests|warning:|error:|TEST (SUCCEEDED|FAILED)/ {print; fflush()}'
       - name: Verify embedded Live Activity
+        if: ${{ !cancelled() }}
         run: |
           app=/tmp/zedlink-preview-derived/Build/Products/Debug-iphonesimulator/ZedLink.app
           test "$(plutil -extract NSSupportsLiveActivities raw "$app/Info.plist")" = true

@@ -32,21 +32,35 @@ struct DraftThumbnail: View {
             Button {
                 if let preview { edit(preview) }
             } label: {
-                if let preview {
-                    Image(uiImage: preview).resizable().scaledToFill()
-                        .frame(width: 60, height: 56).clipped()
-                        .overlay(alignment: .bottomTrailing) {
-                            Image(systemName: "pencil").font(.caption.bold()).foregroundStyle(.white)
-                                .padding(4).background(.black.opacity(0.65), in: Circle()).padding(3)
+                // A clipped aspect-fill image can still hit-test outside its frame.
+                Rectangle().fill(ZLTheme.raised).frame(width: 60, height: 56)
+                    .overlay {
+                        if let preview {
+                            Image(uiImage: preview).resizable().scaledToFill()
+                        } else {
+                            Image(systemName: "photo")
                         }
-                } else {
-                    Image(systemName: "photo").frame(width: 60, height: 56)
-                }
+                    }
+                    .clipped()
+                    .overlay(alignment: .bottomTrailing) {
+                        Image(systemName: "pencil").font(.caption.bold()).foregroundStyle(.white)
+                            .padding(4).background(.black.opacity(0.65), in: Circle()).padding(3)
+                    }
+                    .contentShape(Rectangle())
+                    .accessibilityElement(children: .ignore)
             }
             .accessibilityLabel("Edit attached image")
             .accessibilityIdentifier("edit-attachment")
-            Button(action: remove) { Image(systemName: "xmark").frame(width: 44, height: 48) }
-                .accessibilityLabel("Remove attached image").accessibilityIdentifier("remove-attachment")
+            Button(action: remove) {
+                Rectangle().fill(ZLTheme.raised).frame(width: 48, height: 56)
+                    .overlay {
+                        Image(systemName: "xmark.circle.fill").font(.title3)
+                            .symbolRenderingMode(.hierarchical)
+                    }
+                    .contentShape(Rectangle())
+                    .accessibilityElement(children: .ignore)
+            }
+            .accessibilityLabel("Remove attached image").accessibilityIdentifier("remove-attachment")
         }
         .buttonStyle(.plain).background(ZLTheme.raised, in: RoundedRectangle(cornerRadius: 12))
         .clipShape(RoundedRectangle(cornerRadius: 12))

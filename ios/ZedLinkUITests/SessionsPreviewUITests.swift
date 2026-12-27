@@ -196,9 +196,14 @@ final class SessionsPreviewUITests: XCTestCase {
         edit.tap()
         XCTAssertTrue(attach.waitForExistence(timeout: 5))
         attach.tap()
+        XCTAssertTrue(attach.waitForNonExistence(timeout: 10))
         XCTAssertTrue(edit.waitForExistence(timeout: 5))
         XCTAssertEqual(app.buttons.matching(identifier: "edit-attachment").count, 1)
-        app.buttons["remove-attachment"].tap()
+        let remove = app.buttons["remove-attachment"]
+        XCTAssertTrue(remove.isHittable)
+        XCTAssertGreaterThanOrEqual(remove.frame.width, 44)
+        XCTAssertLessThanOrEqual(edit.frame.maxX, remove.frame.minX + 1)
+        remove.tap()
         XCTAssertTrue(edit.waitForNonExistence(timeout: 5))
     }
 
