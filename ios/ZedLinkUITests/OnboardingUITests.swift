@@ -25,10 +25,12 @@ final class OnboardingUITests: XCTestCase {
         search.typeText("agent")
         XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 3))
 
-        let searchKey = app.keyboards.buttons["Search"]
-        XCTAssertTrue(searchKey.waitForExistence(timeout: 3))
-        searchKey.tap()
-        XCTAssertFalse(app.keyboards.firstMatch.waitForExistence(timeout: 1))
+        // Submit through the focused field. Tapping the simulator's keyboard
+        // button can trigger a failed accessibility scroll outside the app.
+        XCTAssertTrue(app.keyboards.buttons["Search"].waitForExistence(timeout: 3))
+        search.typeText("\n")
+        XCTAssertTrue(app.keyboards.firstMatch.waitForNonExistence(timeout: 5))
+        XCTAssertEqual(search.value as? String, "agent")
 
         app.tabBars.buttons["Connections"].tap()
         XCTAssertTrue(app.staticTexts["No connections"].waitForExistence(timeout: 5))

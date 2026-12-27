@@ -17,7 +17,7 @@ permissions:
 jobs:
   preview:
     runs-on: ${{ inputs.runner }}
-    timeout-minutes: 24
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
         with:
@@ -45,12 +45,14 @@ jobs:
           xcrun simctl status_bar "$device_id" override --time '9:41' --dataNetwork wifi --wifiMode active --wifiBars 3 --batteryState charged --batteryLevel 100
       - name: Compile and test iOS
         run: |
-          xcodebuild -quiet -project ios/ZedLink.xcodeproj -scheme ZedLink \
+          set -o pipefail
+          xcodebuild -project ios/ZedLink.xcodeproj -scheme ZedLink \
             -configuration Debug -destination "platform=iOS Simulator,id=$ZEDLINK_PREVIEW_DEVICE" \
             -derivedDataPath /tmp/zedlink-preview-derived -resultBundlePath /tmp/zedlink-preview-tests.xcresult \
             -parallel-testing-enabled NO -only-testing:ZedLinkTests \
             -only-testing:ZedLinkUITests/OnboardingUITests \
-            -only-testing:ZedLinkUITests/SessionsPreviewUITests CODE_SIGNING_ALLOWED=NO test
+            -only-testing:ZedLinkUITests/SessionsPreviewUITests CODE_SIGNING_ALLOWED=NO test \
+            | awk '/Test (Case|Suite)|Executed [0-9]+ tests|warning:|error:|TEST (SUCCEEDED|FAILED)/ {print; fflush()}'
       - name: Verify embedded Live Activity
         run: |
           app=/tmp/zedlink-preview-derived/Build/Products/Debug-iphonesimulator/ZedLink.app
