@@ -11,7 +11,7 @@ ZedLink is public development software. Shared protocol support does not prove t
 | Linux host and browser/PWA | Most complete path; authenticated gateway fixtures and isolated native Zed tests exist |
 | Same-thread remote control | Demonstrated for explicitly exposed native Agent threads; Zed remains authoritative |
 | iPhone Safari | A physical same-thread round trip over trusted Tailscale HTTPS has been recorded |
-| iOS native app | [iPhone 16 Pro simulator run](https://github.com/tjnull/zedlink/actions/runs/49683131397) passed 49 unit tests and 6 demo UI tests. Signed device and live integration checks remain pending. |
+| iOS native app | An earlier [iPhone 16 Pro simulator run](https://github.com/tjnull/zedlink/actions/runs/49683131397) passed 49 unit tests and 6 demo UI tests. Signed device and live integration checks remain pending. |
 | Android native app | Source and development build metadata implemented; current terminal input/layout and speech fixes need fresh device validation |
 | Background native notifications | APNs and optional Android FCM integration in source. Provider configuration and physical delivery remain unverified |
 | Apple Watch | iPhone notification mirroring is supported by OS behavior; no dedicated watch app |
@@ -21,12 +21,12 @@ ZedLink is public development software. Shared protocol support does not prove t
 
 | Priority | Evidence and next check |
 | --- | --- |
-| [Windows host](Machines.md#windows-with-a-linux-gui-distribution) | The WSL launcher targets Linux Zed. Native Windows needs a private, per-user desktop bridge, protected gateway state, Windows service management and end-to-end tests. |
+| [Windows host](Machines.md#windows-with-a-linux-gui-distribution) | The WSL launcher targets Linux Zed. [Native gateway tests](https://github.com/tjnull/zedlink/actions/runs/52230528724) passed on Windows Server 2025 and macOS 15 at `1a4b1a7`. Both jobs used an offline editor. Verify the full editor and a paired device on each platform. |
 | [Remote projects and computers](Machines.md) | Two local gateway processes with simulated editors passed browser checks. Separate real Linux editors also passed behind one gateway. Verify two physical hosts, remote SSH, WSL and container projects, including reconnect and host isolation. |
 | Background notifications | Register real APNs and FCM devices, put each app in the background, trigger an approval and a completed turn, then verify that each alert opens the correct thread once. |
-| Release packages | The [source packaging script](Development.md#prepare-a-source-package) produced matching archives in a local test. Signed builds, upgrade and rollback tests, and release review remain open. |
+| Release packages | The [source packaging script](Development.md#prepare-a-source-package) produced matching archives in a local test. Local test-key signing, upgrade, downgrade refusal and tamper detection passed. Production signing, recovery drills and release review remain open. |
 | Scheduled agent execution | No scheduler ships today. Any schedule needs an explicit project, a live authorized session, duplicate-run protection and normal tool approvals. |
-| Automatic updates | The installer supports a user-initiated update. Unattended application updates require authenticated packages, compatibility checks and rollback. Certificate renewal is a separate feature. |
+| Automatic updates | The opt-in [desktop watcher](Desktop-Host.md#signed-bundles-and-opt-in-updates) stages verified packages for the next launch. A local HTTPS feed passed. There is no published update feed. |
 
 ## Verified behavior
 
