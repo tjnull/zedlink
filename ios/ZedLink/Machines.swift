@@ -63,14 +63,18 @@ struct MachinesSection: View {
     }
     private var routes: [ConnectionProfile] { profiles.monitoredRoutes }
     private var results: [MachineSession] {
-        routes.flatMap { profile in
-            (reports[profile.id]?.targets ?? []).filter(\.hasLiveIdentity).flatMap { target in
+        let sessions: [MachineSession] = routes.flatMap { profile -> [MachineSession] in
+            let targets = (reports[profile.id]?.targets ?? []).filter(\.hasLiveIdentity)
+            return targets.flatMap { target -> [MachineSession] in
                 (target.sessions ?? []).map { MachineSession(profile: profile, target: target, thread: $0) }
             }
-        }.filter {
+        }
+        let search = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let matches = sessions.filter {
             !library.archived.contains($0.key) && !library.removed.contains($0.key) &&
-            $0.matches(query.trimmingCharacters(in: .whitespacesAndNewlines))
-        }.sorted { $0.activity.priority < $1.activity.priority }
+            $0.matches(search)
+        }
+        return matches.sorted { $0.activity.priority < $1.activity.priority }
     }
     var body: some View {
         Section {
