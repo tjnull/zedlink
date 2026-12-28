@@ -24,6 +24,7 @@ data class NativeThread(
     val agentName: String = "Zed Agent", val retrying: Boolean = false, val failed: Boolean = false,
     val approvalCount: Int? = null, val inputCount: Int? = null,
     val isExternalAcp: Boolean = false,
+    val desktopSelected: Boolean = false, val phase: String? = null,
     val lastSequence: Int? = null, val lastActivityMs: Long? = null, val runningObservedMs: Long? = null,
 )
 
@@ -33,20 +34,61 @@ internal fun ZedTarget.matchesSession(target: String?, instanceId: String?, curr
 
 enum class SessionActivity(val label: String) {
     APPROVAL("Approval needed"), INPUT("Input needed"), FAILED("Request failed"),
-    RETRYING("Retrying"), GENERATING("Generating"), READY("Ready"), UNKNOWN("Unknown");
+    RETRYING("Retrying"), COMPACTING("Compacting context"), GENERATING("Generating"), READY("Ready"), UNKNOWN("Unknown");
     val attention get() = this in listOf(APPROVAL, INPUT, FAILED)
-    val running get() = this in listOf(RETRYING, GENERATING)
-    val group get() = if (attention) "Needs attention" else if (running) "Running" else "Ready & other"
+    val running get() = this in listOf(RETRYING, GENERATING, COMPACTING)
+    val inProgress get() = running || this == APPROVAL || this == INPUT
+    val group get() = if (attention) "Needs attention" else if (running) "Running" else "Ready"
     companion object {
         fun from(thread: NativeThread) = when {
-            (thread.approvalCount ?: 0) > 0 -> APPROVAL
+            (thread.approvalCount ?: 0) > 0 || thread.phase == "waiting_for_approval" -> APPROVAL
             (thread.inputCount ?: 0) > 0 -> INPUT
             thread.retrying -> RETRYING
+            thread.phase == "compacting" -> COMPACTING
+            thread.status == "Generating" || thread.currentTurnId != null ||
+                thread.phase in listOf("responding", "preparing_tool", "running_tool") -> GENERATING
             thread.status == "Idle" && thread.failed -> FAILED
-            thread.status == "Generating" -> GENERATING
             thread.status == "Idle" -> READY
             else -> UNKNOWN
         }
+    }
+}
+
+internal data class SessionRow(
+    val target: ZedTarget, val thread: NativeThread, val pinned: Boolean, val updated: Boolean,
+) {
+    val activity = SessionActivity.from(thread)
+    val current get() = thread.desktopSelected || activity.inProgress
+
+    fun localKey(gateway: String) = listOf(gateway.lowercase(), target.id, thread.id)
+        .joinToString("") { "${it.length}:$it" }
+
+    fun visibleIn(filter: String, archived: Boolean, removed: Boolean) = when {
+        removed -> filter == "Removed"
+        filter == "Removed" -> false
+        filter == "Archived" -> archived
+        filter == "Running" -> activity.running
+        filter == "Needs attention" -> activity.attention
+        archived -> false
+        filter == "Current" -> current
+        filter == "Pinned" -> pinned
+        else -> true
+    }
+}
+
+internal fun AppState.sharedSessions(): List<SessionRow> {
+    if (!live) return emptyList()
+    return targets.flatMap { target ->
+        val selected = target.id == targetId
+        val rows = when {
+            !target.available || target.instance.isNullOrBlank() || target.epoch.isNullOrBlank() -> emptyList()
+            selected && target.instance == instanceId && target.epoch == epoch -> threads
+            selected || target.stale -> emptyList()
+            else -> target.sessions.orEmpty()
+        }
+        val pins = if (selected) pinnedThreads else target.pins
+        val updates = if (selected) updatedThreads else target.updated
+        rows.map { SessionRow(target, it, it.id in pins, it.id in updates) }
     }
 }
 
@@ -272,3 +314,24 @@ data class NativeEntry(
         }
     }
 }
+
+internal fun ZedTarget.projectName(projects: List<ZedTarget>) =
+    if (projects.count { it.label == label } > 1) "$label · ${id.takeLast(6)}" else label
+
+internal fun List<ZedTarget>.matchingProjects(query: String) = filter {
+    it.label.contains(query.trim(), ignoreCase = true) || it.id.contains(query.trim(), ignoreCase = true)
+}.sortedWith(compareBy<ZedTarget> { !it.available || it.stale }.thenBy { it.label.lowercase() }.thenBy { it.id })
+
+private const val localHostPattern = """(?:localhost|127\.0\.0\.1|\[::1\])"""
+private val localPagePattern = Regex(
+    """(?i)(?<![\w./@:-])(?:https?://$localHostPattern(?::[0-9]{1,5})?|$localHostPattern:[0-9]{1,5})(?=[/?#\s)\],;!>"'`]|\.(?![\w.-])|$)(?:[/?#][^\s<>"'`)]*)?"""
+)
+
+internal fun localPageLinks(text: String): List<String> = localPagePattern.findAll(text).mapNotNull {
+    val raw = it.value.trimEnd('.', ',', ';', '!')
+    val url = if ("://" in raw) raw else "http://$raw"
+    if (url.length > 2048) return@mapNotNull null
+    val parts = runCatching { java.net.URI(url) }.getOrNull() ?: return@mapNotNull null
+    url.takeIf { parts.host?.lowercase() in setOf("localhost", "127.0.0.1", "[::1]") &&
+        parts.userInfo == null && (parts.port == -1 || parts.port in 1..65535) }
+}.distinct().take(6).toList()

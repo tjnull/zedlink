@@ -26,6 +26,14 @@ import androidx.compose.foundation.border
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.coroutineScope
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 
 /** Pairing codes are memory-only and never stored in preferences or logs. */
 data class ConnectionDraft(
@@ -53,6 +61,7 @@ data class ConnectionDraft(
             IconButton(onClick = { adding = true }, enabled = !state.connectionBusy && !state.connecting) { Icon(Icons.Default.Add, "Add connection", tint = Ink) }
         }
         Column(Modifier.padding(horizontal = 16.dp)) {
+            if (state.profiles.isNotEmpty()) MachineOverview(state, model)
             ConnectionSection("Saved connections")
             if (state.profiles.isEmpty()) {
                 Text("No connections", fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(vertical = 8.dp))
@@ -242,4 +251,119 @@ data class ConnectionDraft(
             }
         }
     }
+}
+
+@Composable private fun MachineOverview(state: AppState, model: ZedLinkViewModel) {
+    val routes = state.profiles.filter { it.id in model.machineRoutes }
+    val reports = remember(routes) { mutableStateMapOf<String, ZedLinkViewModel.MachineReport?>() }
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    var choosing by remember { mutableStateOf(false) }
+    var query by remember { mutableStateOf("") }
+    LaunchedEffect(routes, lifecycle) {
+        if (routes.isEmpty()) return@LaunchedEffect
+        lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            reports.clear()
+            while (isActive) {
+                routes.chunked(3).forEach { group ->
+                    coroutineScope {
+                        group.forEach { route ->
+                            launch {
+                                reports[route.id] = try { model.inspectMachine(route) }
+                                catch (error: CancellationException) { throw error }
+                                catch (_: Exception) { null }
+                            }
+                        }
+                    }
+                }
+                delay(10_000)
+            }
+        }
+    }
+    ConnectionSection("Machines")
+    TextButton(onClick = { choosing = !choosing }) { Text(if (choosing) "Done" else "Monitor machines") }
+    if (choosing) {
+        Text("Choose one route per computer. Checks run only on this screen.", color = Muted)
+        state.profiles.forEach { route ->
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text(route.name)
+                    Text(route.endpoint, color = Muted, fontSize = 12.sp)
+                }
+                Switch(checked = route in routes, onCheckedChange = { model.monitor(route, it) })
+            }
+        }
+    }
+    if (routes.isEmpty()) return
+    OutlinedTextField(query, { query = it }, modifier = Modifier.fillMaxWidth(),
+        singleLine = true, label = { Text("Search machines and sessions") })
+    routes.forEach { profile ->
+        val report = reports[profile.id]
+        val targets = report?.targets
+        val available = targets.orEmpty().filter { it.available && !it.stale && !it.instance.isNullOrBlank() && !it.epoch.isNullOrBlank() }
+        val rows = available.flatMap { target -> target.sessions.orEmpty().map { SessionRow(target, it, false, false) } }
+            .filter { row ->
+                val key = row.localKey(profile.gatewayId)
+                key !in model.removedSessions && key !in model.archivedSessions
+            }
+        val status = when {
+            !reports.containsKey(profile.id) -> "Checking…"
+            targets == null -> "Unavailable · Check connection"
+            targets.none { it.available } -> "Gateway online · No active projects"
+            targets.any { it.available && it.stale } -> "Some session lists are unavailable"
+            else -> rows.count { it.activity.running }.toString() + " running · " +
+                rows.count { it.activity.attention } + " need attention"
+        }
+        Text(profile.name, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(top = 16.dp))
+        Text(status, color = Muted, fontSize = 13.sp)
+        if (report != null) {
+            if (report.resources.isNotBlank()) Text(report.resources, color = Muted, fontSize = 12.sp)
+            if (report.wakeId != null && report.wakeName != null) {
+                key(profile.id, report.wakeId) { WakeComputer(profile, report.wakeId, report.wakeName, model) }
+            }
+        }
+        rows.filter { row ->
+            if (query.isBlank()) row.current || row.activity.attention
+            else listOf(profile.name, row.target.label, row.thread.title, row.thread.agentName).any { it.contains(query.trim(), true) }
+        }.sortedByDescending { it.activity.attention }.forEach { row ->
+            Column(Modifier.fillMaxWidth().padding(vertical = 4.dp).clip(RoundedCornerShape(14.dp))
+                .background(Surface).clickable(enabled = !state.connecting && !state.connectionBusy) {
+                    model.openMachine(profile, row.target, row.thread)
+                }.padding(14.dp)) {
+                Text(row.thread.title, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                Text(row.target.label + " · " + row.activity.label, color = Blue, fontSize = 13.sp)
+            }
+        }
+    }
+    if (state.issue.isNotBlank()) Text(state.issue, color = Muted)
+}
+
+@Composable private fun WakeComputer(profile: ConnectionProfile, id: String, name: String, model: ZedLinkViewModel) {
+    var confirm by remember { mutableStateOf(false) }
+    var busy by remember { mutableStateOf(false) }
+    var message by remember { mutableStateOf("") }
+    val scope = rememberCoroutineScope()
+    TextButton(onClick = { confirm = true }, enabled = !busy) { Text("Wake $name") }
+    if (message.isNotBlank()) Text(message, fontSize = 12.sp)
+    if (confirm) AlertDialog(
+        onDismissRequest = { confirm = false },
+        title = { Text("Wake $name?") },
+        text = { Text("Send a wake packet from " + profile.name + " on its local network.") },
+        dismissButton = { TextButton(onClick = { confirm = false }) { Text("Cancel") } },
+        confirmButton = {
+            TextButton(onClick = {
+                confirm = false
+                busy = true
+                scope.launch {
+                    try {
+                        model.wakeMachine(profile, id)
+                        message = "Packet sent. Check the other computer for startup."
+                    } catch (error: CancellationException) {
+                        throw error
+                    } catch (_: Exception) {
+                        message = "Wake unconfirmed. Check the computer. Limit one per minute."
+                    } finally { busy = false }
+                }
+            }) { Text("Send packet") }
+        }
+    )
 }

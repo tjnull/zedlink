@@ -41,8 +41,10 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
         SettingsValue("Connection", state.status)
         state.profile?.let { SettingsValue("Gateway identity", it.gatewayId) }
         SettingsValue("Workspace", state.targets.firstOrNull { it.id == state.targetId }?.label ?: "Not selected")
+        state.targetId?.let { SettingsValue("Project ID", it) }
         val prefix = if (state.live) "" else "Last known · "
-        listOf("Files" to "project.files", "Terminal viewing" to "terminal.list", "Terminal input" to "terminal.input",
+        listOf("Desktop page previews" to "page.preview", "Attachments" to "thread.attachments",
+            "Photos without a caption" to "thread.attachments.image_only", "Files" to "project.files", "Terminal viewing" to "terminal.list", "Terminal input" to "terminal.input",
             "Debugger" to "debugger.snapshot", "Clipboard read" to "clipboard.read", "Clipboard write" to "clipboard.write").forEach { (label, id) ->
             SettingsValue(label, if (state.capabilities.isEmpty()) "Unknown" else prefix + if (id in state.capabilities) "Available" else "Unavailable")
         }
@@ -67,6 +69,14 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
                     label = { Text(value.replaceFirstChar { it.uppercase() }) }, modifier = Modifier.weight(1f),
                     shape = RoundedCornerShape(12.dp))
             }
+        }
+        if (android.os.Build.VERSION.SDK_INT >= 30 && activity != null) {
+            SettingsSection("App lock")
+            Text("Require biometrics or your screen lock on return. Screenshots are blocked while enabled. Notification previews are separate.")
+            TextButton(onClick = { activity.authenticate(!activity.requireUnlock) }) {
+                Text(if (activity.requireUnlock) "Disable app lock" else "Enable app lock")
+            }
+            if (activity.authenticationMessage.isNotBlank()) Text(activity.authenticationMessage)
         }
         SettingsSection("Notifications")
         SettingsValue("Local Agent alerts", if (!permission.allowed) permission.message else if (state.notificationsEnabled) "Enabled" else "Disabled")

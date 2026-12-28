@@ -76,6 +76,7 @@ fun ProjectFileBrowser(state: AppState, model: ZedLinkViewModel, close: () -> Un
                 }
                 val path = selectedPath
                 if (path != null) {
+                    if (state.previewTitle == path) WorkspaceActions(state, model, file = true)
                     SelectionContainer { Text(path, color = Muted, fontSize = 12.sp, modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) }
                     when {
                         state.previewLoading || state.previewTitle != path -> { LinearProgressIndicator(Modifier.fillMaxWidth()); Spacer(Modifier.weight(1f)) }
@@ -102,7 +103,7 @@ fun ProjectFileBrowser(state: AppState, model: ZedLinkViewModel, close: () -> Un
                                             .then(if (wrap) Modifier else Modifier.horizontalScroll(horizontal)).padding(16.dp))
                                 }
                             }
-                            Text(if (state.previewTruncated) "Partial text preview · 256 KiB limit · Cannot attach" else if (state.previewContent.isEmpty()) "Empty text file" else "Read-only project file",
+                            Text(if (state.previewTruncated) "Partial text preview · 256 KiB limit · Cannot attach" else if (state.previewContent.isEmpty()) "Empty text file" else "Project file preview",
                                 modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp), fontSize = 12.sp)
                             TextButton(onClick = { model.toggleContextPath(path) }, enabled = path in state.contextPaths || state.live && "project.file" in state.capabilities && "thread.attachments" in state.capabilities && state.previewReadable && !state.previewTruncated) {
                                 Text(if (path in state.contextPaths) "Remove from prompt" else if ("thread.attachments" !in state.capabilities) "Prompt attachments unavailable" else "Attach to prompt")

@@ -37,9 +37,10 @@ import org.json.JSONObject
 
 internal data class ImageSource(
     val scope: List<String?>, val entryIndex: Int? = null, val id: String? = null, val path: String? = null,
+    val page: String? = null,
 ) {
-    val method get() = if (path == null) "thread.image" else "project.image"
-    val label get() = path?.substringAfterLast('/') ?: "Image from message " + ((entryIndex ?: 0) + 1)
+    val method get() = when { page != null -> "page.preview"; path != null -> "project.image"; else -> "thread.image" }
+    val label get() = page ?: path?.substringAfterLast('/') ?: "Image from message " + ((entryIndex ?: 0) + 1)
 }
 
 internal fun supportsImagePath(path: String) =
@@ -94,6 +95,7 @@ internal fun ConversationImages(snapshot: ThreadSnapshot, model: ZedLinkViewMode
 private fun LoadedImage(source: ImageSource, model: ZedLinkViewModel, thumbnail: Boolean,
                         content: @Composable (ImagePayload) -> Unit) {
     var payload by remember(source) { mutableStateOf<ImagePayload?>(null) }
+    var failure by remember(source) { mutableStateOf<String?>(null) }
     var failed by remember(source) { mutableStateOf(false) }
     var attempt by remember(source) { mutableIntStateOf(0) }
     LaunchedEffect(source, attempt) {
@@ -102,7 +104,8 @@ private fun LoadedImage(source: ImageSource, model: ZedLinkViewModel, thumbnail:
             payload = model.fetchImage(source, thumbnail)
         } catch (cancelled: CancellationException) {
             throw cancelled
-        } catch (_: Exception) {
+        } catch (error: Exception) {
+            failure = (error as? GatewayException)?.message
             failed = true
         }
     }
@@ -112,7 +115,8 @@ private fun LoadedImage(source: ImageSource, model: ZedLinkViewModel, thumbnail:
         !failed -> CircularProgressIndicator()
         thumbnail -> Text("Open image")
         else -> Column(Modifier.padding(24.dp)) {
-            Text("Image unavailable. Check your connection and exposure. PNG, JPEG and WebP up to 2 MiB and 16 megapixels are supported.")
+            if (source.page != null) Text(failure ?: "Page unavailable. Update the gateway and check project access.")
+            else Text("Image unavailable. Check your connection and exposure. PNG, JPEG and WebP up to 2 MiB and 16 megapixels are supported.")
             TextButton(onClick = { attempt++ }) { Text("Retry") }
         }
     }
@@ -135,38 +139,45 @@ internal fun ImageThumbnail(source: ImageSource, model: ZedLinkViewModel) {
 
 @Composable
 internal fun ImageViewer(source: ImageSource, model: ZedLinkViewModel, close: () -> Unit) {
+    var refresh by remember(source) { mutableIntStateOf(0) }
     Dialog(onDismissRequest = close, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         Surface(Modifier.fillMaxSize()) {
             Column {
                 Row(Modifier.padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Text(source.label, Modifier.weight(1f), maxLines = 2)
+                    Column(Modifier.weight(1f)) {
+                        if (source.page != null) Text("Read-only · Desktop snapshot", style = MaterialTheme.typography.labelSmall)
+                        Text(source.label, maxLines = 2)
+                    }
+                    if (source.page != null) TextButton(onClick = { refresh++ }) { Text("Refresh") }
                     TextButton(onClick = close) { Text("Done") }
                 }
-                Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
-                    LoadedImage(source, model, false) { image ->
-                        Column {
-                            var scale by remember { mutableFloatStateOf(1f) }
-                            var offset by remember { mutableStateOf(Offset.Zero) }
-                            Box(Modifier.fillMaxWidth().weight(1f).clipToBounds().pointerInput(source) {
-                                detectTransformGestures { _, pan, zoom, _ ->
-                                    scale = (scale * zoom).coerceIn(1f, 8f)
-                                    val x = size.width * (scale - 1) / 2
-                                    val y = size.height * (scale - 1) / 2
-                                    offset = Offset((offset.x + pan.x).coerceIn(-x, x), (offset.y + pan.y).coerceIn(-y, y))
+                key(refresh) {
+                    Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                        LoadedImage(source, model, false) { image ->
+                            Column {
+                                var scale by remember { mutableFloatStateOf(1f) }
+                                var offset by remember { mutableStateOf(Offset.Zero) }
+                                Box(Modifier.fillMaxWidth().weight(1f).clipToBounds().pointerInput(source) {
+                                    detectTransformGestures { _, pan, zoom, _ ->
+                                        scale = (scale * zoom).coerceIn(1f, 8f)
+                                        val x = size.width * (scale - 1) / 2
+                                        val y = size.height * (scale - 1) / 2
+                                        offset = Offset((offset.x + pan.x).coerceIn(-x, x), (offset.y + pan.y).coerceIn(-y, y))
+                                    }
+                                }) {
+                                    Image(image.bitmap.asImageBitmap(), source.label, Modifier.fillMaxSize().graphicsLayer {
+                                        scaleX = scale
+                                        scaleY = scale
+                                        translationX = offset.x
+                                        translationY = offset.y
+                                    })
                                 }
-                            }) {
-                                Image(image.bitmap.asImageBitmap(), source.label, Modifier.fillMaxSize().graphicsLayer {
-                                    scaleX = scale
-                                    scaleY = scale
-                                    translationX = offset.x
-                                    translationY = offset.y
-                                })
-                            }
-                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
-                                TextButton(onClick = { offset = Offset.Zero; scale = if (scale > 1) 1f else 2f }) {
-                                    Text(if (scale > 1) "Fit" else "Zoom")
+                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
+                                    TextButton(onClick = { offset = Offset.Zero; scale = if (scale > 1) 1f else 2f }) {
+                                        Text(if (scale > 1) "Fit" else "Zoom")
+                                    }
+                                    ImageActions(image)
                                 }
-                                ImageActions(image)
                             }
                         }
                     }

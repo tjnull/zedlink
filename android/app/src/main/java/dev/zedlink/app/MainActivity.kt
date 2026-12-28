@@ -1,6 +1,21 @@
 package dev.zedlink.app
 
 import android.os.Bundle
+import android.os.CancellationSignal
+import android.view.WindowManager
+import android.hardware.biometrics.BiometricManager
+import android.hardware.biometrics.BiometricPrompt
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.material3.Button
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
 import android.os.Build
 import android.Manifest
 import android.content.pm.PackageManager
@@ -17,6 +32,64 @@ import androidx.activity.viewModels
 
 class MainActivity : ComponentActivity() {
     private val model: ZedLinkViewModel by viewModels()
+
+    private val preferences by lazy { getSharedPreferences("access", MODE_PRIVATE) }
+    internal var requireUnlock by mutableStateOf(false)
+        private set
+    private var locked by mutableStateOf(true)
+    private var attempt by mutableStateOf<CancellationSignal?>(null)
+    internal var authenticationMessage by mutableStateOf("")
+        private set
+
+    private fun protectWindow() {
+        val flags = WindowManager.LayoutParams.FLAG_SECURE
+        if (requireUnlock) window.addFlags(flags) else window.clearFlags(flags)
+    }
+
+    fun authenticate(setting: Boolean? = null) {
+        if (Build.VERSION.SDK_INT < 30 || attempt != null || (locked && setting != null)) return
+        val signal = CancellationSignal()
+        authenticationMessage = ""
+        attempt = signal
+        val callback = object : BiometricPrompt.AuthenticationCallback() {
+            override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                if (attempt !== signal) return
+                attempt = null
+                if (setting != null) {
+                    requireUnlock = setting
+                    preferences.edit().putBoolean("owner", setting).apply()
+                    protectWindow()
+                }
+                if (locked) {
+                    locked = false
+                    handleNotification(intent)
+                }
+            }
+            override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                if (attempt !== signal) return
+                attempt = null
+                authenticationMessage = errString.toString()
+            }
+        }
+        runCatching {
+            BiometricPrompt.Builder(this)
+                .setTitle(if (setting == null) "Unlock ZedLink" else "Change ZedLink app lock")
+                .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG or
+                    BiometricManager.Authenticators.DEVICE_CREDENTIAL)
+                .build().authenticate(signal, mainExecutor, callback)
+        }.onFailure {
+            attempt = null
+            authenticationMessage = "Set up a device screen lock to use app lock."
+        }
+    }
+
+    override fun onStop() {
+        val signal = attempt
+        attempt = null
+        signal?.cancel()
+        if (requireUnlock) locked = true
+        super.onStop()
+    }
 
     private val notificationPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { allowed ->
         model.notificationPermissionResult(allowed)
@@ -63,7 +136,8 @@ class MainActivity : ComponentActivity() {
         else model.notificationPermissionResult(true)
     }
     private fun handleNotification(intent: Intent) {
-        intent.getStringExtra("zedlink_event")?.let { model.reviewActivity(it) }
+        intent.getStringExtra("zedlink_event")?.let { model.reviewPush(intent.getStringExtra("zedlink_gateway"), it) }
+        intent.removeExtra("zedlink_gateway")
         intent.removeExtra("zedlink_event")
         val receipt = model.approvalNotifications.consume(intent)
         if (receipt == null && intent.hasExtra("zedlink_notification_receipt")) model.expiredNotification()
@@ -86,13 +160,25 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        handleNotification(intent)
+        if (!locked) handleNotification(intent)
     }
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         if (savedInstanceState?.getBoolean("zedlink.pairingScanInFlight") == true) model.pairingScanInFlight = true
-        setContent { ZedLinkApp(model) }
-        handleNotification(intent)
+        requireUnlock = preferences.getBoolean("owner", false)
+        locked = requireUnlock
+        protectWindow()
+        setContent {
+            if (!locked) ZedLinkApp(model)
+            else Surface(Modifier.fillMaxSize()) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
+                    Text("ZedLink is locked")
+                    Button(onClick = { authenticate() }, enabled = attempt == null) { Text("Unlock") }
+                    if (authenticationMessage.isNotBlank()) Text(authenticationMessage)
+                }
+            }
+        }
+        if (!locked) handleNotification(intent)
     }
 }

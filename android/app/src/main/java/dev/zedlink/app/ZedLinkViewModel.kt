@@ -39,7 +39,6 @@ data class AppState(
     val connectionIssue: String = "",
     val threads: List<NativeThread> = emptyList(),
     val pinnedThreads: Set<String> = emptySet(),
-    val recentThreadIds: List<String> = emptyList(),
     val updatedThreads: Set<String> = emptySet(),
     val selectedThreadId: String? = null,
     val snapshot: ThreadSnapshot? = null,
@@ -62,6 +61,8 @@ data class AppState(
     val projectFiles: List<NativeProjectFile> = emptyList(),
     val changes: List<NativeChange> = emptyList(),
     val changesRevision: String? = null,
+    val changesBranch: String = "",
+    val previewRevision: String? = null,
     val terminals: List<NativeTerminal> = emptyList(),
     val terminalSnapshot: NativeTerminalSnapshot? = null,
     val terminalInputPending: Boolean = false,
@@ -103,6 +104,10 @@ internal fun AppState.clearProjectAccess() = copy(
     terminalSnapshot = null, terminals = emptyList(), terminalInputPending = false, terminalInputUncertain = false,
     terminalDelivery = "", terminalAcceptedDraft = null,
 )
+
+internal val AppState.captionNeeded: Boolean
+    get() = draft.isBlank() && (contextPaths.isNotEmpty() ||
+        (attachments.isNotEmpty() && "thread.attachments.image_only" !in capabilities))
 
 internal fun projectAccessScope(state: AppState) = listOf(state.profile?.gatewayId, state.targetId, state.instanceId, state.epoch, state.selectedThreadId)
 internal fun terminalDraftKey(state: AppState) = "draft.${state.profile?.gatewayId}.${state.targetId}.${state.instanceId}.${state.epoch}.${state.terminalSnapshot?.terminal?.id}"
@@ -203,6 +208,94 @@ class ZedLinkViewModel(application: Application) : AndroidViewModel(application)
     private var localConfirmationText = ""
     private var lastCommandsRefresh = 0L
     private val preferences = application.getSharedPreferences("zedlink-profile", 0)
+    internal var machineRoutes by mutableStateOf(preferences.getStringSet("machineRoutes", emptySet()).orEmpty().toSet())
+        private set
+
+    internal fun monitor(profile: ConnectionProfile, enabled: Boolean) {
+        val other = state.profiles.filter { it.id in machineRoutes && it.id != profile.id &&
+            (!enabled || !it.gatewayId.equals(profile.gatewayId, true)) }.map { it.id }.toSet()
+        machineRoutes = if (enabled) other + profile.id else other
+        preferences.edit().putStringSet("machineRoutes", machineRoutes).apply()
+    }
+
+    internal data class MachineReport(
+        val targets: List<ZedTarget>, val resources: String, val wakeId: String?, val wakeName: String?
+    )
+
+    internal suspend fun wakeMachine(profile: ConnectionProfile, id: String) {
+        check(profile in state.profiles && profile.id in machineRoutes)
+        val token = TokenVault.read(getApplication(), profile.gatewayId) ?: throw GatewayException("Pair this device.")
+        check(GatewayClient(profile, token).rpc("machine.wake", JSONObject().put("id", id)).optBoolean("sent"))
+    }
+
+    internal suspend fun inspectMachine(profile: ConnectionProfile): MachineReport {
+        val token = TokenVault.read(getApplication(), profile.gatewayId) ?: throw GatewayException("Pair this device.")
+        val registry = GatewayClient(profile, token).rpc("instance.list", JSONObject().put("include_sessions", true))
+        val targets = registry.getJSONArray("targets").objects().mapNotNull { row ->
+            val id = row.optString("target_id").takeIf { it.isNotBlank() } ?: return@mapNotNull null
+            val sessions = row.optJSONArray("threads")?.let { parseThreads(it) }
+            ZedTarget(id, row.optString("label", id), row.optBoolean("available"),
+                row.optString("instance_id"), row.optString("epoch"), sessions, stale = sessions == null)
+        }
+        val host = registry.optJSONObject("host")
+        val resources = buildList<String> {
+            if (host != null && host.has("memory_percent")) add(host.getInt("memory_percent").toString() + "% memory used")
+            if (host != null && host.has("load_1m")) add("1 min load " + host.getDouble("load_1m"))
+        }.joinToString(" · ")
+        val wake = if (registry.optBoolean("read_only")) null else host?.optJSONObject("wake")
+        return MachineReport(targets, resources, wake?.optString("id"), wake?.optString("name"))
+    }
+
+    private fun canChangeMachine(): Boolean {
+        if (state.connectionBusy || state.connecting || state.creatingThread || state.sending || state.pendingReview ||
+            state.attachments.isNotEmpty() || state.contextPaths.isNotEmpty()) {
+            reportIssue("Finish pending work or remove attachments before switching machines.")
+            return false
+        }
+        return true
+    }
+
+    internal fun openMachine(profile: ConnectionProfile, target: ZedTarget, thread: NativeThread) {
+        if (!canChangeMachine() || profile !in state.profiles || profile.id !in machineRoutes) return
+        if (!target.matchesSession(target.id, target.instance, target.epoch, thread.id, target.sessions.orEmpty())) return
+        changeConnection(profile, target, thread.id)
+    }
+
+    internal var archivedSessions by mutableStateOf(preferences.getStringSet("sessionArchive", emptySet()).orEmpty().toSet())
+        private set
+    internal var removedSessions by mutableStateOf(preferences.getStringSet("sessionRemoved", emptySet()).orEmpty().toSet())
+        private set
+
+    internal fun setArchived(key: String, archived: Boolean) {
+        archivedSessions = if (archived) archivedSessions + key else archivedSessions - key
+        preferences.edit().putStringSet("sessionArchive", archivedSessions).apply()
+    }
+
+    internal fun restoreSession(key: String) {
+        removedSessions = removedSessions - key
+        preferences.edit().putStringSet("sessionRemoved", removedSessions).apply()
+    }
+
+    internal fun deleteLocalSession(row: SessionRow, key: String): Boolean {
+        val gateway = state.profile?.gatewayId ?: return false
+        if (row.localKey(gateway) != key || state.selectedThreadId != null) return false
+        val target = row.target.id
+        val thread = row.thread.id
+        val draft = draftStorageKey(gateway, target, thread) ?: return false
+        if (preferences.contains("receipt.$draft")) return false
+        val pinsKey = sessionPinsKey(target)
+        val pins = preferences.getStringSet(pinsKey, emptySet()).orEmpty() - thread
+        archivedSessions = archivedSessions - key
+        removedSessions = removedSessions + key
+        preferences.edit().remove(draft).putStringSet(pinsKey, pins)
+            .putStringSet("sessionRemoved", removedSessions).putStringSet("sessionArchive", archivedSessions).apply()
+        state = state.copy(
+            pinnedThreads = if (state.targetId == target) pins else state.pinnedThreads,
+            updatedThreads = if (state.targetId == target) state.updatedThreads - thread else state.updatedThreads,
+            targets = state.targets.map { if (it.id == target) it.copy(pins = pins, updated = it.updated - thread) else it }
+        )
+        return true
+    }
 
     init {
         val saved = loadProfiles()
@@ -265,6 +358,8 @@ class ZedLinkViewModel(application: Application) : AndroidViewModel(application)
                 row.optJSONObject("agent")?.optString("name")?.takeIf { it.isNotBlank() } ?: "Zed Agent",
                 row.optJSONObject("retry_status") != null || row.optBoolean("retrying"), row.optBoolean("had_error") || row.optJSONObject("agent_error") != null,
                 approvalCount = row.optIntOrNull("approval_count"), inputCount = row.optIntOrNull("input_count"),
+                desktopSelected = row.optBoolean("desktop_selected"),
+                phase = row.optJSONObject("activity")?.optString("phase"),
                 lastSequence = row.optIntOrNull("last_sequence"),
                 lastActivityMs = row.optLong("last_activity_ms").takeIf { it > 0 },
                 runningObservedMs = row.optLong("running_observed_ms", -1).takeIf { it >= 0 },
@@ -325,6 +420,11 @@ class ZedLinkViewModel(application: Application) : AndroidViewModel(application)
                             throw GatewayException("The saved workspace is no longer configured. Choose a workspace in Connections.")
                         }
                 } else targets.firstOrNull { it.available } ?: targets.first()
+                if (destination != null && threadId != null &&
+                    !destination.matchesSession(selectedTarget.id, selectedTarget.instance, selectedTarget.epoch,
+                        threadId, selectedTarget.sessions.orEmpty())) {
+                    throw GatewayException("That session is no longer shared. Choose it again.")
+                }
                 preferences.edit().putString("target.${profile.gatewayId}", selectedTarget.id).apply()
                 val next = GatewayClient(profile, token, selectedTarget.id)
                 val info = next.rpc("instance.info")
@@ -414,6 +514,10 @@ class ZedLinkViewModel(application: Application) : AndroidViewModel(application)
 
     fun selectTarget(id: String, threadId: String? = null, eventId: String? = null) {
         if (state.connecting || state.connectionBusy || state.creatingThread) return
+        if (state.sending || state.pendingReview || state.attachments.isNotEmpty() || state.contextPaths.isNotEmpty()) {
+            reportIssue("Finish pending work or remove attachments before switching projects.")
+            return
+        }
         val target = state.targets.firstOrNull { it.id == id && it.available && (threadId == null || !it.stale) } ?: return
         approvalNotifications.clear(); directoryRequest += 1; previewRequest += 1
         val profile = state.profile ?: return
@@ -436,9 +540,12 @@ class ZedLinkViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun connect(profile: ConnectionProfile) {
-        if (state.connectionBusy || state.connecting) return
+        if (canChangeMachine()) changeConnection(profile, null, null)
+    }
+
+    private fun changeConnection(profile: ConnectionProfile, destination: ZedTarget?, thread: String?) {
         connectionGeneration++; connectionJob?.cancel(); connectionJob = null
-        if (state.profile?.gatewayId?.equals(profile.gatewayId, true) != true) {
+        if (destination != null || state.profile?.gatewayId?.equals(profile.gatewayId, true) != true) {
             pollJob?.cancel(); client = null; pendingId = null; pendingText = null
             state = state.clearProjectAccess().copy(
                 inbox = null, activityIssue = "", profile = profile, draft = "", pendingReview = false, canRetry = false, sending = false,
@@ -457,22 +564,19 @@ class ZedLinkViewModel(application: Application) : AndroidViewModel(application)
                 delivery = "",
             )
         }
-        state = state.copy(profile = profile)
+        state = state.copy(profile = profile, targetId = destination?.id ?: state.targetId)
         preferences.edit().putString("active_profile", profile.id).putString("active_gateway", profile.gatewayId).apply()
-        connect()
+        connectToSession(destination, thread)
     }
 
     fun selectThread(id: String) = viewModelScope.launch {
         if (state.selectedThreadId != id) childHistory.clear()
         if (state.threads.none { it.id == id }) return@launch
-        val recent = (listOf(id) + state.recentThreadIds.filter { it != id }).take(20)
-        preferences.edit().putString(sessionRecentKey(), recent.joinToString("\n")).apply()
         val generation = connectionGeneration
         val draft = draftStorageKey(state.profile?.gatewayId, state.targetId, id)?.let { preferences.getString(it, "") }.orEmpty()
         previewRequest += 1; directoryRequest += 1
         state = state.clearProjectAccess().copy(
             selectedThreadId = id,
-            recentThreadIds = recent,
             snapshot = null,
             commands = emptyList(),
             elicitations = emptyList(),
@@ -559,12 +663,16 @@ class ZedLinkViewModel(application: Application) : AndroidViewModel(application)
 
     fun reportIssue(message: String) { state = state.copy(issue = message) }
 
-    fun addImage(data: ByteArray) {
+    fun addImage(data: ByteArray, scope: List<String?>) {
+        if (!state.live || state.readOnly || state.selectedThreadId == null || projectAccessScope(state) != scope) {
+            reportIssue("Reopen the live conversation and choose the image again.")
+            return
+        }
         if ("thread.attachments" !in state.capabilities || state.supportsImages == false) {
             reportIssue("This thread or model does not support image attachments.")
             return
         }
-        if (data.size > 1024 * 1024 || state.attachments.size + state.contextPaths.size >= 8) {
+        if (data.isEmpty() || data.size > 1024 * 1024 || state.attachments.size + state.contextPaths.size >= 8) {
             reportIssue("Use at most eight attachments, each image up to 1 MiB.")
             return
         }
@@ -653,6 +761,31 @@ class ZedLinkViewModel(application: Application) : AndroidViewModel(application)
             state = state.copy(issue = "The selected model does not support images. Remove the image or select a supported model.")
             return@launch
         }
+        if (state.captionNeeded) {
+            reportIssue("Add a message to send these attachments.")
+            return@launch
+        }
+        if (text.toByteArray().size > 3000) {
+            reportIssue("Shorten the message to 3,000 UTF-8 bytes or less.")
+            return@launch
+        }
+        val submission = JSONObject()
+            .put("instance_id", instance).put("epoch", epoch).put("thread_id", threadId).put("text", text)
+        if (state.contextPaths.isNotEmpty()) submission.put("context_paths", JSONArray(state.contextPaths.toList()))
+        if (state.attachments.isNotEmpty()) {
+            if (state.attachments.sumOf { it.data.size } > 1536 * 1024) {
+                reportIssue("These photos are too large together. Send fewer at a time.")
+                return@launch
+            }
+            submission.put("uploads", JSONArray(state.attachments.map { image -> JSONObject()
+                .put("name", image.name).put("mime_type", image.mimeType)
+                .put("data", Base64.encodeToString(image.data, Base64.NO_WRAP)) }))
+        }
+        if (localConfirmed) submission.put("local_confirmed", true)
+        if (submission.toString().toByteArray().size > 2 * 1024 * 1024 - 4096) {
+            reportIssue("These attachments exceed the request limit. Send fewer at a time.")
+            return@launch
+        }
         pendingLocalConfirmed = localConfirmed
         val requestId = UUID.randomUUID().toString()
         pendingId = requestId; pendingText = text
@@ -668,15 +801,7 @@ class ZedLinkViewModel(application: Application) : AndroidViewModel(application)
             return@launch
         }
         try {
-            val result = activeClient.rpc("thread.send", JSONObject()
-                .put("instance_id", instance).put("epoch", epoch).put("thread_id", threadId).put("text", text)
-                .apply {
-                    if (pendingContextPaths.isNotEmpty()) put("context_paths", JSONArray(pendingContextPaths.toList()))
-                    if (pendingAttachments.isNotEmpty()) put("uploads", JSONArray(pendingAttachments.map { image -> JSONObject()
-                        .put("name", image.name).put("mime_type", image.mimeType)
-                        .put("data", Base64.encodeToString(image.data, Base64.NO_WRAP)) }))
-                    if (pendingLocalConfirmed) put("local_confirmed", true)
-                }, requestId)
+            val result = activeClient.rpc("thread.send", submission, requestId)
             if (!current() || pendingId != requestId) return@launch
             receiptKey()?.let { preferences.edit().remove(it).apply() }
             state = state.copy(pendingReview = false, canRetry = false)
@@ -824,6 +949,25 @@ class ZedLinkViewModel(application: Application) : AndroidViewModel(application)
     private val activityMutex = Mutex()
     private var pendingActivity: Pair<String, String>? = null
 
+    var machineAlert by mutableStateOf<Pair<ConnectionProfile, String>?>(null)
+        private set
+
+    fun reviewPush(gateway: String?, id: String) {
+        if (!id.matches(Regex("[a-f0-9]{64}"))) return
+        if (gateway == null || gateway.equals(state.profile?.gatewayId, true)) { reviewActivity(id); return }
+        val profile = state.profiles.singleOrNull { it.id in machineRoutes && it.gatewayId.equals(gateway, true) }
+        if (profile == null) reportIssue("Select the paired machine in Connections to review this alert.")
+        else machineAlert = profile to id
+    }
+
+    fun confirmMachineAlert(open: Boolean) {
+        val (route, event) = machineAlert ?: return
+        machineAlert = null
+        if (!open || route !in state.profiles || route.id !in machineRoutes || !canChangeMachine()) return
+        changeConnection(route, null, null)
+        reviewActivity(event)
+    }
+
     fun reviewActivity(id: String) {
         val gateway = state.profile?.gatewayId ?: return
         if (!id.matches(Regex("[a-f0-9]{64}"))) return
@@ -957,11 +1101,10 @@ class ZedLinkViewModel(application: Application) : AndroidViewModel(application)
             }
         }
         if (scope != listOf(connectionGeneration, state.profile?.gatewayId, state.targetId, state.instanceId, state.epoch)) return
-        val changed = threads.filter { thread -> state.threads.any { it.id == thread.id && it.copy(runningObservedMs = null) != thread.copy(runningObservedMs = null) } && thread.id != state.selectedThreadId }.map { it.id }.toSet()
+        val changed = threads.filter { thread -> state.threads.any { it.id == thread.id && it.copy(runningObservedMs = null, desktopSelected = false) != thread.copy(runningObservedMs = null, desktopSelected = false) } && thread.id != state.selectedThreadId }.map { it.id }.toSet()
         val selected = state.selectedThreadId?.takeIf { id -> threads.any { it.id == id } }
         state = state.copy(threads = threads, selectedThreadId = selected,
             pinnedThreads = preferences.getStringSet(sessionPinsKey(), emptySet()).orEmpty().toSet(),
-            recentThreadIds = preferences.getString(sessionRecentKey(), "").orEmpty().lines().filter { it.isNotBlank() },
             updatedThreads = (state.updatedThreads + changed) - setOfNotNull(selected),
             snapshot = if (selected == null) null else state.snapshot)
     }
@@ -973,7 +1116,6 @@ class ZedLinkViewModel(application: Application) : AndroidViewModel(application)
         state = state.copy(targets = state.targets.map { if (it.id == target.id) it.copy(pins = pins) else it })
     }
     private fun sessionPinsKey(targetId: String? = state.targetId) = "sessionPins." + listOf(state.profile?.gatewayId, targetId).joinToString("\n")
-    private fun sessionRecentKey() = "sessionRecent." + listOf(state.profile?.gatewayId, state.targetId).joinToString("\n")
     fun toggleSessionPin(id: String) {
         val pins = if (id in state.pinnedThreads) state.pinnedThreads - id else state.pinnedThreads + id
         preferences.edit().putStringSet(sessionPinsKey(), pins).apply()
@@ -1264,7 +1406,9 @@ class ZedLinkViewModel(application: Application) : AndroidViewModel(application)
             checkIdentity(info)
             state = state.copy(capabilities = info.optJSONArray("capabilities").strings().toSet())
             val base = JSONObject().put("instance_id", state.instanceId).put("epoch", state.epoch).put("thread_id", threadId)
-            var files = state.projectFiles; var entries = state.changes; var revision = state.changesRevision
+            var files = state.projectFiles; var entries = state.changes
+            var revision: String? = null
+            var branch = ""
             var terminals = emptyList<NativeTerminal>(); var configuredTasks = state.configuredTasks; var debuggerCatalog = state.debuggerCatalog; var debuggerSessions = state.debuggerSessions
             if ("project.files" in state.capabilities) {
                 val result = client!!.rpc("project.files", JSONObject(base.toString()))
@@ -1276,6 +1420,7 @@ class ZedLinkViewModel(application: Application) : AndroidViewModel(application)
             if ("changes.snapshot" in state.capabilities) {
                 val result = client!!.rpc("changes.snapshot", JSONObject(base.toString()))
                 revision = result.optJSONObject("repository")?.optString("revision")
+                branch = result.optJSONObject("repository")?.opt("branch") as? String ?: ""
                 entries = result.optJSONArray("entries").objects().mapNotNull { row -> val path = row.optString("path"); if (path.isBlank()) null else NativeChange(path, row.optString("status", "changed"), row.optString("staging", "unstaged")) }
             }
             if ("terminal.list" in state.capabilities) {
@@ -1302,7 +1447,7 @@ class ZedLinkViewModel(application: Application) : AndroidViewModel(application)
             } else emptyList()
             if (!current()) return@launch
             val staleDiff = revision != state.changesRevision && state.previewTitle == "Working tree diff"
-            state = state.copy(projectFiles = files, changes = entries, changesRevision = revision, terminals = terminals,
+            state = state.copy(projectFiles = files, changes = entries, changesRevision = revision, changesBranch = branch, terminals = terminals,
                 previewTitle = if (staleDiff) "" else state.previewTitle,
                 previewContent = if (staleDiff) "" else state.previewContent,
                 previewLoading = if (staleDiff) false else state.previewLoading,
@@ -1583,7 +1728,8 @@ class ZedLinkViewModel(application: Application) : AndroidViewModel(application)
             check(current())
             val params = JSONObject().put("instance_id", state.instanceId).put("epoch", state.epoch)
                 .put("thread_id", state.selectedThreadId).put("thumbnail", thumbnail)
-            if (source.path != null) params.put("path", source.path)
+            if (source.page != null) params.put("url", source.page)
+            else if (source.path != null) params.put("path", source.path)
             else params.put("entry_index", source.entryIndex).put("image_id", source.id)
             val result = transport.rpc(source.method, params)
             val payload = withContext(Dispatchers.Default) { decodeImagePayload(result) }
@@ -1592,6 +1738,34 @@ class ZedLinkViewModel(application: Application) : AndroidViewModel(application)
         } finally {
             imageRequests.release()
         }
+    }
+
+    internal suspend fun performWorkspaceOperation(item: WorkspaceOperation, text: String) {
+        val transport = client ?: throw GatewayException("No connection.")
+        fun current() = transport === client && state.live && !state.readOnly &&
+            item.scope == projectAccessScope(state) && item.action.method in state.capabilities
+        val params = JSONObject().put("instance_id", state.instanceId).put("epoch", state.epoch)
+            .put("thread_id", state.selectedThreadId).put("revision", item.revision)
+        if (item.action == WorkspaceAction.EDIT) {
+            params.put("path", item.target).put("content", text)
+        } else {
+            params.put("action", item.action.name.lowercase()).put("branch", item.target)
+                .put("value", if (item.action.method == "changes.sync") "origin" else text)
+        }
+        repeat(45) {
+            if (!current()) throw GatewayException("Workspace changed.")
+            val result = transport.rpc(item.action.method, params, item.id)
+            if (!current()) throw GatewayException("Workspace changed.")
+            when (result.optString("outcome")) {
+                "succeeded" -> {
+                    if (item.action == WorkspaceAction.EDIT) previewFile(item.target) else loadProjectContext()
+                    return
+                }
+                "running" -> delay(450)
+                else -> throw GatewayException("Result unknown.")
+            }
+        }
+        throw GatewayException("Result unknown.")
     }
 
     fun previewFile(path: String) = viewModelScope.launch {
@@ -1614,7 +1788,7 @@ class ZedLinkViewModel(application: Application) : AndroidViewModel(application)
             val result = transport!!.rpc("project.file", JSONObject().put("instance_id", scope[2]).put("epoch", scope[3]).put("thread_id", scope[4]).put("path", path))
             if (!current()) return@launch
             if (result.optString("path") != path || result.opt("content") !is String) throw GatewayException("Invalid file preview")
-            state = state.copy(previewContent = result.getString("content"), previewReadable = true, previewLoading = false, previewTruncated = result.optBoolean("truncated"))
+            state = state.copy(previewContent = result.getString("content"), previewRevision = result.opt("revision") as? String, previewReadable = true, previewLoading = false, previewTruncated = result.optBoolean("truncated"))
         } catch (cancelled: CancellationException) {
             if (current()) state = state.copy(previewLoading = false)
             throw cancelled
@@ -1753,6 +1927,7 @@ class ZedLinkViewModel(application: Application) : AndroidViewModel(application)
     private fun saveProfile(profile: ConnectionProfile): ConnectionProfile {
         val profiles = loadProfiles()
         val saved = ConnectionProfiles.profileForSave(profile, profiles)
+        profiles.firstOrNull { it.id == saved.id && it != saved }?.let { monitor(it, false) }
         persistProfiles(profiles.filterNot { it.id == saved.id } + saved)
         return saved
     }

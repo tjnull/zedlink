@@ -80,6 +80,11 @@ class GatewayClient(private val profile: ConnectionProfile, private val token: S
         ConnectionLinks.endpoint(origin)
         val url = URL(origin + path)
         if (url.protocol != "https") throw GatewayException("ZedLink requires a trusted HTTPS address.")
+        // A 2 MiB image can exceed the normal response cap after base64 encoding.
+        val limit = when (body?.optString("method")) {
+            "thread.image", "project.image" -> 3 * 1024 * 1024
+            else -> 1_048_576
+        }
         val connection = (url.openConnection() as HttpURLConnection).apply {
             instanceFollowRedirects = false
             connectTimeout = 10_000
@@ -112,14 +117,14 @@ class GatewayClient(private val profile: ConnectionProfile, private val token: S
             val bytes = stream?.use { input ->
                 val output = ByteArrayOutputStream()
                 val buffer = ByteArray(8192)
-                while (output.size() <= 1_048_576) {
+                while (output.size() <= limit) {
                     val count = input.read(buffer)
                     if (count < 0) break
                     output.write(buffer, 0, count)
                 }
                 output.toByteArray()
             } ?: ByteArray(0)
-            if (bytes.size > 1_048_576) throw GatewayException("Gateway response was too large.")
+            if (bytes.size > limit) throw GatewayException("Gateway response was too large.")
             val objectValue = runCatching { JSONObject(bytes.toString(Charsets.UTF_8)) }
                 .getOrElse { throw GatewayException("Gateway returned an invalid response.") }
             if (status !in 200..299) {
@@ -140,6 +145,10 @@ class GatewayClient(private val profile: ConnectionProfile, private val token: S
 
         private fun apiMessage(code: String): String = when (code) {
             "UNAUTHENTICATED" -> "Device credential was revoked. Pair again."
+            "PAGE_NOT_SHARED" -> "Share this exact page with tools/share_localhost.py on the desktop, then retry."
+            "PREVIEW_ACCESS_DENIED" -> "Check project access in Zed and confirm the thread is still shared."
+            "INVALID_PREVIEW_URL" -> "Choose a localhost web address without credentials."
+            "RENDER_BUSY" -> "Another preview is loading. Try again in a moment."
             "THREAD_NOT_EXPOSED" -> "This thread is no longer exposed in desktop Zed."
             "INSTANCE_UNAVAILABLE" -> "Desktop Zed is unavailable."
             "RESYNC_REQUIRED" -> "Native event history changed; refreshing the conversation."

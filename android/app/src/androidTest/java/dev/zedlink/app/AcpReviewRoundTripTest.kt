@@ -25,6 +25,7 @@ class AcpReviewRoundTripTest {
         assumeTrue(args.getString("zedlinkEditReview") == "1" && thread.isNotBlank())
 
         ActivityScenario.launch(MainActivity::class.java).use {
+            awaitNode(hasText("Shared") and hasClickAction()).performClick()
             awaitNode(hasTestTag("thread-$thread")).performClick()
             val summary = hasText("Review edits ·", substring = true) and hasClickAction()
             awaitNode(summary).performClick()
@@ -42,6 +43,7 @@ class AcpReviewRoundTripTest {
         assumeTrue(args.getString("zedlinkAcpReview") == "1" && thread.isNotBlank())
 
         ActivityScenario.launch(MainActivity::class.java).use {
+            awaitNode(hasText("Shared") and hasClickAction()).performClick()
             awaitNode(hasTestTag("thread-$thread")).performClick()
             val nonce = UUID.randomUUID().toString()
             awaitNode(hasTestTag("prompt-field")).performTextInput("Check review $nonce")

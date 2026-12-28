@@ -29,6 +29,76 @@ import org.junit.Test
 class MobileLayoutTest {
     @get:Rule val compose = createComposeRule()
 
+    @Test fun sessionSwipesArchiveAndAskBeforeDeleting() {
+        val row = SessionRow(ZedTarget("id", "Project", true), NativeThread("fixture", "Test", "Idle", null), false, false)
+        val archived = mutableStateOf(false)
+        var deleteRequests = 0
+        compose.setContent {
+            ZedLinkTheme("dark") {
+                SwipeSession(row, "Project", archived.value, { archived.value = it }, { deleteRequests++ },
+                    { fail("Unexpected pin") }, { fail("Unexpected navigation") })
+            }
+        }
+        val thread = compose.onNodeWithTag("thread-fixture")
+        thread.performTouchInput { swipeRight() }
+        compose.runOnIdle { assertTrue(archived.value); assertEquals(0, deleteRequests) }
+        thread.performTouchInput { swipeLeft() }
+        compose.runOnIdle { assertEquals(1, deleteRequests) }
+        thread.assertExists()
+    }
+
+    @Test fun currentSessionsHideRetainedThreadsUntilSharedIsSelected() {
+        val application = androidx.test.platform.app.InstrumentationRegistry.getInstrumentation()
+            .targetContext.applicationContext as android.app.Application
+        org.junit.Assume.assumeTrue(application.getSharedPreferences("zedlink-profile", 0).all.isEmpty())
+        val store = androidx.lifecycle.ViewModelStore()
+        lateinit var model: ZedLinkViewModel
+        compose.runOnIdle { model = ZedLinkViewModel(application); store.put("session-fixture", model) }
+        val target = ZedTarget("project", "Demo", true, "instance", "epoch")
+        val fixture = AppState(live = true, instanceId = target.instance, epoch = target.epoch,
+            targetId = target.id, targets = listOf(target), threads = listOf(
+                NativeThread("current", "Selected fixture", "Idle", null, desktopSelected = true),
+                NativeThread("old", "Older fixture", "Idle", null),
+            ))
+        try {
+            compose.setContent { ZedLinkTheme("dark") { SessionsScreen(fixture, model) {} } }
+            compose.onNodeWithText("Current").assertIsSelected()
+            compose.onNodeWithTag("thread-current").assertExists()
+            compose.onNodeWithTag("thread-old").assertDoesNotExist()
+            compose.onNodeWithText("Shared").performClick()
+            compose.onNodeWithTag("session-list").performScrollToNode(hasTestTag("thread-old"))
+            compose.onNodeWithTag("thread-old").assertIsDisplayed()
+            compose.onNodeWithTag("session-list").performScrollToIndex(0)
+            compose.onNodeWithText("Running").performClick()
+            compose.onNodeWithText("No matching sessions").assertExists()
+        } finally {
+            compose.runOnIdle { store.clear() }
+        }
+    }
+
+    @Test fun newSessionProjectPickerFiltersUnavailableAndActiveProjects() {
+        val application = androidx.test.platform.app.InstrumentationRegistry.getInstrumentation()
+            .targetContext.applicationContext as android.app.Application
+        org.junit.Assume.assumeTrue(application.getSharedPreferences("zedlink-profile", 0).all.isEmpty())
+        val store = androidx.lifecycle.ViewModelStore()
+        lateinit var model: ZedLinkViewModel
+        compose.runOnIdle { model = ZedLinkViewModel(application); store.put("picker-fixture", model) }
+        val fixture = AppState(live = true, targetId = "one", capabilities = setOf("thread.create"),
+            targets = listOf(ZedTarget("one", "Notes", true), ZedTarget("two", "API", true),
+                ZedTarget("offline", "API archive", false)))
+        try {
+            compose.setContent { ZedLinkTheme("dark") { SessionsScreen(fixture, model) {} } }
+            compose.onNodeWithContentDescription("New Agent session").performClick()
+            compose.onNodeWithTag("new-session-workspace").performClick()
+            compose.onNodeWithTag("project-query").performTextInput("api")
+            compose.onNodeWithTag("choose-project-one").assertDoesNotExist()
+            compose.onNodeWithTag("choose-project-offline").assertIsNotEnabled()
+            compose.onNodeWithTag("choose-project-two").assertIsEnabled()
+        } finally {
+            compose.runOnIdle { store.clear() }
+        }
+    }
+
     @Test fun failedToolExpandsWithoutLosingItsNewStatus() {
         val status = mutableStateOf("In Progress")
         compose.setContent {
