@@ -16,7 +16,7 @@ This guide installs the Linux host components: patched Zed **1.33.0** (upstream 
 
 The first Zed build can take a while. ZedLink does not download model weights or copy model credentials.
 
-Zed 1.31.0 was compiled locally on Linux with Rust 1.100.0. Real-Zed fixtures passed native streaming, duplicate-send protection, replay, cancellation, tool denial/approval, and paired localhost HTTPS/ACP checks. The source and integration patch now target 1.33.0. Compilation and runtime validation for 1.33.0 are pending; the 1.31.0 results do not validate the updated release. See `docs/VALIDATION_REPORT.md`.
+Zed 1.33.0 was compiled locally on Linux with Rust 1.100.0. Real-Zed fixtures passed native thread renaming, streaming, duplicate-send protection, replay, cancellation, tool denial/approval, image submissions, and paired localhost HTTPS/ACP queue checks. Physical-phone and actual configured-model tests have not been repeated for this version. See `docs/VALIDATION_REPORT.md`.
 
 ## 1. Clone the repository
 
