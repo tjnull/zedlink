@@ -5,6 +5,8 @@ import Network
 @MainActor final class SessionManager: ObservableObject {
     @Published private(set) var profile: ConnectionProfile?
     @Published private(set) var readOnly = false
+    @Published private(set) var desktopProjects: [DesktopWorkspace] = []
+    @Published private(set) var desktopMessage = ""
     @Published private(set) var targets: [ZedTarget] = []
     @Published private(set) var targetID: String?
     var desktopDescription: String? {
@@ -206,10 +208,17 @@ import Network
     private var statusCheck: UUID?
     // A new pairing creates a different device namespace for the same request ID.
     private var retryCredential: String?
+    private var retryableRequestID: String?
     var canRetryPending: Bool {
+        guard let pending, retryableRequestID == pending.id else { return false }
+        return canSubmitPending
+    }
+
+    private var canSubmitPending: Bool {
         guard let pending, let retryCredential, retryCredential == client?.token else { return false }
         return !sending && !readOnly && state == .live && capabilities.contains("thread.send") &&
             pending.text != nil && pending.threadID == selectedThreadID && snapshot?.threadID == pending.threadID &&
+            snapshot?.instanceID == instanceID && snapshot?.epoch == epoch &&
             pending.instanceID == instanceID && pending.epoch == epoch
     }
     @Published var draft = "" {
@@ -308,6 +317,7 @@ import Network
         terminalDrafts.removeAll()
         generation = UUID()
         sending = false
+        retryableRequestID = nil
         statusCheck = nil
         resumeTrace?.finish(); resumeTrace = nil
         overviewTask?.cancel(); overviewTask = nil
@@ -327,6 +337,8 @@ import Network
         client = nil
         profile = nil
         targets = []
+        desktopProjects = []
+        desktopMessage = ""
         readOnly = false
         targetID = nil
         state = .offline
@@ -369,7 +381,8 @@ import Network
     func connect(_ nextProfile: ConnectionProfile, target requestedTargetID: String? = nil,
                  routeRetryAttempt: Int = 0, openingThread: String? = nil) async {
         guard !demoPreview else { return }
-        let sameProfile = profile?.id == nextProfile.id && profile?.gatewayID.caseInsensitiveCompare(nextProfile.gatewayID) == .orderedSame
+        let sameGateway = profile?.gatewayID.caseInsensitiveCompare(nextProfile.gatewayID) == .orderedSame
+        let sameProfile = profile?.id == nextProfile.id && sameGateway
         let sameTarget = requestedTargetID == nil || requestedTargetID == targetID
         let previousThread = sameProfile && sameTarget ? selectedThreadID : nil
         let previousSnapshot = sameProfile && (requestedTargetID == nil || requestedTargetID == targetID) ? snapshot : nil
@@ -381,7 +394,7 @@ import Network
         let previousEpoch = epoch
         let previousPending = sameProfile && sameTarget ? pending : nil
         if previousPending == nil { retryCredential = nil }
-        let previousTarget = sameProfile ? targetID : nil
+        let previousTarget = sameGateway ? targetID : nil
         if sameProfile { resetConnection() } else { disconnect() }
         draft = ""
         let current = generation
@@ -428,14 +441,13 @@ import Network
             }
             if let initialTarget {
                 let rememberedThread = openingThread ?? previousThread ?? UserDefaults.standard.string(forKey: selectedThreadKey(nextProfile, targetID: initialTarget))
-                var params: [String: Any] = [:]
+                var params: [String: Any] = ["compact_tools": true]
                 if let rememberedThread { params["thread_id"] = rememberedThread }
                 if sameProfile, sameTarget, let previousInstance, let previousEpoch {
                     params["instance_id"] = previousInstance
                     params["epoch"] = previousEpoch
                 }
-                let persistedPending = UserDefaults.standard.data(forKey: pendingKey(nextProfile))
-                    .flatMap { try? JSONDecoder().decode(PendingSend.self, from: $0) }
+                let persistedPending = DeliveryReceipts.load(nextProfile, initialTarget).first
                 if let pendingID = (previousPending ?? persistedPending)?.id { params["pending_request_id"] = pendingID }
                 do {
                     let resumed = try await GatewayClient(profile: nextProfile, token: token, targetID: initialTarget)
@@ -458,6 +470,7 @@ import Network
             guard let rows = registry["targets"] as? [[String: Any]], !rows.isEmpty else {
                 throw GatewayFailure.native("This gateway has no configured Zed targets.")
             }
+            desktopProjects = DesktopWorkspace.projects(registry)
             targets = rows.compactMap(ZedTarget.parse)
             readOnly = registry["read_only"] as? Bool == true
             let preferredTarget = requestedTargetID ?? previousTarget ?? savedTarget
@@ -746,6 +759,35 @@ import Network
         }
     }
 
+    func openDesktop(_ item: DesktopWorkspace) async {
+        guard let profile, !readOnly, desktopProjects.contains(item) else { return }
+        let current = generation
+        desktopMessage = "Requesting workspace…"
+        do {
+            guard let token = await CredentialVault.shared.read(profile) else { throw GatewayFailure.invalidResponse }
+            let gateway = GatewayClient(profile: profile, token: token)
+            try await gateway.verifyIdentity()
+            guard generation == current, desktopProjects.contains(item), !readOnly else { return }
+            let response = try await gateway.rpc("desktop.open", params: ["id": item.id])
+            guard current == generation else { return }
+            desktopMessage = response["outcome"] as? String == "requested"
+                ? "Open requested. Complete any sign-in or trust prompt in Zed."
+                : "Open unconfirmed. Check Zed before retrying."
+        } catch {
+            if generation == current { desktopMessage = "Unable to confirm opening. Check the desktop host." }
+        }
+    }
+
+    func toolOutput(_ call: String, scope: [String]) async throws -> String {
+        guard operationScope == scope, let client, let selectedThreadID, let instanceID, let epoch,
+              capabilities.contains("thread.tool_output") else { throw GatewayFailure.invalidResponse }
+        let response = try await client.rpc("thread.tool_output", params: [
+            "instance_id": instanceID, "epoch": epoch, "thread_id": selectedThreadID, "call_id": call])
+        guard operationScope == scope, response["call_id"] as? String == call,
+              let text = response["text"] as? String else { throw GatewayFailure.invalidResponse }
+        return text + (response["truncated"] as? Bool == true ? "\n… More output in Zed" : "")
+    }
+
     private func refreshTargets(current: UUID, discovery: GatewayClient? = nil) async {
         guard current == generation, let source = discovery ?? client else { return }
         let request = UUID()
@@ -754,6 +796,15 @@ import Network
             let result = try await source.rpc("instance.list", params: ["include_sessions": true])
             guard current == generation, overviewRequest == request else { return }
             guard let rows = result["targets"] as? [[String: Any]] else { throw GatewayFailure.invalidResponse }
+            desktopProjects = DesktopWorkspace.projects(result)
+            // Renew registration even when the last selected Zed window is closed.
+            if let providers = result["push_providers"] as? [String: Bool], providers["apple"] == true,
+               let registered = result["push_registered"] as? [String: Bool], registered["apple"] == false,
+               ApprovalNotifications.shared.enabled, ApprovalNotifications.shared.permitted,
+               pushSync == nil, Date().timeIntervalSince(lastTokenRecovery) >= 60 {
+                lastTokenRecovery = Date()
+                Task { [weak self] in await self?.syncAPNs() }
+            }
             let previous = targets
             targets = rows.compactMap(ZedTarget.parse).map { target in
                 target.retainingSummary(from: previous.first { $0.id == target.id })
@@ -984,6 +1035,7 @@ import Network
         pathMonitor?.cancel(); pathMonitor = nil
         generation = UUID()
         sending = false
+        retryableRequestID = nil
         statusCheck = nil
         overviewTask?.cancel(); overviewTask = nil
         pollTask?.cancel(); pollTask = nil
@@ -1360,6 +1412,7 @@ import Network
         guard let client else { return }
         let scope = operationScope
         var params: [String: Any] = ["thread_id": id, "tail_entry_count": 24]
+        if capabilities.contains("thread.tool_output") { params["compact_tools"] = true }
         if let old = snapshot, old.threadID == id {
             params["tail_entry_count"] = 16
             if capabilities.contains("thread.snapshot.delta"),
@@ -1567,8 +1620,8 @@ import Network
             let reviewedSnapshot = snapshot
             let result = try await client.rpc("thread.edit_review", params: base)
             guard scope == operationScope else { return }
-            if result["pending"] as? Bool == true, let reviewedSnapshot, reviewedSnapshot.threadID == id {
-                editReview = NativeEditReview(threadID: id, instanceID: reviewedSnapshot.instanceID,
+            if result["pending"] as? Bool == true || result["undo_token"] is String, let reviewedSnapshot, reviewedSnapshot.threadID == id {
+                editReview = NativeEditReview(undoToken: result["undo_token"] as? String, threadID: id, instanceID: reviewedSnapshot.instanceID,
                     epoch: reviewedSnapshot.epoch, sequence: reviewedSnapshot.lastSequence,
                     changedFiles: result["changed_files"] as? Int ?? 0,
                     linesAdded: result["lines_added"] as? Int ?? 0, linesRemoved: result["lines_removed"] as? Int ?? 0)
@@ -1725,10 +1778,12 @@ import Network
               review == editReview, selectedThreadID == review.threadID, review.matches(snapshot) else { return }
         let scope = operationScope
         do {
-            _ = try await client.rpc("thread.edit_review.respond", params: [
+            var params: [String: Any] = [
                 "instance_id": review.instanceID, "epoch": review.epoch, "thread_id": review.threadID,
                 "action": action, "expected_last_sequence": review.sequence,
-            ])
+            ]
+            if action == "undo_reject" { params["undo_token"] = review.undoToken }
+            _ = try await client.rpc("thread.edit_review.respond", params: params)
             if scope == operationScope { try await loadAuxiliaryState(review.threadID) }
         } catch { if scope == operationScope { issue = error.localizedDescription } }
     }
@@ -2322,7 +2377,8 @@ import Network
         let scope = operationScope
         do {
             let result = try await client.rpc("thread.history", params: [
-                "thread_id": old.threadID, "before_entry_index": old.entryStartIndex
+                "thread_id": old.threadID, "before_entry_index": old.entryStartIndex,
+                "compact_tools": capabilities.contains("thread.tool_output")
             ])
             guard scope == operationScope else { return }
             try checkIdentity(result)
@@ -2479,7 +2535,9 @@ import Network
                     }
                 }
             }
-            do { try await Task.sleep(for: .seconds(state == .live ? (eventStreamLive ? 10 : 1) : 3)) }
+            let ceiling = 2_000 << min(max(0, consecutiveFailures - 1), 4)
+            let wait = consecutiveFailures > 0 ? Int.random(in: (ceiling / 2)...ceiling) : (eventStreamLive ? 10_000 : 1_000)
+            do { try await Task.sleep(for: .milliseconds(wait)) }
             catch { break }
         }
     }
@@ -2600,7 +2658,8 @@ import Network
     func respond(to approval: NativeApproval, with decision: NativeApprovalDecision) async {
         guard state == .live, capabilities.contains("approval.respond"), !resolvingApprovals.contains(approval.id), let client, let instanceID, let epoch,
               let threadID = selectedThreadID, let turnID = approval.turnID,
-              snapshot?.pendingApprovals.contains(where: { $0.id == approval.id }) == true else { return }
+              !readOnly, snapshot?.threadID == threadID, snapshot?.instanceID == instanceID, snapshot?.epoch == epoch,
+              snapshot?.pendingApprovals.contains(approval) == true, approval.decisions.contains(decision) else { return }
         let scope = operationScope
         resolvingApprovals.insert(approval.id)
         defer { resolvingApprovals.remove(approval.id) }
@@ -2715,11 +2774,13 @@ import Network
     }
 
     func retryPending(requestID: String) async {
+        guard canRetryPending else { return }
         await submitPending(requestID: requestID)
     }
 
     private func submitPending(requestID: String) async {
-        guard canRetryPending, let client, let pending, pending.id == requestID else { return }
+        guard canSubmitPending, let client, let pending, pending.id == requestID else { return }
+        retryableRequestID = nil
         let current = generation
         statusCheck = nil
         sending = true
@@ -2729,7 +2790,7 @@ import Network
             guard generation == current, self.pending?.id == pending.id else { return }
             guard let outcome = result["outcome"] as? String else { throw GatewayFailure.invalidResponse }
             // Immediate sends and retries can both return a provisional receipt.
-            if !["queued", "removed", "local_completed", "desktop_review_required"].contains(outcome) {
+            if !pending.confirmedImmediateDelivery(result) {
                 sending = false
                 delivery = "Checking the original message…"
                 await reconcilePending()
@@ -2782,12 +2843,14 @@ import Network
             applyDeliveryStatus(result)
         } catch {
             guard statusCheck == check, self.pending?.id == pending.id else { return }
+            retryableRequestID = nil
             delivery = "Request status unavailable. \(error.localizedDescription)"
         }
     }
 
     private func applyDeliveryStatus(_ status: [String: Any]) {
         guard !sending, let pending, pending.instanceID == instanceID, pending.epoch == epoch else { return }
+        retryableRequestID = status["known"] as? Bool == false ? pending.id : nil
         guard let message = pending.confirmedDelivery(status) else {
             delivery = "Delivery unconfirmed. No automatic retry."
             return
@@ -2847,10 +2910,14 @@ import Network
     }
 
     private func settlePending() {
+        retryableRequestID = nil
         statusCheck = nil
         retryCredential = nil
+        if let profile, let pending {
+            DeliveryReceipts.remove(pending.id, profile, targetID ?? "default")
+        }
         pending = nil
-        if let profile { UserDefaults.standard.removeObject(forKey: pendingKey(profile)) }
+        if let profile { restorePending(for: profile) }
     }
 
     private static func jsonText(_ value: Any?) -> String? {
@@ -2883,9 +2950,8 @@ import Network
         guard let profile, key == SessionLibrary.key(profile: profile.gatewayID, target: target, thread: thread)
         else { return false }
         let defaults = UserDefaults.standard
-        let pendingKey = "zedlink.pending.\(profile.id).\(target)"
-        let saved = defaults.data(forKey: pendingKey).flatMap { try? JSONDecoder().decode(PendingSend.self, from: $0) }
-        guard !(targetID == target && pending?.threadID == thread), saved?.threadID != thread else {
+        let saved = DeliveryReceipts.load(profile, target)
+        guard !(targetID == target && pending?.threadID == thread), !saved.contains(where: { $0.threadID == thread }) else {
             issue = "Check delivery of the pending message before deleting this session."
             return false
         }
@@ -2924,24 +2990,16 @@ import Network
         cachedConversations = saved
     }
 
-    private func pendingKey(_ profile: ConnectionProfile) -> String {
-        "zedlink.pending.\(profile.id).\(targetID ?? "default")"
-    }
-
     private func draftKey(profileID: UUID, targetID: String?, threadID: String) -> String {
         "zedlink.draft.\(profileID.uuidString).\(targetID ?? "default").\(threadID)"
     }
 
     private func persistPending(for profile: ConnectionProfile) {
-        if let pending, let data = try? JSONEncoder().encode(pending) {
-            UserDefaults.standard.set(data, forKey: pendingKey(profile))
-        }
+        if let pending { DeliveryReceipts.save(pending, profile, targetID ?? "default") }
     }
 
     private func restorePending(for profile: ConnectionProfile) {
-        if let data = UserDefaults.standard.data(forKey: pendingKey(profile)) {
-            pending = try? JSONDecoder().decode(PendingSend.self, from: data)
-            if pending != nil { delivery = "Previous send has uncertain delivery. Check its status before another send." }
-        }
+        pending = DeliveryReceipts.load(profile, targetID ?? "default").first
+        if pending != nil { delivery = "Previous send has uncertain delivery. Check its status before another send." }
     }
 }

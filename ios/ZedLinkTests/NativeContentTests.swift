@@ -4,6 +4,22 @@ import SwiftUI
 @testable import ZedLink
 
 final class ComposerFollowUpTests: XCTestCase {
+    func testDesktopProjectsRequireControlAndValidHandles() {
+        let id = UUID().uuidString
+        let projects = [["id": id, "name": "Notes", "kind": "local"],
+                        ["id": "unexpected", "name": "Other", "kind": "ssh"]]
+        XCTAssertEqual(DesktopWorkspace.projects(["read_only": false, "desktop_projects": projects]).map(\.id), [id])
+        XCTAssertTrue(DesktopWorkspace.projects(["read_only": true, "desktop_projects": projects]).isEmpty)
+        XCTAssertTrue(DesktopWorkspace.projects(["desktop_projects": projects]).isEmpty)
+    }
+
+    func testCompactToolOutputRequiresAlignedMetadata() {
+        let rows: [[String: Any]] = [["kind": "tool", "call_id": "one", "output_available": true]]
+        let meta = NativeEntryMeta.page(rows, count: 1)[0]
+        XCTAssertEqual(meta?.callID, "one")
+        XCTAssertEqual(meta?.outputAvailable, true)
+        XCTAssertNil(NativeEntryMeta.page(rows, count: 2)[0])
+    }
     func testOnlyOwnUnsteeredQueuePrefixCanMove() throws {
         func row(_ id: Int, own: Bool = true, steer: Bool = false) throws -> NativeQueueEntry {
             var fields: [String: Any] = ["index": id, "queue_entry_id": id, "preview": "Same", "steer": steer]
@@ -388,6 +404,31 @@ final class NativeContentTests: XCTestCase {
     }
 
     @MainActor
+    func testDeliveryFollowsGatewayAcrossRoutesWithoutPersistingPayload() throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let lan = ConnectionProfile(name: "LAN", route: .local, endpoint: "https://lan.invalid", gatewayID: "ABC")
+        let vpn = ConnectionProfile(name: "VPN", route: .wireGuard, endpoint: "https://vpn.invalid", gatewayID: "abc")
+        let other = ConnectionProfile(name: "Other", route: .local, endpoint: "https://other.invalid", gatewayID: "def")
+        for route in [lan, vpn] {
+            let receipt = PendingSend(id: route.name, instanceID: "instance", epoch: "epoch", threadID: "t", text: "private")
+            defaults.set(try JSONEncoder().encode(receipt), forKey: "zedlink.pending.\(route.id).project")
+        }
+        DeliveryReceipts.migrate([lan, vpn], defaults: defaults)
+        let receipts = DeliveryReceipts.load(vpn, "project", defaults: defaults)
+        XCTAssertEqual(receipts.map(\.id), ["LAN", "VPN"])
+        XCTAssertTrue(receipts.allSatisfy { $0.text == nil })
+        XCTAssertTrue(DeliveryReceipts.load(other, "project", defaults: defaults).isEmpty)
+        XCTAssertTrue(DeliveryReceipts.load(lan, "another", defaults: defaults).isEmpty)
+        DeliveryReceipts.remove("LAN", vpn, "project", defaults: defaults)
+        ProfileStore.forgetSessionData(lan, lastRoute: false, defaults: defaults)
+        XCTAssertEqual(DeliveryReceipts.load(vpn, "project", defaults: defaults).first?.id, "VPN")
+        ProfileStore.forgetSessionData(vpn, lastRoute: true, defaults: defaults)
+        XCTAssertTrue(DeliveryReceipts.load(vpn, "project", defaults: defaults).isEmpty)
+    }
+
+    @MainActor
     func testRemovingProfileOnlyForgetsItsDraftsAndLastSharedSelection() throws {
         let suite = UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
@@ -432,8 +473,13 @@ final class NativeContentTests: XCTestCase {
         status["native_request_id"] = "device:request"
         status["submission_accepted"] = false
         status["outcome"] = "queued"
+        XCTAssertFalse(pending.confirmedImmediateDelivery(status))
         XCTAssertNil(pending.confirmedDelivery(status))
         status["queue_entry_id"] = 0
+        XCTAssertTrue(pending.confirmedImmediateDelivery(status))
+        status["native_request_id"] = "device:different"
+        XCTAssertFalse(pending.confirmedImmediateDelivery(status))
+        status["native_request_id"] = "device:request"
         XCTAssertNotNil(pending.confirmedDelivery(status))
         status["outcome"] = "removed"
         XCTAssertNotNil(pending.confirmedDelivery(status))

@@ -102,8 +102,9 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
         if (FirebaseAlerts.available) {
             Text("Firebase receives a device token and generic activity alerts. Session text stays on your private connection.", color = Muted, fontSize = 12.sp)
             Row {
-                TextButton(onClick = { model.configurePush(true) }, enabled = permission.allowed && state.live && model.pushStatus != "Updating…") { Text("Register push") }
-                TextButton(onClick = { model.configurePush(false) }, enabled = state.live && model.pushStatus != "Updating…") { Text("Disable push") }
+                val canRegister = state.profile != null && !state.connecting && model.pushStatus != "Updating…"
+                TextButton(onClick = { model.configurePush(true) }, enabled = permission.allowed && canRegister) { Text("Register push") }
+                TextButton(onClick = { model.configurePush(false) }, enabled = canRegister) { Text("Disable push") }
             }
         }
         SettingsValue("Watch alerts", "Phone mirroring only")

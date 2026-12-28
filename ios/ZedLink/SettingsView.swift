@@ -402,9 +402,7 @@ private struct ConnectionDiagnosticsView: View {
                         if checking { ProgressView().controlSize(.small) }
                     }
                 } footer: {
-                    Text([RouteKind.tailscale, .wireGuard, .otherVPN].contains(profile.route)
-                         ? "This tests the saved HTTPS address. Confirm the tunnel in your VPN app."
-                         : profile.route.guidance)
+                    Text(profile.route.guidance)
                 }
             }
             Section("Current connection") {

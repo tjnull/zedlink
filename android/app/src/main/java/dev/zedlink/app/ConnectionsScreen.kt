@@ -87,6 +87,25 @@ data class ConnectionDraft(
                 }
             }
             state.profile?.let { profile ->
+                val allowed = model.catalogFor(profile)
+                if (allowed.isNotEmpty()) {
+                    var opening by remember(profile.gatewayId) { mutableStateOf<DesktopWorkspace?>(null) }
+                    ConnectionSection("Open on desktop")
+                    allowed.forEach { item ->
+                        TextButton(onClick = { opening = item }, enabled = !state.connecting, modifier = Modifier.fillMaxWidth()) {
+                            Text(item.name, modifier = Modifier.weight(1f))
+                            Text(when (item.kind) { "ssh" -> "SSH"; "container" -> "Dev Container"; else -> "Local" }, color = Muted)
+                        }
+                    }
+                    opening?.takeIf { it in allowed }?.let { item ->
+                        AlertDialog(onDismissRequest = { opening = null },
+                            title = { Text("Open ${item.name} on the desktop?") },
+                            text = { Text("Complete any sign-in or workspace trust prompts in Zed. Threads stay private until shared.") },
+                            confirmButton = { TextButton(onClick = { opening = null; model.openDesktop(item) }) { Text("Open") } },
+                            dismissButton = { TextButton(onClick = { opening = null }) { Text("Cancel") } })
+                    }
+                    if (model.desktopMessage.isNotEmpty()) Text(model.desktopMessage, color = Muted)
+                }
                 ConnectionSection("Workspaces · ${profile.name}")
                 if (state.targets.isEmpty()) Text("Connect to load workspaces.", color = Muted)
                 state.targets.forEach { target ->
@@ -198,12 +217,28 @@ data class ConnectionDraft(
         Box {
             TextButton(onClick = { routeMenu = true }, enabled = !busy) { Text("Route · ${draft.route}") }
             DropdownMenu(routeMenu, { routeMenu = false }) {
-                listOf("Tailscale", "WireGuard", "Other VPN", "Local HTTPS", "Custom HTTPS", "Private HTTPS").forEach { route ->
+                listOf(
+                    "Tailscale", "NetBird", "WireGuard", "ZeroTier", "Twingate", "Headscale",
+                    "SSH relay", "SSH local forward", "Other VPN", "Local HTTPS", "Custom HTTPS", "Private HTTPS"
+                ).forEach { route ->
                     DropdownMenuItem(text = { Text(route) }, onClick = { change(draft.copy(route = route)); routeMenu = false })
                 }
             }
         }
-        Text("Connect your private route separately. ZedLink checks HTTPS and pairing; it does not turn your VPN on.", color = Muted, fontSize = 12.sp)
+        val guidance = when (draft.route) {
+            "Tailscale" -> "Connect Tailscale and use the workstation’s verified HTTPS hostname."
+            "NetBird" -> "Connect both devices in NetBird. Check peer DNS and allow the gateway TCP port in your access policy."
+            "WireGuard" -> "Activate your WireGuard tunnel. Check that AllowedIPs includes the workstation and DNS resolves the HTTPS hostname."
+            "ZeroTier" -> "Join the same private ZeroTier network as the workstation. Confirm both devices are authorized and the gateway port is allowed."
+            "Twingate" -> "Connect Twingate and use the resource hostname. Check that your account can access the gateway port through the Connector."
+            "Headscale" -> "Connect your Tailscale client to the same Headscale server. Check private DNS and certificate trust."
+            "SSH relay" -> "Use the VPS HTTPS name. The VPS can read traffic. Check that the relay forwards WebSockets and verifies the gateway certificate."
+            "SSH local forward" -> "Requires an external SSH forward reachable from this phone. The certificate name must resolve to loopback on this device."
+            "Local HTTPS" -> "Join the same trusted local network and use a certificate valid for the entered hostname."
+            "Custom HTTPS" -> "Use a trusted HTTPS proxy with WebSocket support. If Cloudflare Access requires sign-in, use ZedLink in your browser."
+            else -> "Connect your private route separately. ZedLink checks HTTPS and pairing without turning on your VPN."
+        }
+        Text(guidance, color = Muted, fontSize = 12.sp)
         OutlinedTextField(draft.endpoint, { change(draft.copy(endpoint = it)); observed = ""; tested = null }, label = { Text("HTTPS address") }, enabled = !busy, modifier = Modifier.fillMaxWidth())
         TextButton(onClick = { advanced = !advanced }) { Text(if (advanced) "Hide gateway identity" else "Gateway identity") }
         if (advanced) OutlinedTextField(draft.gateway, { change(draft.copy(gateway = it)); observed = ""; tested = null }, label = { Text("Expected identity from workstation") }, enabled = !busy && !draft.editing, modifier = Modifier.fillMaxWidth())
