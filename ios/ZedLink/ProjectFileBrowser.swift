@@ -30,6 +30,7 @@ struct ProjectFileBrowser: View {
                     HStack {
                         Button { reading = false } label: { Label("Files", systemImage: "chevron.left") }
                         Spacer()
+                        WorkspaceActions(file: true)
                         ShareLink(item: session.previewContent) { Image(systemName: "square.and.arrow.up") }
                             .disabled(session.previewLoading)
                     }.padding()
@@ -37,7 +38,7 @@ struct ProjectFileBrowser: View {
                         ProgressView("Loading file…").frame(maxWidth: .infinity, maxHeight: .infinity)
                     } else {
                         CodeReviewView(content: session.previewContent, title: session.previewTitle, truncated: session.previewTruncated, initialLine: selectedLine)
-                        Text(session.previewTruncated ? "Partial preview · 256 KiB limit · Cannot attach" : "Read-only project file")
+                        Text(session.previewTruncated ? "Partial preview · 256 KiB limit · Cannot attach" : "Project file preview")
                             .font(.caption).foregroundStyle(.secondary).padding(.horizontal)
                         Button(session.contextPaths.contains(session.previewTitle) ? "Attached" : "Attach to prompt") {
                             session.contextPaths.insert(session.previewTitle)

@@ -28,7 +28,7 @@ import Foundation
         let type = data["type"]
         let push = type == "push"
         let test = type == "push_test"
-        let reviewOnly = push || test || ["agent_error", "turn_status", "compaction", "input_needed"].contains(type ?? "")
+        let reviewOnly = push || test || ["reminder", "agent_error", "turn_status", "compaction", "input_needed"].contains(type ?? "")
         var required = ["gateway"]
         if !test { required += ["target", "thread"] }
         if !test && (!push || data["event"] != nil || data["instance"] != nil || data["epoch"] != nil) {

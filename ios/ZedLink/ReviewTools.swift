@@ -335,13 +335,20 @@ struct ConversationScrollMetrics: PreferenceKey {
 func promptJPEG(_ image: UIImage) -> Data? {
     let size = image.size
     guard size.width > 0, size.height > 0 else { return nil }
-    let scale = min(1, 1600 / max(size.width, size.height))
-    let format = UIGraphicsImageRendererFormat(); format.scale = 1
-    let outputSize = CGSize(width: size.width * scale, height: size.height * scale)
-    let renderer = UIGraphicsImageRenderer(size: outputSize, format: format)
-    let resized = renderer.image { _ in image.draw(in: CGRect(origin: .zero, size: outputSize)) }
-    for quality in [0.85, 0.65, 0.45, 0.25] {
-        if let data = resized.jpegData(compressionQuality: quality), data.count <= 1024 * 1024 { return data }
+    let format = UIGraphicsImageRendererFormat()
+    format.scale = 1
+    format.opaque = true
+    for side: CGFloat in [1600, 1200, 900] {
+        let scale = min(image.scale, side / max(size.width, size.height))
+        let output = CGSize(width: max(1, (size.width * scale).rounded()), height: max(1, (size.height * scale).rounded()))
+        let resized = UIGraphicsImageRenderer(size: output, format: format).image { context in
+            UIColor.white.setFill()
+            context.fill(CGRect(origin: .zero, size: output))
+            image.draw(in: CGRect(origin: .zero, size: output))
+        }
+        for quality: CGFloat in [0.86, 0.72, 0.55] {
+            if let data = resized.jpegData(compressionQuality: quality), data.count <= 1024 * 1024 { return data }
+        }
     }
     return nil
 }

@@ -39,3 +39,6 @@ DerivedData/
 /android/.kotlin/
 
 /.local/android-toolchain/
+/ios/.bsp/
+/ios/.swiftpm/
+/ios/xtool/

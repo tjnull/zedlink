@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>NSFaceIDUsageDescription</key>
+    <string>Unlock your paired ZedLink workspaces on this device.</string>
+	<key>CFBundleDisplayName</key>
+	<string>ZedLink Local</string>
+	<key>NSCameraUsageDescription</key>
+	<string>Scan the ZedLink pairing QR shown on your workstation.</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Connect to your paired ZedLink gateway on your private network.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Dictate a draft message or terminal input. Nothing is sent until you choose Send.</string>
+	<key>NSPhotoLibraryAddUsageDescription</key>
+	<string>Save images you choose from ZedLink to Photos.</string>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>Convert your voice into editable draft text using on-device recognition.</string>
+	<key>UILaunchScreen</key>
+	<dict/>
+	<key>UISupportedInterfaceOrientations</key>
+	<array>
+		<string>UIInterfaceOrientationPortrait</string>
+		<string>UIInterfaceOrientationLandscapeLeft</string>
+		<string>UIInterfaceOrientationLandscapeRight</string>
+	</array>
+	<key>ZedLinkSessionPreview</key>
+	<true/>
+</dict>
+</plist>

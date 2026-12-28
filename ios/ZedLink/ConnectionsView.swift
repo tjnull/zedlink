@@ -23,228 +23,407 @@ struct ConnectionDraft {
 struct ConnectionsView: View {
     @EnvironmentObject private var profiles: ProfileStore
     @EnvironmentObject private var session: SessionManager
+    @Environment(\.scenePhase) private var scenePhase
+    @StateObject private var diagnostics = ConnectionDiagnostics()
     @State private var showingAdd = false
-    @State private var checking = false
-    @State private var checkStage = ""
-    @State private var checkRun = UUID()
-    @State private var checkedProfileID: UUID?
-    @State private var checkedAt: Date?
-    @State private var checks: [ConnectionCheck] = []
-    @State private var checkedThreads: [String] = []
+    @State private var path: [UUID] = []
     @Binding var draft: ConnectionDraft
-    private var currentProfile: ConnectionProfile? { session.profile ?? profiles.preferredProfile }
-    private var currentIsLive: Bool { session.state == .live && session.profile?.id == currentProfile?.id }
+
+    private var current: ConnectionProfile? {
+        session.profile ?? (session.demoPreview ? nil : profiles.preferredProfile)
+    }
+
+    private var others: [ConnectionProfile] {
+        session.demoPreview ? [] : profiles.profiles.filter { $0.id != current?.id }
+    }
 
     var body: some View {
-        NavigationStack {
+        NavigationStack(path: $path) {
             List {
-                Section("Saved connections") {
-                    if profiles.profiles.isEmpty {
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text("No connections").font(.headline)
-                            Text("Use Pair a device on your workstation, then scan its QR or paste its pairing link here.")
-                                .font(.subheadline).foregroundStyle(ZLTheme.muted)
-                        }.padding(.vertical, 8)
-                    }
-                    ForEach(profiles.profiles) { profile in
-                        HStack(spacing: 8) {
-                            Button {
-                                profiles.markUsed(profile)
-                                Task {
-                                    await session.connect(profile)
-                                }
-                            } label: {
-                                HStack(spacing: 10) {
-                                    VStack(alignment: .leading, spacing: 4) {
-                                        Text(profile.name).font(.headline).foregroundStyle(ZLTheme.ink)
-                                        Text(profile.endpoint).font(.caption.monospaced()).foregroundStyle(ZLTheme.muted)
-                                            .lineLimit(1).truncationMode(.middle)
-                                    }
-                                    Spacer(minLength: 4)
-                                    if session.profile?.id == profile.id { ConnectionStatusView(state: session.state) }
-                                    else { Text("Connect").font(.caption) }
-                                }
-                                .frame(minHeight: 44)
-                                .contentShape(Rectangle())
+                if session.demoPreview { ConnectionPreviewNotice() }
+                if let current {
+                    overview(current)
+                    if !others.isEmpty {
+                        Section("Other connections") {
+                            ForEach(others) { profile in
+                                savedRoute(profile)
                             }
-                            .buttonStyle(.plain)
-                            .accessibilityIdentifier("connect-\(profile.id)")
-                            NavigationLink { ConnectionDetailView(profileID: profile.id) } label: {
-                                Image(systemName: "info.circle").frame(minWidth: 44, minHeight: 44)
-                            }
-                            .accessibilityLabel("Details for \(profile.name)")
                         }
                     }
-                    Button("Add connection") { showingAdd = true }
-                        .frame(minHeight: 44).accessibilityIdentifier("add-connection")
+                    if !session.demoPreview && scenePhase == .active {
+                        MachinesSection()
+                    }
+                } else {
+                    ContentUnavailableView {
+                        Label("No connections", systemImage: "desktopcomputer")
+                    } description: {
+                        Text("Choose Pair a device in desktop Zed, then scan the QR code or paste the pairing link.")
+                    } actions: {
+                        Button("Add connection", systemImage: "plus") { showingAdd = true }
+                            .buttonStyle(ZLPrimaryButtonStyle())
+                            .accessibilityIdentifier("add-connection")
+                    }
+                    .listRowSeparator(.hidden)
                 }
-                if let profile = currentProfile {
-                    Section("Current connection") {
-                        HStack(alignment: .top) {
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text(profile.name).font(.headline)
-                                Text(profile.route.rawValue).font(.subheadline).foregroundStyle(ZLTheme.muted)
-                            }
-                            Spacer()
-                            if session.profile?.id == profile.id { ConnectionStatusView(state: session.state) }
-                            else { Text("Saved").font(.caption).foregroundStyle(ZLTheme.muted) }
-                        }
-                        VStack(alignment: .leading, spacing: 5) {
-                            Text("Private HTTPS address").font(.footnote).foregroundStyle(ZLTheme.muted)
-                            Text(profile.endpoint).font(.footnote.monospaced()).textSelection(.enabled)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                        Text(profile.route.guidance).font(.footnote).foregroundStyle(ZLTheme.muted)
-                        if session.profile?.id == profile.id, !session.issue.isEmpty {
-                            Label {
-                                VStack(alignment: .leading, spacing: 4) {
-                                    Text(ConnectionHelp.forMessage(session.issue)?.title ?? "Connection needs attention")
-                                        .font(.subheadline.weight(.semibold))
-                                    Text(ConnectionHelp.forMessage(session.issue)?.detail ?? session.issue)
-                                        .font(.footnote)
-                                }
-                            } icon: { Image(systemName: "exclamationmark.triangle") }
-                                .foregroundStyle(ZLTheme.warning)
-                        }
-                        Button {
-                            Task { await checkConnection(profile) }
-                        } label: {
-                            HStack(spacing: 10) {
-                                if checking { ProgressView().controlSize(.small) }
-                                else { Image(systemName: "waveform.path.ecg") }
-                                Text(checking ? "Checking \(checkStage)…" : "Check connection")
-                                Spacer()
-                            }
-                            .frame(minHeight: 44)
-                        }
-                        .disabled(checking)
-                        .accessibilityIdentifier("check-connection")
-                    }
-
-                    Section("Connection path") {
-                        pathRow("Phone to gateway", checkID: "https", liveDetail: "Connected earlier; check again for current reachability", pendingDetail: "Run checks to verify the HTTPS route")
-                        pathRow("Paired device", checkID: "device", liveDetail: "Authorized when this session connected", pendingDetail: "Run checks to verify this device's credential")
-                        pathRow("Desktop Zed", checkID: "zed", liveDetail: "Selected workspace responded when this session connected", pendingDetail: "Run checks to verify the selected Zed workspace")
-                    }
-
-                    if checkedProfileID == profile.id, !checks.isEmpty {
-                        Section {
-                            if let checkedAt {
-                                Text("Checked \(checkedAt.formatted(date: .abbreviated, time: .shortened))")
-                                    .font(.footnote).foregroundStyle(ZLTheme.muted)
-                            }
-                            ForEach(checks) { check in
-                                ConnectionPathRow(title: check.title, detail: check.detail, passed: check.passed, failed: !check.passed)
-                            }
-                        } header: { Text("Latest checks") }
-                    }
-
-                    Section("Remote control sessions") {
-                        if checkedProfileID == profile.id,
-                           checks.first(where: { $0.id == "sessions" })?.passed == true {
-                            Text(checkedThreads.isEmpty
-                                 ? "No sessions exposed at the last check. Use /remote-control in a desktop Agent thread."
-                                 : "\(checkedThreads.count) exposed session\(checkedThreads.count == 1 ? "" : "s") at the last check.")
-                                .font(.footnote).foregroundStyle(ZLTheme.muted)
-                            ForEach(checkedThreads.indices, id: \.self) { index in
-                                Label(checkedThreads[index], systemImage: "bubble.left.and.bubble.right")
-                                    .font(.subheadline).lineLimit(2)
-                            }
-                        } else if currentIsLive {
-                            Text(session.threads.isEmpty
-                                 ? "Zed is connected. No sessions are exposed. In a desktop Agent thread, use /remote-control to share it."
-                                 : "\(session.threads.count) exposed session\(session.threads.count == 1 ? "" : "s") from the selected workspace.")
-                                .font(.footnote).foregroundStyle(ZLTheme.muted)
-                            ForEach(session.threads) { thread in
-                                Label(thread.title, systemImage: "bubble.left.and.bubble.right")
-                                    .font(.subheadline).lineLimit(2)
-                            }
-                        } else {
-                            Text("Connect to Zed to see which Agent sessions are enabled for remote control.")
-                                .font(.footnote).foregroundStyle(ZLTheme.muted)
-                        }
+            }
+            .connectionList()
+            .navigationTitle("Connections")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                if current != nil {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button("Add connection", systemImage: "plus") { showingAdd = true }
+                            .accessibilityIdentifier("add-connection")
                     }
                 }
-                if let profile = session.profile {
-                    Section("Workspaces · \(profile.name)") {
-                        if session.targets.isEmpty { Text("Connect to load workspaces.").font(.caption).foregroundStyle(ZLTheme.muted) }
-                        ForEach(session.targets) { target in
-                            Button { Task { await session.selectTarget(target.id) } } label: {
-                                HStack {
-                                    VStack(alignment: .leading, spacing: 4) {
-                                        Text(target.displayName(in: session.targets)).foregroundStyle(ZLTheme.ink)
-                                        Text(target.stale ? "Last known" : target.available ? "Available" : "Offline").font(.caption).foregroundStyle(ZLTheme.muted)
-                                    }
-                                    Spacer()
-                                    Text(session.targetID == target.id ? (session.state == .live ? "Selected" : "Reconnect") : "Switch").font(.caption)
-                                }.padding(.vertical, 4)
-                            }.disabled(session.state == .connecting || !target.available || target.stale || session.demoPreview || (session.targetID == target.id && session.state == .live))
-                                .accessibilityIdentifier("switch-target-\(target.id)")
-                        }
+            }
+            .navigationDestination(for: UUID.self) { id in
+                ConnectionDetailView(profileID: id, diagnostics: diagnostics)
+            }
+            .sheet(isPresented: $showingAdd) { AddConnectionView(draft: $draft) }
+        }
+        .onChange(of: current) { _, _ in diagnostics.resetChecks() }
+        .onChange(of: session.targetID) { _, _ in diagnostics.resetChecks() }
+        .onChange(of: session.instanceID) { _, _ in diagnostics.resetChecks() }
+        .onChange(of: session.epoch) { _, _ in diagnostics.resetChecks() }
+    }
+
+    @ViewBuilder private func overview(_ profile: ConnectionProfile) -> some View {
+        let selected = session.profile?.id == profile.id
+        let live = selected && session.state == .live
+        Section {
+            NavigationLink(value: profile.id) {
+                ConnectionHeading(profile: profile, state: selected ? session.state : nil,
+                                  viewOnly: live && session.readOnly)
+            }
+            .accessibilityIdentifier("connection-details-\(profile.id)")
+            .accessibilityLabel("\(profile.name), \(selected ? session.state.label : "Saved"), \(profile.route.rawValue)")
+            .accessibilityValue([live ? session.desktopDescription : nil, live && session.readOnly ? "View only" : nil,
+                                  profile.endpoint].compactMap { $0 }.joined(separator: ", "))
+            .accessibilityHint("Opens connection details and diagnostics")
+            if selected && !session.issue.isEmpty {
+                ConnectionProblem(message: session.issue)
+            }
+            if !live && session.state != .connecting {
+                ConnectionButton(profile: profile)
+            }
+            Button {
+                path.append(profile.id)
+                Task { await diagnostics.checkConnection(profile, session: session) }
+            } label: {
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 8) {
+                        checkLabel.fixedSize(horizontal: true, vertical: false)
+                        Spacer(minLength: 0)
+                        lastCheck(profile)
+                    }
+                    VStack(alignment: .leading, spacing: 4) {
+                        checkLabel
+                        lastCheck(profile)
                     }
                 }
-            }.listStyle(.insetGrouped).scrollContentBackground(.hidden).background(ZLTheme.background)
-                .navigationTitle("Connections").navigationBarTitleDisplayMode(.inline)
-                .sheet(isPresented: $showingAdd) { AddConnectionView(draft: $draft) }
-                .onChange(of: currentProfile) { _, _ in resetChecks() }
-                .onChange(of: session.targetID) { _, _ in resetChecks() }
+                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+            }
+            .disabled(diagnostics.checking || session.demoPreview || session.state == .connecting)
+            .accessibilityIdentifier("check-connection")
+        }
+        .listRowBackground(ZLTheme.surface)
+
+        if selected && !session.targets.isEmpty {
+            Section("Workspaces") {
+                ForEach(session.targets) { target in
+                    WorkspaceRouteRow(target: target)
+                }
+            }
+        }
+
+        let snapshot = diagnostics.checkedProfile == profile && diagnostics.hasSessions
+        if live || snapshot {
+            Section {
+                ConnectionSessions(titles: live ? session.threads.map(\.title) : diagnostics.checkedThreads,
+                                   checkedAt: live ? nil : diagnostics.checkedAt)
+            }
         }
     }
 
-    private func pathRow(_ title: String, checkID: String, liveDetail: String,
-                         pendingDetail: String) -> some View {
-        let hasChecks = checkedProfileID == currentProfile?.id && !checks.isEmpty
-        let latest = hasChecks ? checks.first(where: { $0.id == checkID }) : nil
-        return ConnectionPathRow(
-            title: title,
-            detail: latest?.detail ?? (hasChecks ? "Not checked because an earlier step did not pass." : currentIsLive ? liveDetail : pendingDetail),
-            passed: latest?.passed ?? (!hasChecks && currentIsLive),
-            failed: latest?.passed == false
-        )
+    private var checkLabel: some View {
+        Label("Check connection", systemImage: "waveform.path.ecg")
     }
 
-    private func resetChecks() {
+    @ViewBuilder private func lastCheck(_ profile: ConnectionProfile) -> some View {
+        if diagnostics.checkedProfile == profile {
+            if diagnostics.checking {
+                ProgressView().controlSize(.small)
+            } else if let date = diagnostics.checkedAt {
+                HStack(spacing: 5) {
+                    Image(systemName: diagnostics.failed ? "exclamationmark.triangle" : "checkmark")
+                        .foregroundStyle(diagnostics.failed ? ZLTheme.warning : ZLTheme.healthy)
+                        .accessibilityLabel(diagnostics.failed ? "Last check failed" : "Last check passed")
+                    Text(date, style: .time).foregroundStyle(ZLTheme.muted)
+                }
+                .font(.caption)
+                .fixedSize(horizontal: true, vertical: false)
+            }
+        }
+    }
+
+    private func savedRoute(_ profile: ConnectionProfile) -> some View {
+        // Keep the switch action independent from navigation, even inside a List.
+        VStack(alignment: .leading, spacing: 0) {
+            Button {
+                path.append(profile.id)
+            } label: {
+                HStack(spacing: 12) {
+                    ConnectionHeading(profile: profile, state: nil, compact: true)
+                    Image(systemName: "chevron.right").font(.footnote.weight(.semibold))
+                        .foregroundStyle(ZLTheme.muted).accessibilityHidden(true)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityHint("Opens connection details")
+            .accessibilityIdentifier("connection-details-\(profile.id)")
+            ConnectionButton(profile: profile).buttonStyle(.borderless)
+        }
+    }
+}
+
+private extension View {
+    func connectionList() -> some View {
+        listStyle(.plain)
+            .scrollContentBackground(.hidden)
+            .background(ZLTheme.background)
+            .listSectionSpacing(.compact)
+            .environment(\.defaultMinListRowHeight, 48)
+    }
+}
+
+private struct ConnectionPreviewNotice: View {
+    var body: some View {
+        Text("DEMO PREVIEW · No live connection")
+            .font(.caption.weight(.semibold)).foregroundStyle(ZLTheme.warning)
+            .listRowSeparator(.hidden)
+    }
+}
+
+private struct ConnectionHeading: View {
+    @EnvironmentObject private var session: SessionManager
+    let profile: ConnectionProfile
+    let state: LinkState?
+    var viewOnly = false
+    var compact = false
+    var detail = false
+
+    private var name: some View {
+        Text(profile.name)
+            .font(compact ? .headline : .title2.weight(.semibold))
+            .foregroundStyle(ZLTheme.ink)
+            .accessibilityIdentifier("connection-name")
+            .lineLimit(detail ? nil : 2)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+
+    @ViewBuilder private var status: some View {
+        if let state {
+            ConnectionStatusView(state: state)
+                .accessibilityIdentifier("connection-state")
+                .fixedSize(horizontal: true, vertical: false)
+        } else if !compact {
+            Text("Saved").font(.subheadline).foregroundStyle(ZLTheme.muted)
+                .fixedSize(horizontal: true, vertical: false)
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 12) {
+                    name.fixedSize(horizontal: true, vertical: false)
+                    Spacer(minLength: 0)
+                    status
+                }
+                VStack(alignment: .leading, spacing: 6) {
+                    name
+                    status
+                }
+            }
+            if profile.id == session.profile?.id, let desktop = session.desktopDescription {
+                Text(desktop).font(.subheadline.weight(.medium)).fixedSize(horizontal: false, vertical: true)
+            }
+            Label(viewOnly ? "\(profile.route.rawValue) · View only" : profile.route.rawValue,
+                  systemImage: "desktopcomputer")
+                .font(.subheadline.weight(.medium)).foregroundStyle(ZLTheme.focus)
+            Text(verbatim: profile.endpoint)
+                .font(.footnote.monospaced()).foregroundStyle(ZLTheme.muted)
+                .lineLimit(detail ? nil : 1).truncationMode(.middle)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.vertical, compact ? 4 : 10)
+        .contentShape(Rectangle())
+    }
+}
+
+private struct ConnectionProblem: View {
+    let message: String
+    var body: some View {
+        let help = ConnectionHelp.forMessage(message)
+        Label {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(help?.title ?? "Connection needs attention").font(.subheadline.bold())
+                Text(help?.detail ?? message).font(.footnote).foregroundStyle(ZLTheme.ink)
+            }
+        } icon: { Image(systemName: "exclamationmark.triangle") }
+        .foregroundStyle(ZLTheme.warning)
+    }
+}
+
+private struct ConnectionButton: View {
+    let profile: ConnectionProfile
+    @EnvironmentObject private var profiles: ProfileStore
+    @EnvironmentObject private var session: SessionManager
+    @State private var busy = false
+
+    var body: some View {
+        let selected = session.profile?.id == profile.id
+        Button {
+            busy = true
+            profiles.markUsed(profile)
+            Task {
+                defer { busy = false }
+                await session.connect(profile)
+            }
+        } label: {
+            Label(selected ? "Reconnect" : "Connect", systemImage: selected ? "arrow.clockwise" : "link")
+                .frame(minHeight: 44)
+        }
+        .disabled(busy || session.state == .connecting || session.demoPreview)
+        .accessibilityIdentifier("connect-\(profile.id)")
+        .accessibilityHint("Connects to \(profile.name)")
+    }
+}
+
+private struct WorkspaceRouteRow: View {
+    let target: ZedTarget
+    @EnvironmentObject private var session: SessionManager
+
+    var body: some View {
+        let selected = session.targetID == target.id
+        let available = target.available && !target.stale
+        let active = selected && available && session.state == .live
+        let caption = target.stale ? "Last known" : !target.available ? "Offline" :
+            active ? "Selected" : selected ? "Reconnect" : "Switch"
+        Button { Task { await session.selectTarget(target.id) } } label: {
+            HStack(spacing: 12) {
+                Image(systemName: active ? "folder.fill" : "folder")
+                    .foregroundStyle(active ? ZLTheme.focus : ZLTheme.muted)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(target.displayName(in: session.targets)).font(.body.weight(.medium))
+                        .foregroundStyle(ZLTheme.ink).lineLimit(2)
+                    if let host = target.desktopDescription {
+                        Text(host).font(.caption).foregroundStyle(ZLTheme.muted)
+                    }
+                    Text(caption).font(.caption).foregroundStyle(ZLTheme.muted)
+                }
+                Spacer(minLength: 0)
+                if active {
+                    Image(systemName: "checkmark").foregroundStyle(ZLTheme.focus)
+                } else if available {
+                    Image(systemName: "arrow.left.arrow.right").foregroundStyle(ZLTheme.muted)
+                }
+            }
+            .frame(minHeight: 44).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(active || !available || session.state == .connecting || session.demoPreview)
+        .accessibilityIdentifier("switch-target-\(target.id)")
+    }
+}
+
+private struct ConnectionSessions: View {
+    let titles: [String]
+    let checkedAt: Date?
+
+    var body: some View {
+        DisclosureGroup {
+            if let checkedAt {
+                Text("At last check · \(checkedAt.formatted(date: .abbreviated, time: .shortened))")
+                    .font(.footnote).foregroundStyle(ZLTheme.muted)
+            }
+            if titles.isEmpty {
+                Text("Use /remote-control in a desktop Agent thread to share it here.")
+                    .font(.footnote).foregroundStyle(ZLTheme.muted)
+            }
+            ForEach(titles.indices, id: \.self) { index in
+                Text(titles[index]).font(.subheadline).lineLimit(2)
+            }
+        } label: {
+            Label(checkedAt == nil ? "Shared sessions (\(titles.count))" : "Last checked sessions (\(titles.count))",
+                  systemImage: "bubble.left.and.bubble.right")
+                .frame(minHeight: 44)
+        }
+        .accessibilityIdentifier("shared-sessions")
+    }
+}
+
+@MainActor private final class ConnectionDiagnostics: ObservableObject {
+    @Published private(set) var checkStage: CheckStage?
+    var checking: Bool { checkStage != nil }
+    @Published private(set) var checkedProfile: ConnectionProfile?
+    @Published private(set) var checkedAt: Date?
+    @Published private(set) var checks: [ConnectionCheck] = []
+    @Published private(set) var checkedThreads: [String] = []
+    private var checkRun = UUID()
+
+    var failed: Bool { checks.contains { !$0.passed } }
+    var hasSessions: Bool { checks.contains { $0.id == .sessions && $0.passed } }
+
+    func resetChecks() {
         checkRun = UUID()
-        checking = false
-        checkStage = ""
+        checkStage = nil
         checks = []
         checkedThreads = []
-        checkedProfileID = nil
+        checkedProfile = nil
+        checkedAt = nil
     }
 
-    @MainActor private func checkConnection(_ profile: ConnectionProfile) async {
+    func checkConnection(_ profile: ConnectionProfile, session: SessionManager) async {
+        guard !session.demoPreview, !checking, session.state != .connecting else { return }
         let run = UUID()
         checkRun = run
-        checking = true
-        checkStage = "HTTPS"
-        checkedProfileID = profile.id
+        checkStage = .https
+        checkedProfile = profile
         checkedAt = nil
         checks = []
         checkedThreads = []
         defer {
-            if checkRun == run { checking = false; checkStage = ""; checkedAt = Date() }
+            if checkRun == run {
+                checkStage = nil
+                checkedAt = Date()
+            }
         }
 
         let client = GatewayClient(profile: profile, token: nil)
         do {
             let observedID = try await client.gatewayID()
             guard checkRun == run else { return }
-            checks.append(.init(id: "https", title: "Private HTTPS", detail: "Gateway answered over trusted HTTPS.", passed: true))
+            checks.append(.init(id: .https, detail: "Gateway answered over trusted HTTPS.", passed: true))
+            checkStage = .identity
             guard observedID.caseInsensitiveCompare(profile.gatewayID) == .orderedSame else {
-                checks.append(.init(id: "identity", title: "Gateway identity", detail: "The gateway ID changed. Review this saved address before sending a credential.", passed: false))
+                checks.append(.init(id: .identity, detail: "The gateway ID changed. Review this saved address before sending a credential.", passed: false))
                 return
             }
-            checks.append(.init(id: "identity", title: "Gateway identity", detail: "Matches this saved connection.", passed: true))
+            checks.append(.init(id: .identity, detail: "Matches this saved connection.", passed: true))
         } catch {
             guard checkRun == run else { return }
-            checks.append(.init(id: "https", title: "Private HTTPS", detail: error.localizedDescription, passed: false))
+            checks.append(.init(id: .https, detail: error.localizedDescription, passed: false))
             return
         }
 
-        checkStage = "device"
+        checkStage = .device
         guard let token = await CredentialVault.shared.read(profile) else {
             guard checkRun == run else { return }
-            checks.append(.init(id: "device", title: "Paired device", detail: "No local credential is saved. Pair this iPhone again.", passed: false))
+            checks.append(.init(id: .device, detail: "No local credential is saved. Pair this iPhone again.", passed: false))
             return
         }
         guard checkRun == run else { return }
@@ -256,14 +435,14 @@ struct ConnectionsView: View {
             guard checkRun == run else { return }
             guard let rows = registry["targets"] as? [[String: Any]] else { throw GatewayFailure.invalidResponse }
             targets = rows
-            checks.append(.init(id: "device", title: "Paired device", detail: "Gateway accepted this device's credential.", passed: true))
+            checks.append(.init(id: .device, detail: "Gateway accepted this device's credential.", passed: true))
         } catch {
             guard checkRun == run else { return }
-            checks.append(.init(id: "device", title: "Paired device", detail: error.localizedDescription, passed: false))
+            checks.append(.init(id: .device, detail: error.localizedDescription, passed: false))
             return
         }
 
-        checkStage = "Zed"
+        checkStage = .zed
         let preferredTargetID = session.profile?.id == profile.id
             ? (session.targetID ?? session.savedTargetID(for: profile))
             : session.savedTargetID(for: profile)
@@ -273,11 +452,11 @@ struct ConnectionsView: View {
             : targets.first(where: { $0["target_id"] as? String == targetID })
         guard let target = selectedTarget,
               let selectedID = target["target_id"] as? String else {
-            checks.append(.init(id: "zed", title: "Desktop Zed", detail: "No Zed workspace is configured or available.", passed: false))
+            checks.append(.init(id: .zed, detail: "No Zed workspace is configured or available.", passed: false))
             return
         }
         guard target["available"] as? Bool == true else {
-            checks.append(.init(id: "zed", title: "Desktop Zed", detail: "The selected Zed workspace is offline. Open desktop Zed and its project.", passed: false))
+            checks.append(.init(id: .zed, detail: "The selected Zed workspace is offline. Open desktop Zed and its project.", passed: false))
             return
         }
         let targetClient = GatewayClient(profile: profile, token: token, targetID: selectedID)
@@ -290,14 +469,14 @@ struct ConnectionsView: View {
                   let currentEpoch = info["epoch"] as? String else { throw GatewayFailure.invalidResponse }
             instanceID = currentInstance
             epoch = currentEpoch
-            checks.append(.init(id: "zed", title: "Desktop Zed", detail: "\(target["label"] as? String ?? "Selected workspace") is responding.", passed: true))
+            checks.append(.init(id: .zed, detail: "\(target["label"] as? String ?? "Selected workspace") is responding.", passed: true))
         } catch {
             guard checkRun == run else { return }
-            checks.append(.init(id: "zed", title: "Desktop Zed", detail: error.localizedDescription, passed: false))
+            checks.append(.init(id: .zed, detail: error.localizedDescription, passed: false))
             return
         }
 
-        checkStage = "sessions"
+        checkStage = .sessions
         do {
             let result = try await targetClient.rpc("thread.list")
             guard checkRun == run else { return }
@@ -307,104 +486,229 @@ struct ConnectionsView: View {
             }
             guard let rows = result["threads"] as? [[String: Any]] else { throw GatewayFailure.invalidResponse }
             checkedThreads = rows.map { $0["title"] as? String ?? "Untitled Agent thread" }
-            checks.append(.init(id: "sessions", title: "Remote control sessions", detail: rows.isEmpty
+            checks.append(.init(id: .sessions, detail: rows.isEmpty
                                 ? "None exposed. Use /remote-control in a desktop Agent thread."
                                 : "\(rows.count) exposed session\(rows.count == 1 ? "" : "s") available.", passed: true))
         } catch {
             guard checkRun == run else { return }
-            checks.append(.init(id: "sessions", title: "Remote control sessions", detail: error.localizedDescription, passed: false))
+            checks.append(.init(id: .sessions, detail: error.localizedDescription, passed: false))
         }
     }
 }
 
-private struct ConnectionCheck: Identifiable {
-    let id: String
-    let title: String
+private enum CheckStage: String, Identifiable, CaseIterable {
+    case https = "Private HTTPS"
+    case identity = "Gateway identity"
+    case device = "Paired device"
+    case zed = "Desktop Zed"
+    case sessions = "Shared sessions"
+
+    var id: Self { self }
+    var symbol: String {
+        switch self {
+        case .https: "lock"
+        case .identity: "checkmark.shield"
+        case .device: "iphone"
+        case .zed: "desktopcomputer"
+        case .sessions: "bubble.left.and.bubble.right"
+        }
+    }
+}
+
+private struct ConnectionCheck {
+    let id: CheckStage
     let detail: String
     let passed: Bool
 }
 
-private struct ConnectionPathRow: View {
-    let title: String
-    let detail: String
-    let passed: Bool
-    var failed = false
+private struct ConnectionPath: View {
+    let profile: ConnectionProfile
+    @ObservedObject var diagnostics: ConnectionDiagnostics
+    @EnvironmentObject private var session: SessionManager
+
+    private var matches: Bool { diagnostics.checkedProfile == profile }
+    private var running: Bool { matches && diagnostics.checking }
+
+    var body: some View {
+        Section("Connection path") {
+            VStack(alignment: .leading, spacing: 0) {
+                if matches, let date = diagnostics.checkedAt {
+                    Text("Last checked \(date.formatted(date: .abbreviated, time: .shortened))")
+                        .font(.footnote).foregroundStyle(ZLTheme.muted).padding(.bottom, 12)
+                } else if !running {
+                    Text("Run a check to verify each step.")
+                        .font(.footnote).foregroundStyle(ZLTheme.muted).padding(.bottom, 12)
+                }
+                ForEach(CheckStage.allCases) { step in
+                    let result = matches ? diagnostics.checks.first { $0.id == step } : nil
+                    ConnectionPathStep(step: step, result: result,
+                                       pending: running && diagnostics.checkStage == step,
+                                       skipped: matches && diagnostics.failed && result == nil)
+                }
+                Button {
+                    Task { await diagnostics.checkConnection(profile, session: session) }
+                } label: {
+                    Label(running ? "Checking…" : matches ? "Check again" : "Check connection",
+                          systemImage: "waveform.path.ecg")
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                }
+                .buttonStyle(ZLPrimaryButtonStyle())
+                .disabled(session.demoPreview || diagnostics.checking || session.state == .connecting)
+                .padding(.top, 12)
+                .accessibilityIdentifier("run-connection-check")
+            }
+            .padding(.vertical, 6)
+        }
+    }
+}
+
+private struct ConnectionPathStep: View {
+    let step: CheckStage
+    let result: ConnectionCheck?
+    let pending: Bool
+    let skipped: Bool
+
+    private var color: Color {
+        if let result { return result.passed ? ZLTheme.healthy : ZLTheme.warning }
+        return pending ? ZLTheme.focus : ZLTheme.muted
+    }
+
+    private var status: String {
+        if let result { return result.passed ? "Passed" : "Failed" }
+        if skipped { return "Skipped" }
+        return pending ? "Checking" : "Not checked"
+    }
 
     var body: some View {
         HStack(alignment: .top, spacing: 12) {
-            Image(systemName: passed ? "checkmark.circle.fill" : failed ? "exclamationmark.circle.fill" : "circle.dotted")
-                .foregroundStyle(passed ? ZLTheme.healthy : failed ? ZLTheme.warning : ZLTheme.muted)
-                .frame(width: 22)
-                .accessibilityHidden(true)
+            Group {
+                if pending {
+                    ProgressView().controlSize(.small)
+                } else {
+                    Image(systemName: result.map { $0.passed ? "checkmark.circle.fill" : "exclamationmark.triangle.fill" } ?? step.symbol)
+                        .foregroundStyle(color)
+                }
+            }
+            .frame(width: 26, height: 26)
             VStack(alignment: .leading, spacing: 3) {
-                Text(title).font(.subheadline.weight(.medium))
-                Text(detail).font(.footnote).foregroundStyle(ZLTheme.muted)
-                    .fixedSize(horizontal: false, vertical: true)
+                Text(step.rawValue).font(.subheadline.weight(.semibold))
+                    .foregroundStyle(skipped ? ZLTheme.muted : ZLTheme.ink)
+                    .frame(minHeight: 26)
+                if let result {
+                    Text(result.detail).font(.footnote)
+                        .foregroundStyle(result.passed ? ZLTheme.muted : ZLTheme.warning)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else if skipped {
+                    Text("Skipped").font(.footnote).foregroundStyle(ZLTheme.muted)
+                }
             }
         }
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel("\(title): \(passed ? "Passed" : failed ? "Failed" : "Not checked"). \(detail)")
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.bottom, step == .sessions ? 0 : 14)
+        .background(alignment: .topLeading) {
+            if step != .sessions {
+                Rectangle().fill(ZLTheme.line).frame(width: 1)
+                    .padding(.leading, 12.5).padding(.top, 27)
+            }
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("\(step.rawValue), \(status)")
+        .accessibilityValue(result?.detail ?? "")
+        .accessibilityIdentifier("connection-step-\(step)")
     }
 }
 
 private struct ConnectionDetailView: View {
     let profileID: UUID
+    @ObservedObject var diagnostics: ConnectionDiagnostics
     @EnvironmentObject private var profiles: ProfileStore
     @EnvironmentObject private var session: SessionManager
     @Environment(\.dismiss) private var dismiss
     @State private var editing = false
     @State private var draft = ConnectionDraft()
     @State private var removing = false
-    @State private var connecting = false
-    private var profile: ConnectionProfile? { profiles.profiles.first { $0.id == profileID } }
+
+    private var profile: ConnectionProfile? {
+        if session.demoPreview { return session.profile?.id == profileID ? session.profile : nil }
+        return profiles.profiles.first { $0.id == profileID }
+    }
+
+    private var busy: Bool { session.state == .connecting || diagnostics.checking || session.demoPreview }
+
     var body: some View {
         List {
+            if session.demoPreview { ConnectionPreviewNotice() }
             if let profile {
-                Section("Connection") {
-                    Text(profile.name).font(.headline)
-                    Text(profile.route.rawValue).foregroundStyle(ZLTheme.muted)
-                    Text(profile.endpoint).font(.caption.monospaced()).textSelection(.enabled)
-                    if session.profile?.id == profile.id {
-                        ConnectionStatusView(state: session.state)
-                        if !session.issue.isEmpty {
-                            if let help = ConnectionHelp.forMessage(session.issue) { Text(help.title).font(.headline); Text(help.detail).font(.caption) }
-                            else { Text(session.issue).font(.caption).foregroundStyle(ZLTheme.warning) }
-                        }
+                let selected = session.profile?.id == profile.id
+                let live = selected && session.state == .live
+                Section {
+                    ConnectionHeading(profile: profile, state: selected ? session.state : nil,
+                                      viewOnly: live && session.readOnly, detail: true)
+                        .textSelection(.enabled)
+                        .accessibilityElement(children: .contain)
+                    if selected && !session.issue.isEmpty {
+                        ConnectionProblem(message: session.issue)
                     }
-                    Button(session.profile?.id == profile.id ? "Reconnect" : "Connect") {
-                        connecting = true
-                        profiles.markUsed(profile)
-                        Task {
-                            defer { connecting = false }
-                            await session.connect(profile)
-                        }
-                    }.disabled(connecting)
-                        .accessibilityIdentifier("connect-\(profile.id)")
-                    Button("Edit connection") { draft = ConnectionDraft(profile); editing = true }.disabled(connecting)
+                    ConnectionButton(profile: profile).disabled(busy)
+                }
+                .listRowBackground(ZLTheme.surface)
+
+                ConnectionPath(profile: profile, diagnostics: diagnostics)
+
+                if live || (diagnostics.checkedProfile == profile && diagnostics.hasSessions) {
+                    ConnectionSessions(titles: live ? session.threads.map(\.title) : diagnostics.checkedThreads,
+                                       checkedAt: live ? nil : diagnostics.checkedAt)
+                }
+
+                Section("Configuration") {
+                    DisclosureGroup {
+                        Text(profile.route.guidance).font(.footnote).foregroundStyle(ZLTheme.muted)
+                    } label: {
+                        Label("Route setup", systemImage: "network")
+                    }
+                    DisclosureGroup {
+                        Text(profile.gatewayID).font(.footnote.monospaced()).textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Text("ZedLink verifies HTTPS and the gateway ID before sending a credential. Manage remote permissions in desktop Zed.")
+                            .font(.footnote).foregroundStyle(ZLTheme.muted)
+                    } label: {
+                        Label("Identity & access", systemImage: "lock.shield")
+                    }
                 }
                 Section {
-                    DisclosureGroup("Identity & access") {
-                        Text(profile.gatewayID).font(.caption.monospaced()).textSelection(.enabled)
-                        Text("HTTPS and gateway identity are checked before the credential is sent. Manage remote permissions in desktop Zed.").font(.caption).foregroundStyle(ZLTheme.muted)
-                    }
-                    Button("Remove saved connection", role: .destructive) { removing = true }.disabled(connecting)
+                    Button("Remove saved connection", systemImage: "trash", role: .destructive) { removing = true }
+                        .frame(minHeight: 44).disabled(busy)
+                        .accessibilityIdentifier("remove-connection")
                 }
             } else { Text("This connection was removed.") }
-        }.listStyle(.plain).scrollContentBackground(.hidden).background(ZLTheme.background)
-            .navigationTitle("Connection details").navigationBarTitleDisplayMode(.inline)
-            .sheet(isPresented: $editing) { AddConnectionView(draft: $draft) }
-            .confirmationDialog("Remove this saved connection?", isPresented: $removing) {
-                Button("Remove connection", role: .destructive) {
-                    guard let profile else { return }
-                    if session.profile?.id == profile.id { session.disconnect() }
-                    Task { await profiles.remove(profile); dismiss() }
-                }
-            } message: {
-                if let profile {
-                    let linked = profiles.profiles.contains { $0.id != profile.id && $0.gatewayID.caseInsensitiveCompare(profile.gatewayID) == .orderedSame }
-                    Text(linked ? "Only this saved address is removed. Other addresses retain their shared gateway credential. Remote access is not revoked." : "This removes the saved address and its local credential. Pair again to reconnect. Remote access is not revoked; revoke the device separately on the workstation.")
+        }
+        .connectionList()
+        .navigationTitle("Connection details")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            if let profile {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Edit") { draft = ConnectionDraft(profile); editing = true }
+                        .disabled(busy).accessibilityIdentifier("edit-connection")
                 }
             }
+        }
+        .sheet(isPresented: $editing) { AddConnectionView(draft: $draft) }
+        .confirmationDialog("Remove this saved connection?", isPresented: $removing) {
+            Button("Remove connection", role: .destructive) {
+                guard !session.demoPreview, let profile else { return }
+                if diagnostics.checkedProfile == profile { diagnostics.resetChecks() }
+                if session.profile?.id == profile.id { session.disconnect() }
+                Task { await profiles.remove(profile); dismiss() }
+            }
+        } message: {
+            if let profile {
+                let linked = profiles.profiles.contains { $0.id != profile.id && $0.gatewayID.caseInsensitiveCompare(profile.gatewayID) == .orderedSame }
+                Text(linked
+                     ? "This deletes this address, its drafts and delivery records. Other addresses keep the shared credential. Remote access stays enabled."
+                     : "This deletes the address, drafts, delivery records, local history and credential. To revoke remote access, remove the device on the workstation.")
+            }
+        }
     }
 }
 
@@ -457,10 +761,12 @@ struct AddConnectionView: View {
                         }
                     }
                 }
-                if !draft.editing { Section("Quick setup") {
-                    Button("Scan workstation QR") { Task { await scanPairingLink() } }
+                if session.demoPreview {
+                    Text("Demo preview · Network checks and pairing disabled").font(.footnote).foregroundStyle(ZLTheme.warning)
+                } else if !draft.editing { Section("Quick setup") {
+                    Button("Scan workstation QR", systemImage: "qrcode.viewfinder") { Task { await scanPairingLink() } }
                         .disabled(!DataScannerViewController.isSupported || busy).accessibilityIdentifier("scan-pairing-qr")
-                    Button("Use pairing link from clipboard") {
+                    Button("Use pairing link from clipboard", systemImage: "doc.on.clipboard") {
                         if let link = UIPasteboard.general.string { applyPairingLink(link) }
                         else { issue = "Copy the desktop pairing link first." }
                     }.disabled(busy)
@@ -484,7 +790,7 @@ struct AddConnectionView: View {
                         .disabled(busy)
                         .accessibilityIdentifier("gateway-endpoint")
                     Button("Test HTTPS endpoint") { Task { await testEndpoint() } }
-                        .disabled(busy).accessibilityIdentifier("test-connection")
+                        .disabled(busy || session.demoPreview).accessibilityIdentifier("test-connection")
                     
                     DisclosureGroup("Gateway identity", isExpanded: $showingIdentity) {
                         if !observedID.isEmpty {
@@ -501,7 +807,7 @@ struct AddConnectionView: View {
                 Section(draft.editing ? "Save connection" : "Pair this iPhone") {
                     if savedGateway != nil {
                         Button(draft.editing ? "Save changes and connect" : "Save another address") { Task { await saveExistingRoute() } }
-                            .disabled(busy || observedID.isEmpty || observedID.caseInsensitiveCompare(expectedID) != .orderedSame)
+                            .disabled(session.demoPreview || busy || observedID.isEmpty || observedID.caseInsensitiveCompare(expectedID) != .orderedSame)
                             .accessibilityIdentifier("save-existing-route")
                         Text("This gateway is already paired. Save this address as another connection and reuse its protected Keychain credential.")
                             .font(.footnote).foregroundStyle(.secondary)
@@ -520,7 +826,7 @@ struct AddConnectionView: View {
                     Text(pairingNextStep)
                         .font(.footnote).foregroundStyle(ZLTheme.muted)
                     Button("Pair and save") { Task { await pair() } }
-                        .disabled(busy || observedID.isEmpty || observedID.caseInsensitiveCompare(candidate.gatewayID) != .orderedSame || code.isEmpty)
+                        .disabled(session.demoPreview || busy || observedID.isEmpty || observedID.caseInsensitiveCompare(candidate.gatewayID) != .orderedSame || code.isEmpty)
                         .buttonStyle(ZLPrimaryButtonStyle())
                         .accessibilityIdentifier("pair-and-save")
                     }

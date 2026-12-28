@@ -32,7 +32,7 @@ enum ZLTheme {
     static let healthy = adaptive(UIColor(red: 0.47, green: 0.78, blue: 0.61, alpha: 1), UIColor(red: 0.10, green: 0.42, blue: 0.25, alpha: 1))
     static let warning = adaptive(UIColor(red: 0.89, green: 0.74, blue: 0.50, alpha: 1), UIColor(red: 0.50, green: 0.32, blue: 0.07, alpha: 1))
     static let danger = adaptive(UIColor(red: 0.92, green: 0.38, blue: 0.40, alpha: 1), UIColor(red: 0.72, green: 0.15, blue: 0.19, alpha: 1))
-    static let focus = adaptive(UIColor(red: 0.84, green: 0.91, blue: 1, alpha: 1), UIColor(red: 0.13, green: 0.30, blue: 0.61, alpha: 1))
+    static let focus = adaptive(UIColor(red: 0.52, green: 0.78, blue: 1, alpha: 1), UIColor(red: 0.04, green: 0.32, blue: 0.65, alpha: 1))
 }
 
 /// A readable primary action in both the OLED and light appearances.
@@ -73,9 +73,11 @@ struct ConnectionStatusView: View {
     var body: some View {
         HStack(spacing: 6) {
             Image(systemName: state.symbol).font(.system(size: 8, weight: .bold))
-            Text(state.label).font(.caption.monospaced().weight(.medium))
+            Text(state.label).font(.caption.weight(.semibold))
         }
         .foregroundStyle(color)
+        .padding(.horizontal, 9).padding(.vertical, 5)
+        .background(color.opacity(0.1), in: Capsule())
         .accessibilityElement(children: .combine)
         .accessibilityLabel("Connection \(state.label)")
     }
@@ -86,9 +88,44 @@ struct SectionLabel: View {
     init(_ text: String) { self.text = text }
 
     var body: some View {
-        Text(text.uppercased())
-            .font(.caption2.monospaced().weight(.semibold))
-            .tracking(1.1)
+        Text(text)
+            .font(.subheadline.weight(.semibold))
             .foregroundStyle(ZLTheme.muted)
+    }
+}
+
+struct ZLGlyph: View {
+    let symbol: String
+    var tint: Color = ZLTheme.focus
+    var size: CGFloat = 34
+
+    var body: some View {
+        Image(systemName: symbol)
+            .font(.system(size: size * 0.46, weight: .medium))
+            .foregroundStyle(tint)
+            .frame(width: size, height: size)
+            .background(tint.opacity(0.12), in: RoundedRectangle(cornerRadius: size * 0.32))
+            .accessibilityHidden(true)
+    }
+}
+
+struct ZLChoice: View {
+    let title: String
+    let selected: Bool
+    var body: some View {
+        Text(title).font(.subheadline.weight(selected ? .semibold : .regular))
+            .foregroundStyle(selected ? ZLTheme.focus : ZLTheme.muted)
+            .padding(.horizontal, 12).padding(.vertical, 7)
+            .background(selected ? ZLTheme.focus.opacity(0.14) : .clear, in: Capsule())
+            .frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
+    }
+}
+
+extension View {
+    func zlGroupedList() -> some View {
+        self.listStyle(.insetGrouped)
+            .scrollContentBackground(.hidden)
+            .background(ZLTheme.background)
+            .environment(\.defaultMinListRowHeight, 48)
     }
 }

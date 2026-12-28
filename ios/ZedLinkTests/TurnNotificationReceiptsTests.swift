@@ -2,6 +2,29 @@ import XCTest
 @testable import ZedLink
 
 @MainActor final class TurnNotificationReceiptsTests: XCTestCase {
+    func testApplePushSetupAndDeliveryAreDifferentStates() {
+        let notifications = ApprovalNotifications()
+        notifications.setNativePushStatus("Setup required", needsProvider: true)
+        XCTAssertFalse(notifications.backgroundReady)
+        XCTAssertTrue(notifications.needsProvider)
+        notifications.setNativePushStatus("Registered", ready: true)
+        XCTAssertTrue(notifications.backgroundReady)
+        XCTAssertFalse(notifications.needsProvider)
+        notifications.remoteRegistrationFailed("Test failure")
+        XCTAssertFalse(notifications.backgroundReady)
+        XCTAssertTrue(notifications.nativePushStatus.contains("Test failure"))
+    }
+
+    func testInboxAndForegroundPushShareOneReceiptPerGateway() throws {
+        let suite = "push-alert-test-" + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let receipts = TurnNotificationReceipts(defaults: defaults)
+        XCTAssertTrue(receipts.claimNotice(gateway: "First", id: "event"))
+        XCTAssertFalse(receipts.claimNotice(gateway: "first", id: "event"))
+        XCTAssertTrue(receipts.claimNotice(gateway: "second", id: "event"))
+    }
+
     func testReplayAndReconnectUseOneReceiptPerNativeEvent() throws {
         let suite = "turn-alert-test-\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))

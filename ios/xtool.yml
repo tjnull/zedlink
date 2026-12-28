@@ -1,0 +1,8 @@
+version: 1
+bundleID: dev.zedlink.local
+product: ZedLink
+infoPath: Local-Info.plist
+iconPath: ZedLink/Assets.xcassets/AppIcon.appiconset/AppIcon.png
+resources:
+  - ZedLink/Resources/terminal-icons.ttf
+  - ZedLink/Resources/terminal-font-licenses.txt

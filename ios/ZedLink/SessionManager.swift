@@ -7,6 +7,10 @@ import Network
     @Published private(set) var readOnly = false
     @Published private(set) var targets: [ZedTarget] = []
     @Published private(set) var targetID: String?
+    var desktopDescription: String? {
+        guard state == .live else { return nil }
+        return targets.first { $0.id == targetID && $0.instanceID == instanceID && $0.epoch == epoch }?.desktopDescription
+    }
     @Published private(set) var state: LinkState = .offline
     @Published private(set) var threads: [NativeThread] = []
     @Published private(set) var snapshot: ThreadSnapshot?
@@ -19,16 +23,22 @@ import Network
     @Published private(set) var createAgents: [AgentOption] = []
     @Published private(set) var elicitations: [NativeElicitation] = []
     @Published private(set) var queuedMessages: [NativeQueueEntry] = []
+    private var queueRead = UUID()
+    private var queueChange: UUID?
+    @Published private(set) var changingQueue = false
     @Published private(set) var editReview: NativeEditReview?
     @Published private(set) var threadSettings: NativeThreadSettings?
     @Published private(set) var projectFiles: [NativeProjectFile] = []
     @Published private(set) var changes: [NativeChange] = []
     @Published private(set) var changesRevision: String?
+    @Published private(set) var changesBranch = ""
+    @Published private(set) var previewRevision: String?
     @Published private(set) var terminals: [NativeTerminal] = []
     @Published private(set) var terminalSnapshot: NativeTerminalSnapshot?
     @Published private(set) var creatingTerminal = false
     @Published private(set) var configuredTasks: [NativeConfiguredTask] = []
     @Published private(set) var debuggerCatalog: [NativeDebugScenario] = []
+    @Published private(set) var debuggerUpdatedAt: Date?
     @Published private(set) var debuggerSessions: [NativeDebuggerSession] = []
     @Published private(set) var projectFolderEntries: [NativeProjectFile]?
     @Published private(set) var projectFolderTruncated = false
@@ -42,6 +52,58 @@ import Network
     @Published private(set) var previewContent = ""
     @Published var contextPaths: Set<String> = []
     @Published var attachments: [PromptAttachment] = []
+    // Only in memory. A reused thread ID in another project or epoch cannot inherit a photo.
+    private struct DraftFiles {
+        var images: [PromptAttachment]
+        var paths: Set<String>
+    }
+    private struct DraftScope: Hashable {
+        let profile: UUID
+        let target: String
+        let instance: String
+        let epoch: String
+        let thread: String
+    }
+    private var storedFiles: [DraftScope: DraftFiles] = [:]
+
+    private func fileScope(_ thread: String, in workspace: ZedTarget? = nil) -> DraftScope? {
+        guard let profile else { return nil }
+        if let workspace {
+            guard let instance = workspace.instanceID, let epoch = workspace.epoch else { return nil }
+            return DraftScope(profile: profile.id, target: workspace.id, instance: instance, epoch: epoch, thread: thread)
+        }
+        guard let targetID, let instanceID, let epoch else { return nil }
+        return DraftScope(profile: profile.id, target: targetID, instance: instanceID, epoch: epoch, thread: thread)
+    }
+
+    func hasDraftFiles(_ thread: String, in workspace: ZedTarget? = nil) -> Bool {
+        guard let scope = fileScope(thread, in: workspace) else { return false }
+        if scope == fileScope(thread), selectedThreadID == thread {
+            return !attachments.isEmpty || !contextPaths.isEmpty
+        }
+        return storedFiles[scope] != nil
+    }
+
+    private func saveDraftFiles() {
+        guard let id = selectedThreadID, let scope = fileScope(id),
+              !attachments.isEmpty || !contextPaths.isEmpty else { return }
+        storedFiles[scope] = DraftFiles(images: attachments, paths: contextPaths)
+    }
+
+    private func restoreDraftFiles() {
+        guard let id = selectedThreadID, let scope = fileScope(id),
+              let files = storedFiles.removeValue(forKey: scope) else { return }
+        attachments = files.images
+        contextPaths = files.paths
+    }
+
+    private func discardRetiredDraftFiles() {
+        guard let targetID, let instanceID, let epoch else { return }
+        storedFiles = storedFiles.filter { scope, _ in
+            scope.target != targetID || (scope.instance == instanceID && scope.epoch == epoch)
+        }
+    }
+
     @Published private(set) var supportsImages: Bool?
     @Published private(set) var liveActivity = NativeAgentActivity.ready
     @Published private(set) var diffContent = ""
@@ -58,18 +120,64 @@ import Network
     private var workspaceRequest = UUID()
     private var searchRequest = UUID()
     var operationScope: [String] { [generation.uuidString, profile?.id.uuidString ?? "", targetID ?? "", instanceID ?? "", epoch ?? "", selectedThreadID ?? ""] }
+    func followOnLockScreen() async {
+        guard !demoPreview, state == .live, let client, let targetID, let snapshot,
+              snapshot.threadID == selectedThreadID, let turn = snapshot.currentTurnID else { return }
+        let scope = ["target": targetID, "instance": snapshot.instanceID, "epoch": snapshot.epoch, "thread": snapshot.threadID]
+        await LockScreenProgress.shared.start(client: client, scope: scope, turn: turn,
+            phase: LockScreenProgress.phase(snapshot, activity: liveActivity, input: !elicitations.isEmpty))
+    }
+
     func clearIssue() { issue = ""; notificationNeedsWorkspace = false }
     func reportIssue(_ message: String) { issue = message }
-    func addImage(_ data: Data) {
-        guard capabilities.contains("thread.attachments"), supportsImages != false else { issue = "This thread or model does not support image attachments."; return }
-        guard attachments.count + contextPaths.count < 8, data.count <= 1024 * 1024 else { issue = "Use at most eight attachments, each image up to 1 MiB."; return }
-        attachments.append(PromptAttachment(name: "image-\(attachments.count + 1).jpg", mimeType: "image/jpeg", data: data))
+    @Published var attachmentError: String?
+    var needsCaption: Bool {
+        (!attachments.isEmpty || !contextPaths.isEmpty) &&
+            (!capabilities.contains("thread.attachments.image_only") || !contextPaths.isEmpty)
+    }
+
+    func attachImage(_ data: Data, replacing id: UUID?, scope: [String]) -> String? {
+        guard operationScope == scope, state == .live, !readOnly, selectedThreadID != nil else {
+            return "The conversation changed. Reopen it and choose the image again."
+        }
+        guard capabilities.contains("thread.attachments"), supportsImages != false else {
+            return "Image uploads are unavailable for this session. Check Agent settings."
+        }
+        guard !data.isEmpty, data.count <= 1024 * 1024 else { return "Choose a smaller photo." }
+        let inactiveBytes = storedFiles.values.reduce(0) { total, files in
+            total + files.images.reduce(0) { $0 + $1.data.count }
+        }
+        let currentBytes = attachments.filter { $0.id != id }.reduce(0) { $0 + $1.data.count }
+        guard inactiveBytes + currentBytes + data.count <= 16 * 1024 * 1024 else {
+            return "Finish another photo draft or remove an image first."
+        }
+        if let id {
+            guard let index = attachments.firstIndex(where: { $0.id == id }) else {
+                return "This attachment is no longer in the draft."
+            }
+            attachments[index] = PromptAttachment(name: attachments[index].name, mimeType: "image/jpeg", data: data)
+        } else {
+            guard attachments.count + contextPaths.count < 8 else { return "Remove an attachment first. The limit is eight." }
+            attachments.append(PromptAttachment(name: "image-\(UUID().uuidString).jpg", mimeType: "image/jpeg", data: data))
+        }
+        attachmentError = nil
+        return nil
     }
     @Published private(set) var creatingThread = false
     @Published private(set) var selectedThreadID: String? {
+        willSet {
+            if newValue != selectedThreadID {
+                saveDraftFiles()
+                benchmarkRun = nil
+                clearBenchmarks()
+            }
+        }
         didSet {
             guard oldValue != selectedThreadID else { return }
-            guard let profile, let id = selectedThreadID else { draft = ""; return }
+            attachments = []
+            contextPaths = []
+            restoreDraftFiles()
+            guard !demoPreview, let profile, let id = selectedThreadID else { draft = ""; return }
             draft = UserDefaults.standard.string(forKey: draftKey(profileID: profile.id, targetID: targetID, threadID: id)) ?? ""
         }
     }
@@ -89,10 +197,24 @@ import Network
     @Published private(set) var issue = ""
     @Published private(set) var controlsIssue = ""
     @Published private(set) var notificationNeedsWorkspace = false
+    @Published private(set) var benchmarkRun: BenchmarkRun?
+    @Published private(set) var benchmarkResults: [BenchmarkRun] = []
+    @Published private(set) var benchmarkIssue = ""
+    private var preparingBenchmark = false
     @Published private(set) var pending: PendingSend?
+    @Published private(set) var sending = false
+    private var statusCheck: UUID?
+    // A new pairing creates a different device namespace for the same request ID.
+    private var retryCredential: String?
+    var canRetryPending: Bool {
+        guard let pending, let retryCredential, retryCredential == client?.token else { return false }
+        return !sending && !readOnly && state == .live && capabilities.contains("thread.send") &&
+            pending.text != nil && pending.threadID == selectedThreadID && snapshot?.threadID == pending.threadID &&
+            pending.instanceID == instanceID && pending.epoch == epoch
+    }
     @Published var draft = "" {
         didSet {
-            guard let profile, let selectedThreadID else { return }
+            guard !demoPreview, let profile, let selectedThreadID else { return }
             let key = draftKey(profileID: profile.id, targetID: targetID, threadID: selectedThreadID)
             if draft.isEmpty { UserDefaults.standard.removeObject(forKey: key) }
             else { UserDefaults.standard.set(draft, forKey: key) }
@@ -100,6 +222,10 @@ import Network
     }
 
     private var client: GatewayClient?
+    private var pushSync: UUID?
+    private var lastTokenRecovery = Date.distantPast
+    private var pushSyncRequested = false
+    private var pushRetry: Task<Void, Never>?
     func renderMermaid(_ source: String) async -> Data? {
         guard state == .live, let client, source.utf8.count <= 8 * 1024 else { return nil }
         let scope = operationScope
@@ -121,7 +247,7 @@ import Network
     private var pollTask: Task<Void, Never>?
     private var eventTask: Task<Void, Never>?
     private var cacheTask: Task<Void, Never>?
-    private var eventStreamLive = false
+    @Published private(set) var eventStreamLive = false
     private var lastFastSnapshot = Date.distantPast
     private var lastAuxiliaryRefresh = Date.distantPast
     private var generation = UUID()
@@ -139,7 +265,8 @@ import Network
         error is CancellationError || (error as? URLError)?.code == .cancelled
     }
 
-    var canSend: Bool { !updatingModel && !readOnly && state == .live && capabilities.contains("thread.send") && selectedThreadID != nil && snapshot?.threadID == selectedThreadID && pending == nil }
+    var draftBytes: Int { PendingSend.promptBytes(draft) }
+    var canSend: Bool { draftBytes <= PendingSend.maximumPromptBytes && !sending && !updatingModel && !readOnly && state == .live && capabilities.contains("thread.send") && selectedThreadID != nil && snapshot?.threadID == selectedThreadID && pending == nil }
     func savedTargetID(for profile: ConnectionProfile) -> String? {
         UserDefaults.standard.string(forKey: targetKey(profile))
     }
@@ -159,13 +286,29 @@ import Network
     }
 
     func disconnect() {
+        Task { await LockScreenProgress.shared.stop() }
+        resetConnection()
+        retryCredential = nil
+        storedFiles.removeAll()
+    }
+
+    private func resetConnection() {
+        pushRetry?.cancel(); pushRetry = nil
+        pushSync = nil; pushSyncRequested = false
+        ApprovalNotifications.shared.setNativePushStatus("Connect to a gateway to check Apple Push.")
+        selectedThreadID = nil
         pathRetryTask?.cancel(); pathRetryTask = nil
         refreshingLive = false
         summaryCache = [:]
+        attachmentError = nil
         attachments = []; diffContent = ""; diffLoading = false; workspaceLoading = false; supportsImages = nil
         diffRequest = UUID(); workspaceRequest = UUID(); searchRequest = UUID()
         requestedTerminalID = nil
+        requestedTerminalSize = nil
+        terminalDrafts.removeAll()
         generation = UUID()
+        sending = false
+        statusCheck = nil
         resumeTrace?.finish(); resumeTrace = nil
         overviewTask?.cancel(); overviewTask = nil
         pollTask?.cancel()
@@ -175,6 +318,8 @@ import Network
         eventTask = nil
         cacheTask = nil
         eventStreamLive = false
+        benchmarkRun = nil
+        clearBenchmarks()
         lastFastSnapshot = .distantPast
         lastAuxiliaryRefresh = .distantPast
         lastCommandsRefresh = .distantPast
@@ -189,7 +334,6 @@ import Network
         snapshot = nil
         lastSnapshotAt = nil
         cachedConversations = []
-        selectedThreadID = nil
         instanceID = nil
         epoch = nil
         capabilities = []
@@ -198,6 +342,8 @@ import Network
         elicitations = []
         queuedMessages = []
         editReview = nil
+        changingQueue = false
+        queueChange = nil
         threadSettings = nil
         ApprovalNotifications.shared.clear()
         overviewIssue = ""
@@ -211,7 +357,7 @@ import Network
         noticeInboxRequest = nil
         previewRequest = UUID(); previewReadable = false; previewLoading = false; previewTruncated = false; projectFilesTruncated = false
         projectFolderEntries = nil; directoryRequest = UUID()
-        projectFiles = []; changes = []; changesRevision = nil; terminals = []; terminalSnapshot = nil; configuredTasks = []; debuggerCatalog = []; debuggerSessions = []; previewTitle = ""; previewContent = ""; contextPaths = []
+        projectFiles = []; changes = []; changesRevision = nil; terminals = []; terminalSnapshot = nil; configuredTasks = []; debuggerCatalog = []; debuggerSessions = []; debuggerUpdatedAt = nil; previewTitle = ""; previewContent = ""; contextPaths = []
         creatingThread = false
         pending = nil
         delivery = ""
@@ -222,6 +368,7 @@ import Network
 
     func connect(_ nextProfile: ConnectionProfile, target requestedTargetID: String? = nil,
                  routeRetryAttempt: Int = 0, openingThread: String? = nil) async {
+        guard !demoPreview else { return }
         let sameProfile = profile?.id == nextProfile.id && profile?.gatewayID.caseInsensitiveCompare(nextProfile.gatewayID) == .orderedSame
         let sameTarget = requestedTargetID == nil || requestedTargetID == targetID
         let previousThread = sameProfile && sameTarget ? selectedThreadID : nil
@@ -233,11 +380,9 @@ import Network
         let previousInstance = instanceID
         let previousEpoch = epoch
         let previousPending = sameProfile && sameTarget ? pending : nil
+        if previousPending == nil { retryCredential = nil }
         let previousTarget = sameProfile ? targetID : nil
-        let previousScope = operationScope
-        let previousAttachments = attachments
-        let previousContextPaths = contextPaths
-        disconnect()
+        if sameProfile { resetConnection() } else { disconnect() }
         draft = ""
         let current = generation
         targets = previousTargets.map { target in
@@ -253,6 +398,7 @@ import Network
         if let initialTarget {
             targetID = initialTarget
             if initialTarget == previousTarget {
+                pending = previousPending
                 selectedThreadID = previousThread
                 snapshot = previousSnapshot
                 lastSnapshotAt = previousSnapshotAt
@@ -269,6 +415,11 @@ import Network
             }
             guard current == generation else { return }
             let discoveryClient = GatewayClient(profile: nextProfile, token: token)
+            // Push registration belongs to the paired gateway even if every Zed window is offline.
+            Task { [weak self] in
+                guard let self, self.generation == current else { return }
+                await self.syncAPNs()
+            }
             // Workspace discovery must outlive a failed resume of the selected Zed window.
             defer {
                 if current == generation && foregroundActive {
@@ -292,9 +443,7 @@ import Network
                     guard current == generation else { return }
                     try await applyResume(resumed, profile: nextProfile, token: token, targetID: initialTarget,
                                           rememberedThread: rememberedThread, previousPending: previousPending,
-                                          previousTarget: previousTarget, previousScope: previousScope,
-                                          previousAttachments: previousAttachments, previousContextPaths: previousContextPaths,
-                                          current: current)
+                                          previousTarget: previousTarget, current: current)
                     return
                 } catch GatewayFailure.native("UNSUPPORTED_CAPABILITY"), GatewayFailure.native("UNKNOWN_TARGET"),
                         GatewayFailure.native("INSTANCE_UNAVAILABLE") {
@@ -346,19 +495,11 @@ import Network
             client = nextClient
             instanceID = instance
             epoch = nextEpoch
+            discardRetiredDraftFiles()
             resumeTrace?.mark("Native instance verified")
             if previousInstance != instance || previousEpoch != nextEpoch { snapshot = nil; lastSnapshotAt = nil }
             capabilities = Set(info["capabilities"] as? [String] ?? [])
             restorePending(for: nextProfile)
-            if let previousPending, selectedTarget.id == previousTarget,
-               let restored = pending, restored.id == previousPending.id,
-               restored.instanceID == previousPending.instanceID,
-               restored.epoch == previousPending.epoch,
-               restored.threadID == previousPending.threadID {
-                // Keep the exact in-memory retry payload, including uploads and context.
-                // Persisted identity alone intentionally cannot reconstruct that payload.
-                pending = previousPending
-            }
             if let previousPending, selectedTarget.id == previousTarget {
                 pending = previousPending
                 persistPending(for: nextProfile)
@@ -371,10 +512,7 @@ import Network
             resumeTrace?.mark("Thread list ready")
             if let rememberedThread, threads.contains(where: { $0.id == rememberedThread }) {
                 selectedThreadID = rememberedThread
-                if Array(operationScope.dropFirst(2)) == Array(previousScope.dropFirst(2)) {
-                    attachments = previousAttachments
-                    contextPaths = previousContextPaths
-                }
+                restoreDraftFiles()
                 try await loadSnapshot(rememberedThread, refreshAuxiliary: false)
                 resumeTrace?.mark("Native snapshot ready")
             }
@@ -391,7 +529,6 @@ import Network
             }
             startEventStream(current)
             if let rememberedThread { Task { [weak self] in await self?.refreshAuxiliaryAfterResume(rememberedThread, current: current) } }
-            Task { [weak self] in await self?.syncAPNs() }
         } catch {
             guard current == generation else { return }
             if isCancelledRequest(error) {
@@ -427,8 +564,7 @@ import Network
 
     private func applyResume(_ result: [String: Any], profile: ConnectionProfile, token: String, targetID resumedTarget: String,
                              rememberedThread: String?, previousPending: PendingSend?, previousTarget: String?,
-                             previousScope: [String], previousAttachments: [PromptAttachment],
-                             previousContextPaths: Set<String>, current: UUID) async throws {
+                             current: UUID) async throws {
         guard let instance = result["instance_id"] as? String,
               let nextEpoch = result["epoch"] as? String,
               let target = result["target"] as? [String: Any],
@@ -447,6 +583,7 @@ import Network
         if snapshot?.instanceID != instance || snapshot?.epoch != nextEpoch { snapshot = nil; lastSnapshotAt = nil }
         instanceID = instance
         epoch = nextEpoch
+        discardRetiredDraftFiles()
         readOnly = result["read_only"] as? Bool == true
         capabilities = Set(result["capabilities"] as? [String] ?? [])
         resumeTrace?.mark("Gateway and native instance verified")
@@ -456,25 +593,19 @@ import Network
             persistPending(for: profile)
             delivery = "Delivery unknown. Reconcile before retrying; the request was not resent."
         }
-        if let pending, pending.instanceID == instance, pending.epoch == nextEpoch,
-           let status = result["pending_status"] as? [String: Any], status["known"] as? Bool == true {
-            delivery = "Zed knows this request (\(status["outcome"] as? String ?? "unknown")); native acceptance remains provisional."
-        }
         selectedThreadID = rememberedThread
         try await loadThreads(prefetched: ["instance_id": instance, "epoch": nextEpoch, "threads": rows], includeSummaries: false)
         guard current == generation else { return }
         resumeTrace?.mark("Thread list ready")
         if let rememberedThread, threads.contains(where: { $0.id == rememberedThread }) {
-            if Array(operationScope.dropFirst(2)) == Array(previousScope.dropFirst(2)) {
-                attachments = previousAttachments
-                contextPaths = previousContextPaths
-            }
+            restoreDraftFiles()
             try await loadSnapshot(rememberedThread, refreshAuxiliary: false,
                                    prefetched: result["snapshot"] as? [String: Any])
             resumeTrace?.mark("Native snapshot ready")
         }
         guard current == generation else { return }
         state = .live
+        if let status = result["pending_status"] as? [String: Any] { applyDeliveryStatus(status) }
         issue = ""
         resumeTrace?.mark("Live ready")
         resumeTrace?.finish(); resumeTrace = nil
@@ -485,49 +616,97 @@ import Network
         }
         startEventStream(current)
         if let rememberedThread { Task { [weak self] in await self?.refreshAuxiliaryAfterResume(rememberedThread, current: current) } }
-        Task { [weak self] in await self?.syncAPNs() }
     }
 
-    func syncAPNs() async {
-        guard state == .live, let client, !demoPreview else { return }
+    func syncAPNs(attempt: Int = 0) async {
+        guard !demoPreview, let profile else { return }
+        if pushSync != nil { pushSyncRequested = true; return }
         let current = generation
+        let sync = UUID()
+        pushSync = sync
+        pushRetry?.cancel(); pushRetry = nil
+        defer {
+            if pushSync == sync {
+                pushSync = nil
+                if pushSyncRequested {
+                    pushSyncRequested = false
+                    Task { [weak self] in await self?.syncAPNs() }
+                }
+            }
+        }
         let notifications = ApprovalNotifications.shared
         await notifications.refreshStatus()
+        guard current == generation else { return }
+        guard let credential = await CredentialVault.shared.read(profile) else {
+            if current == generation { notifications.setNativePushStatus("Pair this iPhone to enable background alerts.") }
+            return
+        }
+        guard current == generation else { return }
+        let gateway = GatewayClient(profile: profile, token: credential)
         do {
-            let status = try await client.apnsStatus()
+            let status = try await gateway.apnsStatus()
             guard current == generation else { return }
-            if !notifications.enabled {
-                if status.enabled { try await client.unregisterAPNs() }
-                if current == generation { notifications.setNativePushStatus("Disabled") }
+            if !notifications.enabled || !notifications.permitted {
+                if status.enabled { try await gateway.unregisterAPNs() }
+                if current == generation {
+                    notifications.setNativePushStatus(notifications.enabled ? "Allow iPhone notifications first." : "Disabled")
+                }
                 return
             }
             guard status.supported else {
-                notifications.setNativePushStatus("Gateway APNs provider is not configured")
+                notifications.setNativePushStatus("Apple Push is missing on this gateway.", needsProvider: true)
                 return
             }
-            guard notifications.permitted else {
-                notifications.setNativePushStatus("Allow iPhone notifications first")
+            guard (status.topic ?? "dev.zedlink.app") == Bundle.main.bundleIdentifier else {
+                notifications.setNativePushStatus("The signed app’s bundle ID differs from the gateway’s APNs topic. Run configure-apns with this app’s bundle ID.", needsProvider: true)
                 return
             }
             guard let token = notifications.remoteToken else {
                 notifications.requestRemoteRegistration()
                 return
             }
-            #if DEBUG
+            #if ZEDLINK_APNS_development
             let environment = "sandbox"
             #else
             let environment = "production"
             #endif
-            try await client.registerAPNs(token: token, environment: environment)
-            if current == generation { notifications.setNativePushStatus("Registered with gateway; delivery unverified") }
+            try await gateway.registerAPNs(token: token, environment: environment)
+            guard current == generation, notifications.enabled, notifications.permitted else { return }
+            let registered = try await gateway.apnsStatus()
+            guard current == generation, notifications.enabled, notifications.permitted,
+                  token == notifications.remoteToken else { return }
+            guard registered.supported, registered.enabled else { throw GatewayFailure.invalidResponse }
+            let message: String
+            switch registered.test {
+            case "scheduled": message = "Test scheduled. Lock the iPhone now."
+            case "accepted": message = "Apple accepted the last test. If it didn’t appear, check Lock Screen alerts, Focus and Apple Watch."
+            case "failed": message = "The last test failed. Check the APNs key, signing environment and gateway network."
+            case "expired": message = "Apple rejected this device token. Check the signed build and register again."
+            default: message = "Registered for \(environment). Test delivery with the phone locked."
+            }
+            notifications.setNativePushStatus(message, ready: registered.test != "expired", test: registered.test)
         } catch {
-            if current == generation { notifications.setNativePushStatus("Native push unavailable: \(error.localizedDescription)") }
+            guard current == generation else { return }
+            notifications.setNativePushStatus("Background registration unavailable. \(error.localizedDescription)")
+            if attempt < 3 && foregroundActive && !isCancelledRequest(error) {
+                pushRetry = Task { [weak self] in
+                    try? await Task.sleep(for: .seconds(5 << attempt))
+                    guard let self, !Task.isCancelled, self.foregroundActive, current == self.generation else { return }
+                    self.pushRetry = nil
+                    await self.syncAPNs(attempt: attempt + 1)
+                }
+            }
         }
     }
 
-    func testAPNs() async throws {
-        guard state == .live, let client else { throw GatewayFailure.native("Reconnect to test native push.") }
-        try await client.testAPNs()
+    func testAPNs() async throws -> Bool {
+        let current = generation
+        guard let profile, let credential = await CredentialVault.shared.read(profile),
+              current == generation, ApprovalNotifications.shared.enabled, ApprovalNotifications.shared.permitted,
+              ApprovalNotifications.shared.backgroundReady || ApprovalNotifications.shared.lastPushTest == "expired" else {
+            throw GatewayFailure.native("Register this iPhone first.")
+        }
+        return try await GatewayClient(profile: profile, token: credential).testAPNs()
     }
 
     private func refreshAuxiliaryAfterResume(_ id: String, current: UUID) async {
@@ -587,7 +766,7 @@ import Network
             }
         } catch {
             guard current == generation, overviewRequest == request else { return }
-            overviewIssue = "Workspace refresh failed. Other projects show their last known sessions."
+            overviewIssue = "Workspace refresh failed. Pull to refresh other projects."
             targets = targets.map { target in
                 var cached = target
                 cached.stale = true
@@ -610,6 +789,13 @@ import Network
                   gateway.caseInsensitiveCompare(profile.gatewayID) == .orderedSame,
                   let events = result["events"] as? [[String: Any]],
                   let pushEnabled = result["push_enabled"] as? Bool else { throw GatewayFailure.invalidResponse }
+            let notifications = ApprovalNotifications.shared
+            // A gateway can lose a registration while this screen stays open.
+            if !pushEnabled, notifications.backgroundReady, notifications.enabled, notifications.permitted,
+               pushSync == nil, Date().timeIntervalSince(lastTokenRecovery) >= 60 {
+                lastTokenRecovery = Date()
+                notifications.requestRemoteRegistration()
+            }
             let rows = events.compactMap(AgentNotice.init)
             readNotices = Set(result["read"] as? [String] ?? [])
             pushFailures = result["push_failures"] as? Int ?? 0
@@ -621,10 +807,10 @@ import Network
             noticeInbox = rows
             noticeInboxIssue = alertPreferences == nil ? "Update the gateway for read status and alert preferences." : ""
             noticeInboxSupported = true
-            let announce = inboxLoadedGateway == gateway && !pushEnabled
+            let announce = inboxLoadedGateway == gateway
             inboxLoadedGateway = gateway
             let silenced = Set(result["silenced"] as? [String] ?? [])
-            ApprovalNotifications.shared.receiveInbox(rows, gateway: gateway, announce: announce,
+            ApprovalNotifications.shared.receiveInbox(rows, gateway: gateway, announce: announce, remotePush: pushEnabled && notifications.backgroundReady,
                                                       silenced: silenced, unread: unreadNotices.count)
         } catch GatewayFailure.native("UNSUPPORTED_CAPABILITY") {
             guard current == generation, noticeInboxRequest == request else { return }
@@ -671,6 +857,49 @@ import Network
             "gateway": profile.gatewayID, "target": targetID, "instance": instanceID,
             "epoch": epoch, "thread": threadID
         ])
+    }
+
+    func openMachine(_ row: MachineSession) async -> Bool {
+        guard state != .connecting, !demoPreview, canLeaveWorkspace else { return false }
+        guard attachments.isEmpty, contextPaths.isEmpty, !sending else {
+            issue = "Finish sending or remove attachments and context before switching machines."
+            return false
+        }
+        let current = generation
+        let verified = await MachineReport.load(row.profile)
+        guard current == generation, !Task.isCancelled, canLeaveWorkspace else { return false }
+        guard verified.targets.contains(where: { $0.matches(row.target, thread: row.thread.id) }),
+              attachments.isEmpty, contextPaths.isEmpty, !sending else {
+            issue = "The machine or session changed. Refresh and choose it again."
+            return false
+        }
+        await connect(row.profile, target: row.target.id, openingThread: row.thread.id)
+        guard profile?.id == row.profile.id, targetID == row.target.id, state == .live,
+              instanceID == row.target.instanceID, epoch == row.target.epoch,
+              threads.contains(where: { $0.id == row.thread.id }) else {
+            if issue.isEmpty { issue = "The selected machine or session is no longer available." }
+            return false
+        }
+        let connected = generation
+        if snapshot?.threadID != row.thread.id || selectedThreadID != row.thread.id { await select(row.thread.id) }
+        guard generation == connected, selectedThreadID == row.thread.id, snapshot?.threadID == row.thread.id,
+              snapshot?.epoch == epoch, snapshot?.instanceID == instanceID else { return false }
+        notificationThreadID = row.thread.id
+        return true
+    }
+
+    func openMachineAlert(_ data: [String: String], routes: [ConnectionProfile]) async {
+        guard let gateway = data["gateway"], let id = data["thread"], let instance = data["instance"],
+              let eventEpoch = data["epoch"], let target = data["target"],
+              let route = routes.first(where: { $0.gatewayID.caseInsensitiveCompare(gateway) == .orderedSame }) else {
+            issue = "Select this machine in Connections to review the alert."
+            notificationNeedsWorkspace = true
+            return
+        }
+        let expected = ZedTarget(id: target, label: target, available: true, instanceID: instance, epoch: eventEpoch)
+        let thread = NativeThread(id: id, title: "", status: "", currentTurnID: nil)
+        if await openMachine(MachineSession(profile: route, target: expected, thread: thread)),
+           let event = data["event"] { await updateAlerts(read: [event]) }
     }
 
     func openShared(_ thread: NativeThread, in target: ZedTarget) async -> Bool {
@@ -740,12 +969,22 @@ import Network
     }
 
     func enterBackground() {
+        guard !demoPreview else { return }
         foregroundActive = false
+        pushRetry?.cancel(); pushRetry = nil
+        pushSync = nil; pushSyncRequested = false
+        targets = targets.map { target in
+            var cached = target
+            cached.stale = true
+            return cached
+        }
         resumeTrace?.finish(); resumeTrace = nil
         pathRetryTask?.cancel(); pathRetryTask = nil
         pathMonitorGeneration = UUID()
         pathMonitor?.cancel(); pathMonitor = nil
         generation = UUID()
+        sending = false
+        statusCheck = nil
         overviewTask?.cancel(); overviewTask = nil
         pollTask?.cancel(); pollTask = nil
         eventTask?.cancel(); eventTask = nil
@@ -782,8 +1021,8 @@ import Network
     }
 
     private var canLeaveWorkspace: Bool {
-        if pending != nil || !attachments.isEmpty || !contextPaths.isEmpty || creatingThread {
-            issue = "Finish pending work or remove attachments before switching projects."
+        if pending != nil || creatingThread {
+            issue = "Finish pending work before switching projects."
             return false
         }
         return true
@@ -800,13 +1039,22 @@ import Network
         disconnect(); demoPreview = true
         profile = ConnectionProfile(id: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!, name: "Demo workstation", route: .local, endpoint: "https://demo.invalid", gatewayID: "demo")
         targetID = "demo-workspace"
+        instanceID = "demo-notes"
+        epoch = "demo-epoch"
         let sharedReview = NativeThread(id: "demo-review", title: "Review API changes", status: "Generating",
                                         currentTurnID: 1, agentName: "Hermes Agent", isExternalACP: true, inputCount: 1)
         targets = [
             ZedTarget(id: "demo-workspace", label: "Orbit Notes", available: true, instanceID: "demo-notes", epoch: "demo-epoch"),
             ZedTarget(id: "demo-api", label: "Orbit API", available: true, instanceID: "demo-instance", epoch: "demo-epoch", sessions: [sharedReview])
         ]
-        capabilities = ["thread.create"]
+        capabilities = ["thread.create", "thread.attachments", "thread.attachments.image_only", "thread.cancel"]
+        if ProcessInfo.processInfo.arguments.contains("--zedlink-terminal-demo") {
+            capabilities.insert("terminal.input")
+            let sample = NativeTerminal(id: "sample", title: "Orbit Notes", workingDirectory: nil, taskLabel: nil, taskState: nil)
+            terminals = [sample]
+            terminalSnapshot = NativeTerminalSnapshot(terminal: sample,
+                content: "$ git status --short\n M Sources/Notes.swift\n\n$ swift test\nBuild complete!\n12 tests passed in 0.41s\n\n$ ", truncated: false)
+        }
         noticeInbox = [AgentNotice([
             "id": String(repeating: "a", count: 64), "target": "demo-api", "instance": "demo-instance",
             "epoch": "demo-epoch", "thread": sharedReview.id, "kind": "input", "created": Date().timeIntervalSince1970
@@ -816,13 +1064,20 @@ import Network
             NativeThread(id: "demo-review", title: "Review deployment changes", status: "Generating", currentTurnID: 1, agentName: "Claude Code", approvalCount: 2, inputCount: 0),
             NativeThread(id: "demo-nav", title: "Improve project navigation", status: "Generating", currentTurnID: 2, agentName: "Zed Agent", approvalCount: 0, inputCount: 0),
             NativeThread(id: "demo-retry", title: "Check the integration tests", status: "Generating", currentTurnID: 3, agentName: "Codex", retrying: true, approvalCount: 0, inputCount: 0),
-            NativeThread(id: "demo-docs", title: "Update the project documentation", status: "Idle", currentTurnID: nil, agentName: "Codex", approvalCount: 0, inputCount: 0),
+            NativeThread(id: "demo-docs", title: "Update the project documentation", status: "Idle", currentTurnID: nil, agentName: "Codex", approvalCount: 0, inputCount: 0, desktopSelected: true),
             NativeThread(id: "demo-failed", title: "Investigate a failed test run", status: "Idle", currentTurnID: nil, agentName: "Zed Agent", failed: true, approvalCount: 0, inputCount: 0),
         ]
     }
     #endif
 
     func loadCreateOptions() async {
+        #if DEBUG
+        if demoPreview {
+            createAgents = [AgentOption(id: "zed-agent", name: "Zed Agent", kind: "zed"),
+                            AgentOption(id: "sample", name: "Codex", kind: "external_acp")]
+            return
+        }
+        #endif
         guard capabilities.contains("thread.create.options"), let client, let instanceID, let epoch else {
             createAgents = [AgentOption(id: "zed-agent", name: "Zed Agent", kind: "zed")]
             return
@@ -915,8 +1170,12 @@ import Network
         }
         guard scope == operationScope else { return }
         threads = loaded
-        if let selectedThreadID, !threads.contains(where: { $0.id == selectedThreadID }) {
-            self.selectedThreadID = nil
+        let exposed = Set(loaded.map(\.id))
+        storedFiles = storedFiles.filter { scope, _ in
+            scope.target != targetID || scope.profile != profile?.id || exposed.contains(scope.thread)
+        }
+        if let selectedThreadID, !exposed.contains(selectedThreadID) {
+            clearUnexposedSelection()
             snapshot = nil
             lastSnapshotAt = nil
             controlsIssue = ""
@@ -933,10 +1192,11 @@ import Network
         if selectedThreadID != id {
             childHistory.removeAll()
             selectedThreadID = id
-            if let profile, let targetID {
+            if !demoPreview, let profile, let targetID {
                 UserDefaults.standard.set(id, forKey: selectedThreadKey(profile, targetID: targetID))
             }
-            attachments = []; contextPaths = []; supportsImages = nil; threadSettings = nil
+            attachmentError = nil
+            supportsImages = nil; threadSettings = nil
             elicitations = []; queuedMessages = []; editReview = nil
             diffContent = ""; diffLoading = false; diffRequest = UUID()
             previewRequest = UUID(); previewReadable = false; previewLoading = false; previewContent = ""; previewTitle = ""
@@ -949,6 +1209,20 @@ import Network
             commands = []
             lastCommandsRefresh = .distantPast
         }
+        #if DEBUG
+        if demoPreview, let thread = threads.first(where: { $0.id == id }) {
+            let messages = [
+                "## User\n\nCan you check the setup guide?",
+                "## Assistant\n\nThe guide covers installation and pairing. A screenshot of **Connections** would help readers find the QR scanner."
+            ]
+            snapshot = ThreadSnapshot(threadID: id, title: thread.title, status: thread.status, currentTurnID: thread.currentTurnID,
+                                      instanceID: "demo-notes", epoch: "demo-epoch", lastSequence: 0,
+                                      entries: messages, entryStartIndex: 0, totalEntries: messages.count,
+                                      hasOlderEntries: false, activityEntries: [], truncated: false,
+                                      activityTruncated: false, pendingApprovals: [], rewindPoints: [], subagents: [])
+            return
+        }
+        #endif
         let scope = operationScope
         do {
             try await loadSnapshot(id, refreshAuxiliary: false)
@@ -1035,31 +1309,47 @@ import Network
         }
     }
 
+    private func clearUnexposedSelection() {
+        // Clear first so the selection observer cannot save photos for a retired thread.
+        attachments = []
+        contextPaths = []
+        attachmentError = nil
+        selectedThreadID = nil
+    }
+
     func unexposeSelectedThread() async -> Bool {
         guard capabilities.contains("thread.unexpose"), let client, let instanceID, let epoch,
               let threadID = selectedThreadID else { return false }
+        let scope = operationScope
+        let current = generation
         do {
             let result = try await client.rpc("thread.unexpose", params: [
                 "instance_id": instanceID, "epoch": epoch, "thread_id": threadID,
             ])
             guard result["outcome"] as? String == "unexposed" else { throw GatewayFailure.invalidResponse }
-            cacheTask?.cancel(); cacheTask = nil
+            guard current == generation else { return false }
+            if let key = fileScope(threadID) { storedFiles.removeValue(forKey: key) }
+            if selectedThreadID == threadID { cacheTask?.cancel(); cacheTask = nil }
             if let profile, let targetID {
                 await ConversationCache.shared.remove(gatewayID: profile.gatewayID, targetID: targetID, threadID: threadID)
+                guard scope == operationScope else { return false }
                 cachedConversations.removeAll { $0.threadID == threadID }
                 UserDefaults.standard.removeObject(forKey: selectedThreadKey(profile, targetID: targetID))
             }
-            selectedThreadID = nil
+            guard scope == operationScope else { return false }
+            clearUnexposedSelection()
             snapshot = nil
             lastSnapshotAt = nil
             controlsIssue = ""
             liveActivity = .ready
             commands = []
             try await loadThreads()
+            guard generation == current, selectedThreadID == nil else { return false }
             delivery = "Remote exposure stopped. The Agent thread remains open in desktop Zed."
             issue = ""
             return true
         } catch {
+            guard current == generation, selectedThreadID == nil || selectedThreadID == threadID else { return false }
             issue = error.localizedDescription
             return false
         }
@@ -1204,6 +1494,7 @@ import Network
                                   activityTruncated: delta ? mergedStart > 0 : (result["activity_truncated"] as? Bool ?? false),
                                   pendingApprovals: approvals, rewindPoints: rewindPoints, subagents: uniqueSubagents,
                                   agentError: NativeAgentError(snapshot: result), entryMeta: mergedMeta)
+        observeBenchmark(nextSnapshot)
         let snapshotChanged = snapshot != nextSnapshot
         if snapshotChanged {
             snapshot = nextSnapshot
@@ -1218,6 +1509,10 @@ import Network
                 instance: instanceID, epoch: epoch, thread: id,
                 approvals: useLegacyAlerts ? approvals : [], allowActions: useLegacyAlerts && capabilities.contains("approval.respond"),
                 activity: liveActivity, turnID: nativeTurnID, agentError: useLegacyAlerts ? snapshot?.agentError : nil)
+        }
+        if let profile, let targetID {
+            LockScreenProgress.shared.receive(profile: profile, target: targetID, snapshot: nextSnapshot,
+                activity: nextActivity, input: !elicitations.isEmpty)
         }
         lastFastSnapshot = Date()
         if refreshAuxiliary {
@@ -1265,13 +1560,8 @@ import Network
             }
         } else { elicitations = [] }
         if capabilities.contains("thread.queue") {
-            let result = try await client.rpc("thread.queue", params: base)
+            try await loadQueue(id)
             guard scope == operationScope else { return }
-            queuedMessages = (result["entries"] as? [[String: Any]] ?? []).compactMap { row in
-                guard let index = row["index"] as? Int else { return nil }
-                return NativeQueueEntry(id: index, preview: row["preview"] as? String ?? "Attachment",
-                                        steer: row["steer"] as? Bool ?? false)
-            }
         } else { queuedMessages = [] }
         if capabilities.contains("thread.edit_review"), threads.first(where: { $0.id == id })?.isExternalACP != true {
             let reviewedSnapshot = snapshot
@@ -1350,12 +1640,84 @@ import Network
         } catch { if scope == operationScope { issue = error.localizedDescription } }
     }
 
-    func clearQueue() async {
-        guard let client, let threadID = selectedThreadID else { return }
+    private func loadQueue(_ id: String) async throws {
+        guard let client, id == selectedThreadID else { return }
+        let scope = operationScope
+        let read = UUID()
+        queueRead = read
+        let result = try await client.rpc("thread.queue", params: [
+            "instance_id": instanceID ?? "", "epoch": epoch ?? "", "thread_id": id
+        ])
+        guard read == queueRead, scope == operationScope else { return }
+        guard result["thread_id"] as? String == id,
+              let rows = result["entries"] as? [[String: Any]] else { throw GatewayFailure.invalidResponse }
+        let entries = rows.compactMap(NativeQueueEntry.init)
+        guard entries.count == rows.count, Set(entries.map(\.id)).count == rows.count else {
+            throw GatewayFailure.invalidResponse
+        }
+        queuedMessages = entries
+    }
+
+    enum QueueAction {
+        case prioritize(NativeQueueEntry, [NativeQueueEntry])
+        case remove(NativeQueueEntry)
+        case clear([NativeQueueEntry])
+    }
+
+    func updateQueue(_ action: QueueAction, scope: [String]) async -> String? {
+        guard scope == operationScope, state == .live, !readOnly, !changingQueue,
+              let client, let threadID = selectedThreadID, let instanceID, let epoch else {
+            return "Reconnect and review the queue again."
+        }
+        var params: [String: Any] = ["instance_id": instanceID, "epoch": epoch, "thread_id": threadID]
+        let method: String
+        let expected: String
+        switch action {
+        case .prioritize(let entry, let reviewed):
+            guard reviewed == queuedMessages, entry.canRunNext(in: reviewed),
+                  let handle = entry.queueEntryID, let original = entry.originalRequestID else {
+                return "The queue changed. Review it again before moving this message."
+            }
+            method = "thread.queue.prioritize"
+            expected = "prioritized"
+            params["original_request_id"] = original
+            params["queue_entry_id"] = handle
+            params["expected_queue_entry_ids"] = reviewed.compactMap(\.queueEntryID)
+        case .remove(let entry):
+            guard queuedMessages.contains(entry), let handle = entry.queueEntryID,
+                  let original = entry.originalRequestID else { return "This message left the queue." }
+            method = "thread.queue.remove"
+            expected = "removed"
+            params["original_request_id"] = original
+            params["queue_entry_id"] = handle
+        case .clear(let reviewed):
+            let handles = reviewed.compactMap(\.queueEntryID)
+            guard !reviewed.isEmpty, reviewed == queuedMessages, handles.count == reviewed.count else {
+                return "The queue changed. Review it again before clearing."
+            }
+            method = "thread.queue.clear"
+            expected = "cleared"
+            params["expected_queue_entry_ids"] = handles
+        }
+        guard capabilities.contains(method) else { return "This queue action is unavailable." }
+        let token = UUID()
+        queueChange = token
+        changingQueue = true
+        queueRead = UUID()
+        defer { if queueChange == token { changingQueue = false; queueChange = nil } }
+        var feedback: String?
         do {
-            _ = try await client.rpc("thread.queue.clear", params: ["instance_id": instanceID ?? "", "epoch": epoch ?? "", "thread_id": threadID])
-            try await loadAuxiliaryState(threadID)
-        } catch { issue = error.localizedDescription }
+            let result = try await client.rpc(method, params: params)
+            if result["outcome"] as? String != expected {
+                feedback = "Queue change unconfirmed. Review the latest messages."
+            }
+        } catch {
+            feedback = "Couldn’t confirm the queue change. Review the latest messages."
+        }
+        guard scope == operationScope else { return nil }
+        do { try await loadQueue(threadID) }
+        catch { return "Queue unavailable. Reconnect to check the current messages." }
+        return feedback
     }
 
     func resolveEditReview(_ review: NativeEditReview, action: String) async {
@@ -1474,13 +1836,14 @@ import Network
         }
     }
 
-    func loadProjectContext(page: WorkspacePage? = nil) async {
+    func loadProjectContext(page: WorkspacePage? = nil, backgroundRefresh: Bool = false) async {
         guard let client, let threadID = selectedThreadID else { return }
-        let request = UUID(); workspaceRequest = request; workspaceLoading = true
+        guard !backgroundRefresh || !workspaceLoading else { return }
+        let request = UUID(); workspaceRequest = request; workspaceLoading = !backgroundRefresh
         defer { if workspaceRequest == request { workspaceLoading = false } }
         let scope = (profile?.id, targetID, instanceID, epoch, threadID)
         func current() -> Bool {
-            !Task.isCancelled && scope.0 == profile?.id && scope.1 == targetID && scope.2 == instanceID && scope.3 == epoch && scope.4 == selectedThreadID
+            workspaceRequest == request && !Task.isCancelled && scope.0 == profile?.id && scope.1 == targetID && scope.2 == instanceID && scope.3 == epoch && scope.4 == selectedThreadID
         }
         do {
             let info = try await client.rpc("instance.info")
@@ -1506,6 +1869,7 @@ import Network
                     let revision = (result["repository"] as? [String: Any])?["revision"] as? String
                     if revision != changesRevision { diffContent = "" }
                     changesRevision = revision
+                    changesBranch = (result["repository"] as? [String: Any])?["branch"] as? String ?? ""
                     changes = (result["entries"] as? [[String: Any]] ?? []).compactMap { row in
                         guard let path = row["path"] as? String else { return nil }
                         return NativeChange(id: path, status: row["status"] as? String ?? "changed", staging: row["staging"] as? String ?? "unstaged")
@@ -1554,7 +1918,8 @@ import Network
                     let result = try await client.rpc("debugger.snapshot", params: ["instance_id": instanceID ?? "", "epoch": epoch ?? ""])
                     guard current() else { return }
                     debuggerSessions = (result["sessions"] as? [[String: Any]] ?? []).compactMap(Self.decodeDebuggerSession)
-                } else { debuggerSessions = [] }
+                    debuggerUpdatedAt = Date()
+                } else { debuggerSessions = []; debuggerUpdatedAt = nil }
             }
         } catch { if current() { issue = error.localizedDescription } }
     }
@@ -1631,7 +1996,17 @@ import Network
         } catch { issue = error.localizedDescription; return nil }
     }
 
-    private var requestedTerminalID: String?
+    @Published private var requestedTerminalID: String?
+    private var terminalRead = UUID()
+    // Terminal drafts can contain secrets. Never write new drafts to defaults.
+    var terminalDrafts: [[String]: String] = [:]
+    var terminalInputScope: [String] {
+        [profile?.id.uuidString ?? "", targetID ?? "", instanceID ?? "", epoch ?? "", terminalSnapshot?.terminal.id ?? ""]
+    }
+    var canSendTerminalInput: Bool {
+        state == .live && !readOnly && !creatingTerminal && terminalSnapshot != nil &&
+            requestedTerminalID == terminalSnapshot?.terminal.id && capabilities.contains("terminal.input")
+    }
     private var requestedTerminalSize: (id: String, columns: Int, rows: Int)?
     private var terminalCreationScope: [String] {
         [profile?.id.uuidString ?? "", targetID ?? "", instanceID ?? "", epoch ?? "", selectedThreadID ?? ""]
@@ -1674,22 +2049,30 @@ import Network
 
     func loadTerminal(_ terminal: NativeTerminal, refresh: Bool = false) async {
         if refresh && requestedTerminalID != terminal.id { return }
-        if !refresh { requestedTerminalID = terminal.id }
         guard let client, capabilities.contains("terminal.snapshot") else { return }
+        if !refresh { requestedTerminalID = terminal.id }
+        let read = UUID()
+        terminalRead = read
         let scope = [profile?.id.uuidString ?? "", targetID ?? "", instanceID ?? "", epoch ?? ""]
         do {
             let result = try await client.rpc("terminal.snapshot", params: [
                 "instance_id": instanceID ?? "", "epoch": epoch ?? "", "terminal_id": terminal.id,
             ])
-            guard requestedTerminalID == terminal.id, scope == [profile?.id.uuidString ?? "", targetID ?? "", instanceID ?? "", epoch ?? ""], terminals.contains(where: { $0.id == terminal.id }) else { return }
+            guard terminalRead == read, requestedTerminalID == terminal.id, scope == [profile?.id.uuidString ?? "", targetID ?? "", instanceID ?? "", epoch ?? ""], terminals.contains(where: { $0.id == terminal.id }) else { return }
             guard let row = result["terminal"] as? [String: Any], let decoded = Self.decodeTerminal(row) else { throw GatewayFailure.invalidResponse }
             let runs = (result["styled_runs"] as? [[String: Any]] ?? []).prefix(2048).compactMap { row -> NativeTerminalRun? in
                 guard let text = row["text"] as? String else { return nil }
                 return NativeTerminalRun(text: text, foreground: row["foreground"] as? String ?? "", background: row["background"] as? String ?? "", bold: row["bold"] as? Bool ?? false, italic: row["italic"] as? Bool ?? false, underline: row["underline"] as? Bool ?? false, dim: row["dim"] as? Bool ?? false)
             }
-            UserDefaults.standard.set(terminal.id, forKey: "zedlink.terminal.\(scope.joined(separator: "."))")
-            terminalSnapshot = NativeTerminalSnapshot(terminal: decoded, content: result["content"] as? String ?? "", truncated: result["truncated"] as? Bool ?? false, styledRuns: Array(runs))
-        } catch { issue = error.localizedDescription }
+            guard decoded.id == terminal.id else { throw GatewayFailure.invalidResponse }
+            if !refresh { UserDefaults.standard.set(terminal.id, forKey: "zedlink.terminal.\(scope.joined(separator: "."))") }
+            let next = NativeTerminalSnapshot(terminal: decoded, content: result["content"] as? String ?? "", truncated: result["truncated"] as? Bool ?? false, styledRuns: Array(runs))
+            if next != terminalSnapshot { terminalSnapshot = next }
+        } catch {
+            guard terminalRead == read, scope == Array(terminalInputScope.prefix(4)) else { return }
+            if !refresh { requestedTerminalID = terminalSnapshot?.terminal.id }
+            if !isCancelledRequest(error) { issue = error.localizedDescription }
+        }
     }
 
     func resizeTerminal(columns: Int, rows: Int) async {
@@ -1716,20 +2099,22 @@ import Network
     }
 
     @discardableResult
-    func sendTerminalInput(_ input: String, appendReturn: Bool = true) async -> Bool {
-        guard state == .live, let client, let terminal = terminalSnapshot?.terminal, !input.isEmpty,
-              capabilities.contains("terminal.input") else { return false }
+    func sendTerminalInput(_ input: String, expected: [String]) async -> Bool {
+        guard terminalInputScope == expected, canSendTerminalInput, let client,
+              let terminal = terminalSnapshot?.terminal, !input.isEmpty,
+              input.utf8.count <= TerminalSubmission.limit else { return false }
         let scope = operationScope
         do {
             var params: [String: Any] = [
                 "instance_id": instanceID ?? "", "epoch": epoch ?? "", "terminal_id": terminal.id,
-                "input": appendReturn ? input + "\n" : input,
+                "input": input,
             ]
             if let size = requestedTerminalSize, size.id == terminal.id {
                 params["columns"] = size.columns; params["rows"] = size.rows
             }
-            _ = try await client.rpc("terminal.input", params: params, requestID: UUID().uuidString)
-            guard scope == operationScope, terminalSnapshot?.terminal.id == terminal.id else { return false }
+            let result = try await client.rpc("terminal.input", params: params, requestID: UUID().uuidString)
+            guard result["outcome"] as? String == "accepted" else { throw GatewayFailure.invalidResponse }
+            guard scope == operationScope, terminalInputScope == expected else { return false }
             await loadTerminal(terminal, refresh: true)
             return true
         } catch {
@@ -1781,6 +2166,22 @@ import Network
         } catch { if request == directoryRequest { issue = error.localizedDescription } }
     }
 
+    func pagePreview(_ source: RemoteImage, command: [String: Any]) async throws -> [String: Any] {
+        guard case .page(let url) = source.location, LocalPage.accepts(url), source.scope == operationScope,
+              state == .live, !readOnly, capabilities.contains("page.preview"),
+              let client, let instanceID, let epoch, let selectedThreadID else { throw CancellationError() }
+        var params = command
+        params["instance_id"] = instanceID
+        params["epoch"] = epoch
+        params["thread_id"] = selectedThreadID
+        params["url"] = url.absoluteString
+        params["interactive"] = true
+        let response = try await client.rpc("page.preview", params: params)
+        try Task.checkCancellation()
+        guard source.scope == operationScope, state == .live, !readOnly else { throw CancellationError() }
+        return response
+    }
+
     func fetchImage(_ source: RemoteImage, thumbnail: Bool) async throws -> Data {
         let scope = operationScope
         guard scope == source.scope, state == .live, capabilities.contains(source.method),
@@ -1797,6 +2198,18 @@ import Network
         return data
     }
 
+    func linkedText(_ file: LinkedProjectFile) async throws -> (String, Bool) {
+        guard operationScope == file.scope, state == .live, capabilities.contains("project.file"),
+              let client, let instanceID, let epoch, let threadID = selectedThreadID else {
+            throw GatewayFailure.invalidResponse
+        }
+        let result = try await client.rpc("project.file", params: ["instance_id": instanceID,
+            "epoch": epoch, "thread_id": threadID, "path": file.path])
+        guard file.scope == operationScope, state == .live, result["path"] as? String == file.path,
+              let text = result["content"] as? String else { throw GatewayFailure.invalidResponse }
+        return (text, result["truncated"] as? Bool ?? false)
+    }
+
     func previewFile(_ path: String) async {
         guard let client, let threadID = selectedThreadID else { return }
         let request = UUID(); previewRequest = request
@@ -1809,6 +2222,7 @@ import Network
             guard result["path"] as? String == path, let content = result["content"] as? String else {
                 throw NSError(domain: "ZedLink", code: 1, userInfo: [NSLocalizedDescriptionKey: "Invalid file preview"])
             }
+            previewRevision = result["revision"] as? String
             previewReadable = true; previewContent = content; previewTruncated = result["truncated"] as? Bool ?? false
             previewLoading = false
         } catch {
@@ -1859,6 +2273,34 @@ import Network
             try await Task.sleep(for: .milliseconds(250))
         }
         throw GatewayFailure.native("Project search timed out. Try again.")
+    }
+
+    func performWorkspaceOperation(_ item: WorkspaceOperation, text: String) async throws {
+        guard state == .live, !readOnly, let client, let selectedThreadID, operationScope == item.scope,
+              capabilities.contains(item.action.method) else { throw GatewayFailure.native("Workspace changed.") }
+        var params: [String: Any] = ["instance_id": instanceID ?? "", "epoch": epoch ?? "",
+                                    "thread_id": selectedThreadID, "revision": item.revision]
+        if item.action == .edit {
+            params["path"] = item.target
+            params["content"] = text
+        } else {
+            params["action"] = item.action.rawValue
+            params["value"] = item.action.method == "changes.sync" ? "origin" : text
+            params["branch"] = item.target
+        }
+        for _ in 0..<45 {
+            guard operationScope == item.scope else { break }
+            let result = try await client.rpc(item.action.method, params: params, requestID: item.id.uuidString)
+            guard operationScope == item.scope else { break }
+            if result["outcome"] as? String == "succeeded" {
+                if item.action == .edit { await previewFile(item.target) }
+                else { await loadProjectContext(page: .changes) }
+                return
+            }
+            guard result["outcome"] as? String == "running" else { break }
+            try await Task.sleep(for: .milliseconds(450))
+        }
+        throw GatewayFailure.native("Result unknown.")
     }
 
     func mutateChange(_ change: NativeChange) async {
@@ -1954,6 +2396,7 @@ import Network
     private func pollLoop(_ current: UUID) async {
         var consecutiveFailures = 0
         while !Task.isCancelled && current == generation {
+            let pollingScope = operationScope
             do {
                 if let id = selectedThreadID, let client {
                     let result = try await client.rpc("thread.events", params: [
@@ -2011,8 +2454,8 @@ import Network
                     do { try await loadSnapshot(id); state = .live }
                     catch { state = .stale; issue = error.localizedDescription }
                 } else if case GatewayFailure.native("THREAD_NOT_EXPOSED") = error {
-                    guard current == generation else { break }
-                    selectedThreadID = nil
+                    guard pollingScope == operationScope else { continue }
+                    clearUnexposedSelection()
                     snapshot = nil
                     lastSnapshotAt = nil
                     controlsIssue = ""
@@ -2112,11 +2555,11 @@ import Network
         guard state != .connecting else { issue = "Connection is still restoring. Open the session to review current requests."; return }
         if data["type"] == "push_test" {
             if data["gateway"]?.caseInsensitiveCompare(profile?.gatewayID ?? "") == .orderedSame {
-                ApprovalNotifications.shared.setNativePushStatus("Registered with gateway · test received")
+                ApprovalNotifications.shared.setNativePushStatus("Background test received on this iPhone.", ready: true)
             }
             return
         }
-        if data["type"] == "push" {
+        if data["type"] == "push" || data["type"] == "reminder" {
             if await openNotificationThread(data) {
                 notificationThreadID = data["thread"]
                 if let event = data["event"] {
@@ -2189,8 +2632,58 @@ import Network
         await send(localConfirmed: true)
     }
 
+    func startBenchmark(_ plan: BenchmarkPlan) async {
+        guard !preparingBenchmark, benchmarkRun == nil, benchmarkBlocker == nil,
+              plan.scope == operationScope, let threadID = selectedThreadID,
+              plan.kind != .skill || BenchmarkKind.validSkill(plan.skill) else { return }
+        preparingBenchmark = true
+        defer { preparingBenchmark = false }
+        benchmarkIssue = ""
+        do { try await loadSnapshot(threadID) }
+        catch {
+            if plan.scope == operationScope { benchmarkIssue = "Couldn’t verify the session. Nothing sent." }
+            return
+        }
+        guard plan.scope == operationScope else { return }
+        let current = benchmarkPlan(plan.kind, skill: plan.skill)
+        guard !Task.isCancelled, foregroundActive, benchmarkBlocker == nil, controlsIssue.isEmpty,
+              current.setup == plan.setup, current.title == plan.title,
+              current.configuration?.selectors.map(\.current) == plan.configuration?.selectors.map(\.current),
+              let token = client?.token, let profile, let instanceID, let epoch, let snapshot else {
+            benchmarkIssue = "The session or setup changed. Review it again. Nothing sent."
+            return
+        }
+        benchmarkRun = BenchmarkRun(plan: plan, start: ProcessInfo.processInfo.systemUptime,
+                                    firstEntry: snapshot.totalEntries, previousChildren: Set(snapshot.subagents.map(\.id)))
+        let submission = PendingSend(id: plan.id.uuidString, instanceID: instanceID, epoch: epoch,
+                                     threadID: threadID, text: plan.prompt)
+        retryCredential = token
+        pending = submission
+        persistPending(for: profile)
+        await submitPending(requestID: submission.id)
+    }
+
+    func clearBenchmarks() {
+        benchmarkResults = []
+        benchmarkIssue = ""
+    }
+
+    func endBenchmark() {
+        benchmarkRun = nil
+        benchmarkIssue = "Measurement ended. Check the original turn and delivery in Sessions."
+    }
+
+    private func observeBenchmark(_ current: ThreadSnapshot) {
+        guard var run = benchmarkRun, run.plan.scope == operationScope, run.accepted else { return }
+        run.observe(current, now: ProcessInfo.processInfo.systemUptime)
+        if run.duration != nil {
+            benchmarkResults = Array(([run] + benchmarkResults).prefix(20))
+            benchmarkRun = nil
+        } else { benchmarkRun = run }
+    }
+
     func send(localConfirmed: Bool = false) async {
-        guard canSend, let client, let profile, let instanceID, let epoch,
+        guard canSend, let token = client?.token, let profile, let instanceID, let epoch,
               let threadID = selectedThreadID else { return }
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty || !attachments.isEmpty || !contextPaths.isEmpty else { return }
@@ -2199,76 +2692,150 @@ import Network
             if !localConfirmed { localCommandScope = operationScope; localCommandText = text; localCommandConfirmation = command; return }
         }
         guard attachments.count + contextPaths.count <= 8 else { issue = "A prompt can include at most eight attachments."; return }
-        guard attachments.isEmpty || supportsImages != false else { issue = "The selected model does not support images. Remove the image or select a supported model."; return }
+
         if !attachments.isEmpty || !contextPaths.isEmpty {
             let command = text.split(whereSeparator: \.isWhitespace).first.map(String.init) ?? ""
             if commands.contains(where: { "/" + $0.name == command && $0.category == "native" }) {
                 issue = "Send attachments with a normal prompt; run the native slash command separately."; return
             }
         }
-        pending = PendingSend(id: UUID().uuidString, instanceID: instanceID,
+        var submission = PendingSend(id: UUID().uuidString, instanceID: instanceID,
                               epoch: epoch, threadID: threadID, text: text, contextPaths: Array(contextPaths), attachments: attachments)
-        pending?.localConfirmed = localConfirmed ? true : nil
+        if let problem = submission.attachmentIssue(imageOnly: capabilities.contains("thread.attachments.image_only"),
+                                                    supportsImages: supportsImages) {
+            attachmentError = problem
+            return
+        }
+        attachmentError = nil
+        submission.localConfirmed = localConfirmed ? true : nil
+        retryCredential = token
+        pending = submission
         persistPending(for: profile)
-        delivery = "Sending to native Zed…"
-        await retryPending()
+        await submitPending(requestID: submission.id)
     }
 
-    func retryPending() async {
-        guard !readOnly, state == .live, let client, let pending, pending.text != nil, pending.threadID == selectedThreadID,
-              pending.instanceID == instanceID, pending.epoch == epoch else { return }
-        let scope = operationScope
+    func retryPending(requestID: String) async {
+        await submitPending(requestID: requestID)
+    }
+
+    private func submitPending(requestID: String) async {
+        guard canRetryPending, let client, let pending, pending.id == requestID else { return }
+        let current = generation
+        statusCheck = nil
+        sending = true
+        delivery = "Sending to desktop Zed…"
         do {
             let result = try await client.rpc("thread.send", params: pending.submissionParams, requestID: pending.id)
-            guard scope == operationScope, self.pending?.id == pending.id else { return }
-            let outcome = result["outcome"] as? String ?? "received"
-            if draft.trimmingCharacters(in: .whitespacesAndNewlines) == pending.text { draft = "" }
-            contextPaths.subtract(pending.contextPaths)
-            let sentImages = Set(pending.attachments.map(\.id))
-            attachments.removeAll { sentImages.contains($0.id) }
-            settlePending()
-            delivery = outcome == "queued"
-                ? "Queued in desktop Zed. Native execution is being observed."
-                : "Received by desktop Zed. Watching the native conversation for progress."
+            guard generation == current, self.pending?.id == pending.id else { return }
+            guard let outcome = result["outcome"] as? String else { throw GatewayFailure.invalidResponse }
+            // Immediate sends and retries can both return a provisional receipt.
+            if !["queued", "removed", "local_completed", "desktop_review_required"].contains(outcome) {
+                sending = false
+                delivery = "Checking the original message…"
+                await reconcilePending()
+                return
+            }
+            sending = false
+            if benchmarkRun?.id.uuidString == pending.id {
+                benchmarkRun = nil
+                benchmarkIssue = "The request did not start immediately. Check the queue in Sessions before running another test."
+            }
+            finishDelivery(pending)
+            delivery = outcome == "queued" ? "Queued in desktop Zed."
+                : outcome == "removed" ? "Removed from the desktop queue."
+                : "Received by desktop Zed. Watching the conversation for progress."
+            guard pending.threadID == selectedThreadID else { return }
             if outcome == "local_completed" || outcome == "desktop_review_required" {
                 delivery = outcome == "desktop_review_required" ? "Complete the feedback form in desktop Zed." : "Desktop action completed."
-                if pending.text == "/remote-control" { localExposureStopped = true; selectedThreadID = nil; try await loadThreads(); return }
+                if pending.text == "/remote-control" { localExposureStopped = true; clearUnexposedSelection(); try await loadThreads(); return }
             }
-            try await loadSnapshot(pending.threadID)
+            do {
+                try await loadSnapshot(pending.threadID)
+            } catch {
+                // A refresh failure cannot undo a confirmed queue receipt.
+                if outcome == "queued", generation == current, pending.threadID == selectedThreadID {
+                    try? await loadQueue(pending.threadID)
+                }
+            }
         } catch {
-            guard scope == operationScope, self.pending?.id == pending.id else { return }
-            delivery = "Delivery unknown: \(error.localizedDescription) No new request ID was sent."
+            guard generation == current, self.pending?.id == pending.id else { return }
+            sending = false
+            delivery = "Delivery unknown. \(error.localizedDescription)"
         }
     }
 
     func reconcilePending() async {
-        guard let client, let pending else { return }
+        guard let client, let pending, !sending, statusCheck == nil else { return }
         guard pending.instanceID == instanceID, pending.epoch == epoch else {
-            delivery = "Zed restarted. Delivery remains unknown; inspect the desktop thread."
+            delivery = "Zed restarted. Check desktop Zed before sending again."
             return
         }
-        let scope = operationScope
+        let check = UUID()
+        statusCheck = check
+        defer { if statusCheck == check { statusCheck = nil } }
         do {
             let result = try await client.rpc("request.status", params: [
                 "instance_id": pending.instanceID, "epoch": pending.epoch,
                 "original_request_id": pending.id
             ])
-            guard scope == operationScope, self.pending?.id == pending.id else { return }
-            if result["known"] as? Bool == true {
-                delivery = "Zed knows this request (\(result["outcome"] as? String ?? "unknown")); native acceptance remains provisional."
-            } else {
-                delivery = "Request status is unknown. It was not resent."
-            }
+            guard statusCheck == check, self.pending?.id == pending.id else { return }
+            applyDeliveryStatus(result)
         } catch {
-            guard scope == operationScope, self.pending?.id == pending.id else { return }
-            delivery = "Request status unavailable: \(error.localizedDescription)"
+            guard statusCheck == check, self.pending?.id == pending.id else { return }
+            delivery = "Request status unavailable. \(error.localizedDescription)"
         }
     }
 
-    func clearPending() {
-        pending = nil
-        if let profile { UserDefaults.standard.removeObject(forKey: pendingKey(profile)) }
-        delivery = "Uncertain delivery cleared locally. Check desktop Zed before sending similar text."
+    private func applyDeliveryStatus(_ status: [String: Any]) {
+        guard !sending, let pending, pending.instanceID == instanceID, pending.epoch == epoch else { return }
+        guard let message = pending.confirmedDelivery(status) else {
+            delivery = "Delivery unconfirmed. No automatic retry."
+            return
+        }
+        if benchmarkRun?.id.uuidString == pending.id {
+            let dispatched = ["submission_accepted", "desktop_turn_active", "submission_completed"].contains {
+                status[$0] as? Bool == true
+            }
+            if dispatched, status["outcome"] as? String != "queued" {
+                benchmarkRun?.accepted = true
+                benchmarkRun?.outcome = "Waiting for a reply"
+                if let snapshot { observeBenchmark(snapshot) }
+            } else {
+                benchmarkRun = nil
+                benchmarkIssue = "Check the original submission in Sessions. Timing is unavailable."
+            }
+        }
+        finishDelivery(pending)
+        delivery = message
+    }
+
+    private func finishDelivery(_ sent: PendingSend) {
+        // Only remove the original in-memory payload. After relaunch only the ID was persisted.
+        if let text = sent.text {
+            let images = Set(sent.attachments.map(\.id))
+            if sent.threadID == selectedThreadID {
+                if draft.trimmingCharacters(in: .whitespacesAndNewlines) == text { draft = "" }
+                contextPaths.subtract(sent.contextPaths)
+                attachments.removeAll { images.contains($0.id) }
+            } else if let profile {
+                let key = draftKey(profileID: profile.id, targetID: targetID, threadID: sent.threadID)
+                if UserDefaults.standard.string(forKey: key)?.trimmingCharacters(in: .whitespacesAndNewlines) == text {
+                    UserDefaults.standard.removeObject(forKey: key)
+                }
+                if let scope = fileScope(sent.threadID), var files = storedFiles[scope] {
+                    files.images.removeAll { images.contains($0.id) }
+                    files.paths.subtract(sent.contextPaths)
+                    storedFiles[scope] = files.images.isEmpty && files.paths.isEmpty ? nil : files
+                }
+            }
+        }
+        settlePending()
+    }
+
+    func clearPending(requestID: String) {
+        guard !sending, pending?.id == requestID else { return }
+        settlePending()
+        delivery = "Cleared locally. Check desktop Zed before sending similar text."
     }
 
     func insertCommand(_ command: NativeCommand) {
@@ -2280,6 +2847,8 @@ import Network
     }
 
     private func settlePending() {
+        statusCheck = nil
+        retryCredential = nil
         pending = nil
         if let profile { UserDefaults.standard.removeObject(forKey: pendingKey(profile)) }
     }
@@ -2310,10 +2879,45 @@ import Network
         }
     }
 
+    func deleteLocalSession(key: String, target: String, thread: String, library: SessionLibrary) -> Bool {
+        guard let profile, key == SessionLibrary.key(profile: profile.gatewayID, target: target, thread: thread)
+        else { return false }
+        let defaults = UserDefaults.standard
+        let pendingKey = "zedlink.pending.\(profile.id).\(target)"
+        let saved = defaults.data(forKey: pendingKey).flatMap { try? JSONDecoder().decode(PendingSend.self, from: $0) }
+        guard !(targetID == target && pending?.threadID == thread), saved?.threadID != thread else {
+            issue = "Check delivery of the pending message before deleting this session."
+            return false
+        }
+        library.remove(key)
+        if targetID == target {
+            cachedConversations.removeAll { $0.threadID == thread }
+            if selectedThreadID == thread {
+                cacheTask?.cancel(); cacheTask = nil
+                eventTask?.cancel(); eventTask = nil; eventStreamLive = false
+                attachments = []; contextPaths = []
+                selectedThreadID = nil
+                snapshot = nil; lastSnapshotAt = nil
+                queuedMessages = []; elicitations = []; commands = []; editReview = nil
+            }
+        }
+        storedFiles = storedFiles.filter { scope, _ in scope.target != target || scope.thread != thread }
+        guard !demoPreview else { return true }
+        defaults.removeObject(forKey: draftKey(profileID: profile.id, targetID: target, threadID: thread))
+        let selection = selectedThreadKey(profile, targetID: target)
+        if defaults.string(forKey: selection) == thread { defaults.removeObject(forKey: selection) }
+        Task {
+            await ConversationCache.shared.remove(gatewayID: profile.gatewayID, targetID: target, threadID: thread)
+        }
+        return true
+    }
+
     func persistConversation() async {
-        guard let profile, let targetID, let snapshot,
+        guard !demoPreview, let profile, let targetID, let snapshot,
               let cached = CachedConversation(gatewayID: profile.gatewayID, targetID: targetID, snapshot: snapshot) else { return }
         let scope = operationScope
+        let key = SessionLibrary.key(profile: profile.gatewayID, target: targetID, thread: snapshot.threadID)
+        guard UserDefaults.standard.stringArray(forKey: "zedlink.sessionRemoved")?.contains(key) != true else { return }
         await ConversationCache.shared.save(cached)
         let saved = await ConversationCache.shared.list(gatewayID: profile.gatewayID, targetID: targetID)
         guard scope == operationScope else { return }

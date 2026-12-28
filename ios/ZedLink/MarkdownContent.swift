@@ -305,7 +305,15 @@ private struct InlineSelectableMarkdownText: UIViewRepresentable {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
-    final class Coordinator {
+    @Environment(\.openURL) private var openURL
+    final class Coordinator: NSObject, UITextViewDelegate {
+        var openLink: OpenURLAction?
+        func textView(_ textView: UITextView, primaryActionFor textItem: UITextItem,
+                      defaultAction: UIAction) -> UIAction? {
+            guard case .link(let url) = textItem.content, let openLink else { return defaultAction }
+            return UIAction { _ in openLink(url) }
+        }
+
         var value: String?
         var style: SelectableMarkdownStyle?
         var markdown: Bool?
@@ -335,6 +343,8 @@ private struct InlineSelectableMarkdownText: UIViewRepresentable {
 
     func makeUIView(context: Context) -> UITextView {
         let view = UITextView()
+        context.coordinator.openLink = openURL
+        view.delegate = context.coordinator
         view.isEditable = false
         view.isSelectable = true
         view.isScrollEnabled = false
@@ -350,6 +360,7 @@ private struct InlineSelectableMarkdownText: UIViewRepresentable {
     }
 
     func updateUIView(_ view: UITextView, context: Context) {
+        context.coordinator.openLink = openURL
         guard !context.coordinator.matches(self, traits: view.traitCollection) else { return }
         let parsed = markdown ? MarkdownDocument.cachedInline(value) : AttributedString(value)
         let styled = Self.styled(parsed, style: style, traits: view.traitCollection)
@@ -396,8 +407,8 @@ private struct InlineSelectableMarkdownText: UIViewRepresentable {
                     result.addAttribute(.strikethroughStyle, value: NSUnderlineStyle.single.rawValue, range: range)
                 }
             }
-            if run.link != nil {
-                result.addAttributes([.foregroundColor: UIColor.link, .underlineStyle: NSUnderlineStyle.single.rawValue], range: range)
+            if let link = run.link {
+                result.addAttributes([.link: link, .foregroundColor: UIColor.link, .underlineStyle: NSUnderlineStyle.single.rawValue], range: range)
             }
         }
         return result

@@ -8,6 +8,20 @@ import XCTest
         data["created"] = created
         return data
     }
+    func testReminderIsBoundToAnEpochAndCannotApprove() throws {
+        let suite = "reminder-test-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let queue = NotificationResponseQueue(defaults: defaults, now: { 1000 })
+        var data = ["type":"reminder", "gateway":"g", "target":"t", "instance":"i", "thread":"a"]
+        queue.enqueue(id: "incomplete", data: data, action: "approve")
+        XCTAssertNil(queue.claim())
+        data["epoch"] = "epoch"
+        queue.enqueue(id: "complete", data: data, action: "approve")
+        XCTAssertEqual(queue.claim()?.action, "review")
+        XCTAssertNil(queue.claim())
+    }
+
     func testRelaunchRestoresResponseAndClaimsItOnce() throws {
         let suite = "notification-test-\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))

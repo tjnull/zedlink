@@ -28,11 +28,13 @@ private final class DraftDictation: ObservableObject {
         let authorization = await withCheckedContinuation { continuation in
             SFSpeechRecognizer.requestAuthorization { continuation.resume(returning: $0) }
         }
+        guard current == generation else { return }
+        guard authorization == .authorized else { issue = "Allow speech access in Settings, or use keyboard dictation."; return }
         let microphone = await withCheckedContinuation { continuation in
-            AVAudioSession.sharedInstance().requestRecordPermission { continuation.resume(returning: $0) }
+            AVAudioApplication.requestRecordPermission { continuation.resume(returning: $0) }
         }
         guard current == generation else { return }
-        guard authorization == .authorized, microphone else { issue = "Allow microphone and speech access in Settings, or use keyboard dictation."; return }
+        guard microphone else { issue = "Allow microphone access in Settings, or use keyboard dictation."; return }
         guard let recognizer = SFSpeechRecognizer(), recognizer.isAvailable, recognizer.supportsOnDeviceRecognition else {
             issue = "On-device dictation is unavailable for this language. Use your keyboard microphone."; return
         }

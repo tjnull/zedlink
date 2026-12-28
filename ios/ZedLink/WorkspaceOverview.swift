@@ -14,7 +14,9 @@ struct WorkspaceOverview: View {
                     let selected = target.id == session.targetID && session.state == .live
                     let rows = selected ? session.threads : target.sessions
                     VStack(alignment: .leading, spacing: 6) {
-                        Text(target.displayName(in: session.targets)).font(.headline)
+                        Label { Text(target.displayName(in: session.targets)).font(.headline) } icon: {
+                            ZLGlyph(symbol: "folder", tint: selected ? ZLTheme.focus : ZLTheme.muted)
+                        }
                         if selected { Label("Selected project", systemImage: "checkmark.circle").foregroundStyle(.secondary) }
                         if target.stale && !selected {
                             Label("Last known state", systemImage: "clock")
@@ -47,6 +49,7 @@ struct WorkspaceOverview: View {
                 if !session.issue.isEmpty { Text(session.issue).font(.footnote).foregroundStyle(ZLTheme.warning) }
                 if !session.noticeInboxIssue.isEmpty { Text(session.noticeInboxIssue).font(.footnote) }
             }
+            .zlGroupedList()
             .navigationTitle("Workspaces").navigationBarTitleDisplayMode(.inline)
             .toolbar { Button("Done") { dismiss() } }
             .refreshable { await session.refresh() }

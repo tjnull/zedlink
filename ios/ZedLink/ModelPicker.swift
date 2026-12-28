@@ -12,12 +12,8 @@ struct ModelSummary: View {
             } else {
                 Image(systemName: "slider.horizontal.3").foregroundStyle(ZLTheme.focus)
             }
-            VStack(alignment: .leading, spacing: 2) {
-                if settings.modelName != nil {
-                    Text(agent).font(.caption).foregroundStyle(.secondary)
-                }
-                Text(settings.modelName ?? agent).font(.subheadline.weight(.medium)).lineLimit(2)
-            }
+            Text([agent, settings.modelName].compactMap { $0 }.joined(separator: " · "))
+                .font(.footnote.weight(.medium)).foregroundStyle(ZLTheme.muted).lineLimit(2)
             Spacer(minLength: 2)
             if let effort = settings.effortName {
                 Label(effort, systemImage: "brain").font(.caption.weight(.medium))

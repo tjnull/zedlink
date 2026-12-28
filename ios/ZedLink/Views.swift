@@ -5,11 +5,20 @@ import UIKit
 import VisionKit
 import PhotosUI
 
+enum ConversationLayout {
+    static func sidebarWidth(available: CGFloat, compactHeight: Bool, accessibilityText: Bool) -> CGFloat? {
+        guard !compactHeight, !accessibilityText, available >= 740 else { return nil }
+        return min(360, max(296, (available * 0.37).rounded()))
+    }
+}
+
 struct SessionsView: View {
     @EnvironmentObject private var session: SessionManager
     @EnvironmentObject private var library: SessionLibrary
     @State private var search = ""
-    @State private var filter = "All"
+    @State private var searching = false
+    @FocusState private var searchFocused: Bool
+    @State private var filter = SessionFilter.current
     @State private var showingNewSession = false
     @State private var activitySearch = ""
     @AppStorage("zedlink.compactSessions") private var compact = false
@@ -19,6 +28,10 @@ struct SessionsView: View {
     @AppStorage("zedlink.sessionOrder") private var order: Order =
         UserDefaults.standard.bool(forKey: "zedlink.groupWorkspaces") ? .project : .latest
     @State private var projectID: String?
+    @State private var deleting: SessionItem?
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.verticalSizeClass) private var verticalSize
+    @State private var sidebarShared = false
     private var scopedProject: ZedTarget? {
         session.targets.first { $0.id == projectID }
     }
@@ -47,6 +60,8 @@ struct SessionsView: View {
     private var allSessions: [SessionItem] {
         let gateway = session.profile?.gatewayID ?? ""
         let exposed = Set(session.threads.map(\.id))
+        let targetMatches = session.demoPreview || (currentTarget?.available == true &&
+            currentTarget?.instanceID == session.instanceID && currentTarget?.epoch == session.epoch)
         // A recovered window can be opened from discovery before the saved session resumes.
         let recovered = session.state != .live && currentTarget?.hasLiveIdentity == true && currentTarget?.sessions != nil
         let discovered = recovered ? Set(currentTarget?.sessions?.map(\.id) ?? []) : Set<String>()
@@ -54,7 +69,7 @@ struct SessionsView: View {
             SessionItem(
                 id: SessionLibrary.key(profile: gateway, target: session.targetID ?? "", thread: thread.id),
                 thread: thread, workspace: currentTarget?.displayName(in: session.targets) ?? "Workspace",
-                remoteTarget: nil, live: session.state == .live && exposed.contains(thread.id)
+                remoteTarget: nil, live: session.state == .live && targetMatches && exposed.contains(thread.id)
             )
         }
         let shared = session.targets.filter { ($0.id != session.targetID || recovered) && $0.available }.flatMap { target in
@@ -70,7 +85,7 @@ struct SessionsView: View {
     }
 
     private var attention: [SessionItem] {
-        allSessions.filter { $0.live && SessionActivity($0.thread).attention }
+        allSessions.filter { $0.live && !library.removed.contains($0.id) && SessionActivity($0.thread).attention }
             .sorted { ($0.thread.lastActivity ?? .distantPast) > ($1.thread.lastActivity ?? .distantPast) }
     }
 
@@ -80,22 +95,25 @@ struct SessionsView: View {
         let ranks = Dictionary(library.recent.enumerated().map { ($0.element, $0.offset) }, uniquingKeysWith: min)
         return allSessions.filter { item in
             if let scope, (item.remoteTarget?.id ?? session.targetID) != scope { return false }
-            if order == .recent && ranks[item.id] == nil { return false }
             let thread = item.thread
             let text = [item.workspace, thread.title, thread.agentName, thread.id].joined(separator: " ")
             guard query.isEmpty || text.localizedCaseInsensitiveContains(query) else { return false }
-            let activity = SessionActivity(thread)
-            if filter == "Archived" { return library.archived.contains(item.id) }
-            if library.archived.contains(item.id) && !(item.live && (activity.attention || activity.running)) { return false }
-            switch filter {
-            case "Needs attention": return item.live && activity.attention
-            case "Running": return item.live && activity.running
-            case "Updated": return library.updated.contains(item.id)
-            case "Pinned": return library.pins.contains(item.id)
-            default: return true
-            }
+            if filter == .removed { return item.live && library.removed.contains(item.id) }
+            if library.removed.contains(item.id) { return false }
+            if filter == .current, item.live, !library.archived.contains(item.id),
+               session.hasDraftFiles(thread.id, in: item.remoteTarget) { return true }
+            return filter.includes(thread, live: item.live, archived: library.archived.contains(item.id),
+                                   pinned: library.pins.contains(item.id), updated: library.updated.contains(item.id),
+                                   saved: !item.live && item.remoteTarget == nil && session.cachedConversation(thread.id) != nil)
         }.sorted { left, right in
-            if order == .recent { return (ranks[left.id] ?? Int.max) < (ranks[right.id] ?? Int.max) }
+            if filter == .current {
+                let a = SessionActivity(left.thread).priority
+                let b = SessionActivity(right.thread).priority
+                if a != b { return a < b }
+            }
+            if order == .recent, ranks[left.id] != ranks[right.id] {
+                return (ranks[left.id] ?? Int.max) < (ranks[right.id] ?? Int.max)
+            }
             let leftTime = left.thread.lastActivity ?? .distantPast
             let rightTime = right.thread.lastActivity ?? .distantPast
             if leftTime != rightTime { return leftTime > rightTime }
@@ -121,52 +139,44 @@ struct SessionsView: View {
     private var sessions: some View {
         NavigationStack(path: $navigationPath) {
             sessionList.background(ZLTheme.background).scrollDismissesKeyboard(.interactively)
-                .searchable(text: $search, placement: .navigationBarDrawer(displayMode: .always), prompt: "Search sessions")
-                .onSubmit(of: .search) { dismissZedLinkKeyboard() }
-                .toolbar(.visible, for: .navigationBar).navigationTitle("Sessions").navigationBarTitleDisplayMode(.inline)
+                .safeAreaInset(edge: .top, spacing: 0) {
+                    if searching { sessionSearch }
+                }
+                .toolbar(.visible, for: .navigationBar).navigationTitle("Sessions").navigationBarTitleDisplayMode(.large)
                 .toolbar {
                     ToolbarItemGroup(placement: .topBarTrailing) {
-                        if session.profile != nil {
-                            Button {
-                                dismissZedLinkKeyboard()
-                                selectedTab = 3
-                            } label: {
-                                Image(systemName: attention.isEmpty && session.unreadNotices.isEmpty ? "bell" : "bell.badge")
-                                    .frame(minWidth: 44, minHeight: 44)
-                                    .contentShape(Rectangle())
-                            }
-                            .accessibilityLabel("Activity inbox")
-                            .accessibilityValue("\(attention.count) sessions need attention")
-                            .accessibilityIdentifier("session-inbox")
-                        }
+                        Button { searching = true; searchFocused = true } label: {
+                            Image(systemName: "magnifyingglass")
+                        }.accessibilityLabel("Search sessions").accessibilityIdentifier("session-search")
                         if canCreateSession {
                             Button {
+                                searchFocused = false
                                 dismissZedLinkKeyboard()
                                 showingNewSession = true
-                            } label: {
-                                Image(systemName: "plus")
-                                    .frame(minWidth: 44, minHeight: 44)
-                                    .contentShape(Rectangle())
-                            }
-                            .accessibilityLabel("New session")
-                            .accessibilityIdentifier("new-session")
+                            } label: { Image(systemName: "square.and.pencil") }
+                            .accessibilityLabel("New session").accessibilityIdentifier("new-session")
                         }
                     }
                 }
-                .sheet(isPresented: $showingNewSession) { NewSessionView() }
+                .sheet(isPresented: $showingNewSession) {
+                    NewSessionView { id in
+                        filter = .current
+                        searching = false
+                        projectID = nil
+                        search = ""
+                        collapsed.removeAll()
+                        navigationPath = [id]
+                    }
+                }
                 .sheet(isPresented: $showWorkspaces) { WorkspaceOverview() }
                 .navigationDestination(for: String.self) { thread in
-                    ConversationView(threadID: thread) { step in
-                        let ids = session.threads.map(\.id)
-                        guard let index = ids.firstIndex(of: thread), ids.indices.contains(index + step),
-                              session.state == .live, session.attachments.isEmpty, session.contextPaths.isEmpty,
-                              session.pending == nil else { return }
-                        navigationPath = [ids[index + step]]
-                    }
-                        .id(SessionLibrary.key(profile: session.profile?.gatewayID ?? "",
-                                               target: session.targetID ?? "", thread: thread))
+                    conversationDestination(thread)
                 }
                 .onChange(of: session.profile?.gatewayID) { _, _ in projectID = nil }
+                .onChange(of: activeProject, initial: true) { _, key in
+                    if let key { library.visited(key.id, gateway: key.gateway) }
+                }
+                .onChange(of: filter) { _, _ in collapsed.removeAll() }
                 .onChange(of: order) { _, _ in collapsed.removeAll() }
                 .onChange(of: session.threads, initial: true) { _, threads in
                     library.observe(threads, profile: session.profile?.gatewayID ?? "", target: session.targetID ?? "", selected: navigationPath.last)
@@ -188,7 +198,96 @@ struct SessionsView: View {
                 }
                 .refreshable { await session.refresh() }
         }
+        .alert("Delete from this iPhone?", isPresented: Binding(
+            get: { deleting != nil }, set: { if !$0 { deleting = nil } }
+        ), presenting: deleting) { item in
+            Button("Delete from iPhone", role: .destructive) {
+                guard let target = item.remoteTarget?.id ?? session.targetID,
+                      session.deleteLocalSession(key: item.id, target: target, thread: item.thread.id, library: library) else { return }
+                if session.targetID == target, navigationPath.last == item.thread.id { navigationPath = [] }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: { item in
+            Text("“\(item.thread.title)” will lose its saved copy, draft and pin here. Desktop Zed and any running work continue. You can add a shared session back from Removed.")
+        }
     }
+
+    private func conversationDestination(_ thread: String) -> some View {
+        GeometryReader { window in
+            HStack(spacing: 0) {
+                if let width = ConversationLayout.sidebarWidth(available: window.size.width,
+                    compactHeight: verticalSize == .compact, accessibilityText: typeSize.isAccessibilitySize) {
+                    sessionSidebar(thread).frame(width: width)
+                    Divider()
+                }
+                // Keep the conversation at the same structural position across a fold.
+                ConversationView(threadID: thread) { step in
+                    let ids = matchingSessions.filter { $0.live && $0.remoteTarget == nil }.map { $0.thread.id }
+                    guard !session.demoPreview, let index = ids.firstIndex(of: thread), ids.indices.contains(index + step),
+                          session.state == .live, session.pending == nil else { return }
+                    navigationPath = [ids[index + step]]
+                }
+                .id(SessionLibrary.key(profile: session.profile?.gatewayID ?? "",
+                                       target: session.targetID ?? "", thread: thread))
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
+        .background(ZLTheme.background)
+    }
+
+    private func sessionSidebar(_ selected: String) -> some View {
+        let items = allSessions.filter { item in
+            guard item.live, item.remoteTarget == nil, !library.removed.contains(item.id),
+                  !library.archived.contains(item.id) else { return false }
+            return sidebarShared || item.thread.id == selected || item.thread.desktopSelected ||
+                SessionActivity(item.thread).inProgress || session.hasDraftFiles(item.thread.id)
+        }
+        return VStack(alignment: .leading, spacing: 8) {
+            Text(currentTarget?.displayName(in: session.targets) ?? "Sessions")
+                .font(.headline).lineLimit(2).padding(.horizontal).padding(.top, 12)
+            Picker("Sessions", selection: $sidebarShared) {
+                Text("Current").tag(false)
+                Text("Shared").tag(true)
+            }.pickerStyle(.segmented).padding(.horizontal)
+            List {
+                if items.isEmpty { Text("No matching sessions").foregroundStyle(.secondary) }
+                ForEach(items) { item in
+                    sessionRow(item)
+                        .listRowInsets(EdgeInsets())
+                        .listRowBackground(item.thread.id == selected ? ZLTheme.focus.opacity(0.12) : ZLTheme.background)
+                        .accessibilityAddTraits(item.thread.id == selected ? .isSelected : [])
+                        .swipeActions(edge: .leading) { archiveAction(item) }
+                        .swipeActions(edge: .trailing, allowsFullSwipe: false) { deleteAction(item) }
+                        .contextMenu { archiveAction(item); deleteAction(item) }
+                }
+            }
+            .listStyle(.plain).scrollContentBackground(.hidden)
+        }
+        .accessibilityIdentifier("session-sidebar")
+    }
+
+    private var sessionSearch: some View {
+        HStack(spacing: 10) {
+            HStack(spacing: 8) {
+                Image(systemName: "magnifyingglass").foregroundStyle(ZLTheme.muted)
+                TextField("Search sessions", text: $search)
+                    .autocorrectionDisabled().textInputAutocapitalization(.never)
+                    .focused($searchFocused).submitLabel(.search)
+                    .onSubmit { searchFocused = false }
+                    .accessibilityIdentifier("session-query")
+            }
+            .padding(.horizontal, 12).frame(minHeight: 44)
+            .background(ZLTheme.raised, in: RoundedRectangle(cornerRadius: 13))
+            Button("Cancel") {
+                search = ""
+                searching = false
+                searchFocused = false
+            }.frame(minHeight: 44)
+        }
+        .padding(.horizontal, 16).padding(.vertical, 6).background(ZLTheme.background)
+        .onAppear { searchFocused = true }
+    }
+
     private var sessionList: some View {
         let rows = matchingSessions
         let grouped = Dictionary(grouping: rows) { item -> String in
@@ -211,7 +310,20 @@ struct SessionsView: View {
         }
         return List {
             VStack(alignment: .leading, spacing: 0) {
-                connectionHeader
+                if session.profile != nil { connectionHeader }
+                if let pending = session.pending {
+                    if let original = session.threads.first(where: { $0.id == pending.threadID }) {
+                        Button {
+                            navigationPath = [original.id]
+                        } label: {
+                            Label(session.sending ? "Sending in " + original.title : "Review delivery in " + original.title,
+                                  systemImage: session.sending ? "paperplane" : "exclamationmark.circle")
+                                .font(.subheadline).lineLimit(2).frame(minHeight: 44)
+                        }.padding(.horizontal, 16)
+                    } else {
+                        DeliveryReview().padding(.horizontal, 16)
+                    }
+                }
                 if session.readOnly { Text("View-only device").font(.caption).padding(.horizontal, 16) }
                 if session.demoPreview { Text("DEMO PREVIEW · Sample sessions, no live connection").font(.caption).foregroundStyle(ZLTheme.warning).padding(.horizontal, 16).padding(.vertical, 8) }
                 if !session.issue.isEmpty { SessionIssueBanner() }
@@ -221,9 +333,10 @@ struct SessionsView: View {
                 if !session.overviewIssue.isEmpty {
                     Text(session.overviewIssue).font(.footnote).foregroundStyle(ZLTheme.warning).padding(.horizontal)
                 }
-                sessionControls
-                filterBar
-                Hairline()
+                if session.profile != nil {
+                    filterBar.padding(.bottom, 5)
+                    Hairline()
+                }
                 if rows.isEmpty { emptyState }
             }.buttonStyle(.borderless).listRowInsets(EdgeInsets()).listRowSeparator(.hidden).listRowBackground(ZLTheme.background)
             ForEach(sections, id: \.self) { key in
@@ -255,15 +368,27 @@ struct SessionsView: View {
         }
         if !closed {
             ForEach(items) { item in
-                sessionRow(item)
+                if library.removed.contains(item.id) {
+                    Button {
+                        library.restore(item.id)
+                    } label: {
+                        HStack {
+                            VStack(alignment: .leading) {
+                                Text(item.thread.title).foregroundStyle(ZLTheme.ink)
+                                Text(item.workspace).font(.caption).foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Text("Restore")
+                        }.frame(minHeight: 44)
+                    }.listRowBackground(ZLTheme.background)
+                } else {
+                    sessionRow(item)
                     .listRowInsets(EdgeInsets()).listRowBackground(ZLTheme.background)
                     .swipeActions(edge: .leading) {
-                        Button(library.pins.contains(item.id) ? "Unpin" : "Pin", systemImage: "pin") { library.toggle(item.id) }
+                        archiveAction(item)
                     }
                     .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                        Button(library.archived.contains(item.id) ? "Restore" : "Archive locally", systemImage: "archivebox") {
-                            library.toggleArchive(item.id)
-                        }
+                        deleteAction(item)
                         if let prefs = session.alertPreferences, let target = item.remoteTarget?.id ?? session.targetID {
                             let key = [target, "thread", item.thread.id]
                             Button(prefs.muted.contains(key) ? "Unmute" : "Mute", systemImage: "bell.slash") {
@@ -273,14 +398,31 @@ struct SessionsView: View {
                             }.tint(.orange).disabled(session.updatingAlerts)
                         }
                     }
+                    .contextMenu {
+                        archiveAction(item)
+                        deleteAction(item)
+                    }
+                }
             }
         }
+    }
+
+    private func archiveAction(_ item: SessionItem) -> some View {
+        let archived = library.archived.contains(item.id)
+        return Button(archived ? "Restore" : "Archive", systemImage: archived ? "tray.and.arrow.up" : "archivebox") {
+            library.toggleArchive(item.id)
+        }.tint(.indigo)
+    }
+
+    private func deleteAction(_ item: SessionItem) -> some View {
+        Button("Delete", systemImage: "trash") { deleting = item }.tint(.red)
     }
 
     private func sessionRow(_ item: SessionItem) -> some View {
         let pinned = library.pins.contains(item.id)
         let row = SessionRow(thread: item.thread, workspace: item.workspace, live: item.live,
                              updated: library.updated.contains(item.id), compact: compact,
+                             draftFiles: item.live && session.hasDraftFiles(item.thread.id, in: item.remoteTarget),
                              openedAt: order == .recent ? library.openedAt[item.id] : nil)
         return HStack(spacing: 0) {
             if let target = item.remoteTarget {
@@ -304,10 +446,10 @@ struct SessionsView: View {
                 } label: { row }
                 .buttonStyle(.plain)
                 .accessibilityIdentifier("thread-" + item.thread.id)
-                .allowsHitTesting(!session.demoPreview)
+                .disabled(session.demoPreview && item.thread.id != "demo-docs")
             }
             Button { library.toggle(item.id) } label: {
-                Image(systemName: pinned ? "pin.fill" : "pin")
+                Image(systemName: pinned ? "pin.fill" : "pin").font(.subheadline)
                     .foregroundStyle(pinned ? ZLTheme.focus : ZLTheme.muted)
                     .frame(width: 44, height: 44)
                     .contentShape(Rectangle())
@@ -315,7 +457,7 @@ struct SessionsView: View {
             .buttonStyle(.plain)
             .accessibilityLabel(pinned ? "Unpin session" : "Pin session")
             .accessibilityIdentifier(item.remoteTarget.map { "pin-" + $0.id + "-" + item.thread.id } ?? "pin-" + item.thread.id)
-        }
+        }.padding(.trailing, 6).overlay(alignment: .bottom) { Hairline().padding(.leading, 62) }
     }
 
     private var filteredAlerts: [AgentNotice] {
@@ -327,10 +469,16 @@ struct SessionsView: View {
         }
     }
 
+    private var workingSessions: [SessionItem] {
+        allSessions.filter { $0.live && !library.removed.contains($0.id) && SessionActivity($0.thread).running }
+    }
+
     private var activityInbox: some View {
         NavigationStack {
             List {
                 if session.demoPreview { Text("DEMO PREVIEW · Sample alerts").font(.caption).foregroundStyle(ZLTheme.warning) }
+                ActivityOverview(running: workingSessions.count, attention: attention.count)
+                    .listRowBackground(ZLTheme.surface)
                 if let prefs = session.alertPreferences {
                     NavigationLink("Alert preferences") {
                         AlertPreferencesView(preferences: prefs).id(session.profile?.id)
@@ -364,6 +512,25 @@ struct SessionsView: View {
                         .accessibilityIdentifier("inbox-attention-" + item.thread.id)
                     }
                 }
+                let active = workingSessions.filter {
+                    activitySearch.isEmpty || [$0.workspace, $0.thread.agentName, $0.thread.title]
+                        .joined(separator: " ").localizedCaseInsensitiveContains(activitySearch)
+                }
+                if !active.isEmpty {
+                    Section("In progress") {
+                        ForEach(active) { item in
+                            Button {
+                                openFromInbox(thread: item.thread.id) {
+                                    if let target = item.remoteTarget { return await session.openShared(item.thread, in: target) }
+                                    return await session.openCurrentAttention(item.thread.id)
+                                }
+                            } label: {
+                                inboxLabel(title: item.thread.title, subtitle: item.workspace + " · " + item.thread.agentName,
+                                    status: SessionActivity(item.thread).rawValue, symbol: "waveform", date: item.thread.lastActivity)
+                            }.disabled(openingInboxItem || session.demoPreview)
+                        }
+                    }
+                }
                 Section("Recent alerts") {
                     if !session.noticeInboxIssue.isEmpty {
                         Text(session.noticeInboxIssue).font(.footnote).foregroundStyle(.secondary)
@@ -394,11 +561,9 @@ struct SessionsView: View {
                     }
                 }
             }
+            .zlGroupedList()
             .searchable(text: $activitySearch, prompt: "Search activity")
-            .navigationTitle("Activity inbox").navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) { Button("Done") { selectedTab = 0 } }
-            }
+            .navigationTitle("Activity").navigationBarTitleDisplayMode(.large)
             .refreshable { await session.refresh() }
             .task { await session.refreshNoticeInbox() }
         }
@@ -408,13 +573,13 @@ struct SessionsView: View {
         Label {
             VStack(alignment: .leading, spacing: 3) {
                 Text(title).font(.body.weight(unread ? .bold : .medium))
-                if unread { Text("Unread").font(.caption2.bold()).foregroundStyle(ZLTheme.focus) }
+                if unread { Text("Unread").font(.caption.bold()).foregroundStyle(ZLTheme.focus) }
                 if !subtitle.isEmpty { Text(subtitle).font(.caption).foregroundStyle(.secondary) }
                 if !status.isEmpty { Text(status).font(.caption).foregroundStyle(.secondary) }
                 if let date { Text(date, style: .relative).font(.caption2).foregroundStyle(.secondary) }
             }
         } icon: {
-            Image(systemName: symbol).accessibilityHidden(true)
+            ZLGlyph(symbol: symbol, tint: unread ? ZLTheme.focus : ZLTheme.muted)
         }
         .frame(minHeight: 44)
     }
@@ -429,70 +594,96 @@ struct SessionsView: View {
         }
     }
 
-    private var sessionControls: some View {
-        HStack {
-            Menu {
-                Button("All projects") { projectID = nil; collapsed.removeAll() }
-                ForEach(session.targets) { target in
-                    Button {
-                        projectID = target.id
-                        collapsed.removeAll()
-                    } label: {
-                        Text(target.displayName(in: session.targets))
-                        if target.id == projectID { Image(systemName: "checkmark") }
-                    }
+    private var projectFilter: some View {
+        Menu {
+            Button("All projects") { projectID = nil; collapsed.removeAll() }
+            ForEach(session.targets) { target in
+                Button {
+                    projectID = target.id
+                    collapsed.removeAll()
+                } label: {
+                    Text(target.displayName(in: session.targets))
+                    if target.id == projectID { Image(systemName: "checkmark") }
                 }
-            } label: {
-                Label(scopedProject?.displayName(in: session.targets) ?? "All projects",
-                      systemImage: "folder").lineLimit(1).frame(minHeight: 44)
-            }.accessibilityIdentifier("session-project-filter")
-            Spacer()
-            Menu {
-                Picker("Sort sessions", selection: $order) {
-                    ForEach(Order.allCases, id: \.self) { choice in Text(choice.rawValue).tag(choice) }
-                }
-            } label: {
-                Label(order.rawValue, systemImage: "arrow.up.arrow.down").frame(minHeight: 44)
-            }.accessibilityIdentifier("session-order")
-        }.font(.subheadline).padding(.horizontal, 16)
+            }
+        } label: {
+            Image(systemName: scopedProject == nil ? "folder" : "folder.fill")
+                .frame(width: 44, height: 44).contentShape(Rectangle())
+        }.accessibilityLabel("Filter by project").accessibilityIdentifier("session-project-filter")
     }
 
     private var filterBar: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 4) {
-                ForEach(["All", "Needs attention", "Running", "Pinned", "Updated", "Archived"], id: \.self) { label in
-                    Button { filter = label; dismissZedLinkKeyboard() } label: {
-                        Text(label)
-                            .font(.subheadline.weight(filter == label ? .semibold : .regular))
-                            .foregroundStyle(filter == label ? ZLTheme.ink : ZLTheme.muted)
-                            .padding(.horizontal, 10).padding(.vertical, 6)
-                            .background(filter == label ? ZLTheme.surface : .clear, in: Capsule())
-                            .frame(minHeight: 44)
-                            .contentShape(Rectangle())
-                    }.buttonStyle(.plain)
-                        .accessibilityAddTraits(filter == label ? .isSelected : [])
-                        .accessibilityIdentifier("session-filter-" + label)
+        let primary = SessionFilter.primary.contains(filter)
+        return HStack(spacing: 4) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 4) {
+                    if !primary {
+                        ZLChoice(title: filter.rawValue, selected: true)
+                            .accessibilityAddTraits(.isSelected)
+                    }
+                    ForEach(SessionFilter.primary, id: \.self) { choice in
+                        Button { filter = choice; dismissZedLinkKeyboard() } label: {
+                            ZLChoice(title: choice.rawValue, selected: filter == choice)
+                        }.buttonStyle(.plain)
+                            .accessibilityAddTraits(filter == choice ? .isSelected : [])
+                            .accessibilityIdentifier("session-filter-" + choice.rawValue)
+                    }
                 }
-            }.padding(.horizontal, 16)
-        }
+            }
+            .id(primary ? "primary" : filter.rawValue)
+            Menu {
+                ForEach([SessionFilter.attention, .pinned, .updated, .saved, .archived, .removed], id: \.self) { choice in
+                    Button {
+                        filter = choice
+                        dismissZedLinkKeyboard()
+                    } label: {
+                        Text(choice == .archived ? "Archived on this device" : choice.rawValue)
+                        if filter == choice { Image(systemName: "checkmark") }
+                    }
+                }
+                Divider()
+                Picker("Sort sessions", selection: $order) {
+                    ForEach(Order.allCases, id: \.self) { choice in Text(choice.rawValue).tag(choice) }
+                }.accessibilityIdentifier("session-order")
+                Toggle("Compact rows", isOn: $compact)
+            } label: {
+                Image(systemName: "slider.horizontal.3")
+                    .foregroundStyle(primary ? ZLTheme.muted : ZLTheme.focus)
+                    .frame(width: 44, height: 44).contentShape(Rectangle())
+            }
+            .accessibilityLabel("More filters and sorting")
+            .accessibilityValue(filter.rawValue)
+            .accessibilityIdentifier("session-filter-more")
+        }.padding(.horizontal, 12)
     }
 
     private var emptyState: some View {
-        let hasSessions = !allSessions.isEmpty
+        let hasSessions = allSessions.contains { $0.live } || filter == .saved || filter == .archived
         return VStack(alignment: .leading, spacing: 8) {
             if hasSessions {
-                Text("No matching sessions").font(.headline)
-                if order == .recent { Text("Open a session to see it here while it is shared or saved.").font(.footnote) }
-                Button("Show all sessions") {
+                if filter == .saved && search.isEmpty && projectID == nil {
+                    Text("No offline copies in this workspace").font(.headline)
+                } else if filter == .archived && search.isEmpty && projectID == nil {
+                    Text("No archived sessions available").font(.headline)
+                } else if filter == .current && search.isEmpty && projectID == nil {
+                    Text("No current sessions").font(.headline)
+                    Text("Select a shared thread in Zed or open Shared to continue another conversation.").font(.footnote)
+                } else {
+                    Text("No matching sessions").font(.headline)
+                }
+                Button("Show shared sessions") {
                     order = .latest
                     projectID = nil
                     collapsed.removeAll()
                     search = ""
-                    filter = "All"
+                    searching = false
+                    filter = .shared
                     dismissZedLinkKeyboard()
                 }.buttonStyle(.bordered)
             } else if session.profile == nil {
-                Text("Choose a connection").font(.headline)
+                ZLGlyph(symbol: "desktopcomputer", size: 48)
+                Text("Choose a connection").font(.title2.bold())
+                Text("Pair this iPhone with your desktop to see shared conversations.").foregroundStyle(ZLTheme.muted)
                 Button("Open Connections") { session.showConnections = true }
                     .buttonStyle(ZLPrimaryButtonStyle())
             } else if session.state != .live {
@@ -500,68 +691,193 @@ struct SessionsView: View {
                 Button("Reconnect") { Task { await session.refresh() } }
                     .buttonStyle(.bordered).disabled(session.state == .connecting || session.state == .reconnecting)
             } else {
-                Text("No exposed sessions").font(.headline)
+                ZLGlyph(symbol: "bubble.left.and.bubble.right", size: 48)
+                Text("No shared sessions").font(.title3.bold())
                 Text(canCreateSession
-                     ? "Use + to start a session, or run /remote-control in an existing desktop conversation."
+                     ? "Tap the compose icon to start a session, or run /remote-control in an existing Zed conversation."
                      : "Run /remote-control in an existing desktop conversation.")
                     .font(.subheadline).foregroundStyle(ZLTheme.muted)
             }
         }.padding(20)
     }
 
-    private var connectionHeader: some View {
+    private struct ProjectKey: Equatable {
+        let gateway: String
+        let id: String
+    }
+
+    private func switchProject(_ id: String) {
+        Task {
+            await session.selectTarget(id)
+            guard session.state == .live, session.targetID == id else { return }
+            if projectID != nil { projectID = id }
+            collapsed.removeAll()
+        }
+    }
+
+    private var activeProject: ProjectKey? {
+        guard session.state == .live, !session.demoPreview, let gateway = session.profile?.gatewayID,
+              let target = session.targetID else { return nil }
+        return ProjectKey(gateway: gateway, id: target)
+    }
+
+    @ViewBuilder private var connectionHeader: some View {
+        let gateway = session.profile?.gatewayID ?? ""
+        let projects = library.ranked(session.targets, gateway: gateway)
+        let favorites = library.favoriteProjects[gateway] ?? []
+        let recent = library.recentProjects[gateway] ?? []
+        let shortcuts = projects.filter { $0.available && !$0.stale && $0.id != session.targetID &&
+            (favorites.contains($0.id) || recent.contains($0.id)) }
         HStack(spacing: 8) {
             Menu {
                 if let profile = session.profile {
                     Text(profile.name); Text(profile.endpoint)
-                    ForEach(session.targets) { target in
+                    ForEach(projects) { target in
                         let status = target.stale ? "Last known" : !target.available ? "Offline"
                             : target.id != session.targetID && target.sessions == nil ? "Session list unavailable" : "Live"
                         Button {
-                            Task { await session.selectTarget(target.id) }
+                            switchProject(target.id)
                         } label: {
-                            Text(target.displayName(in: session.targets) + " · " + status)
+                            Text((favorites.contains(target.id) ? "★ " : "") + target.displayName(in: session.targets) + " · " + status)
                             if target.id == session.targetID { Image(systemName: "checkmark") }
                         }.disabled(!target.available || target.stale || session.demoPreview || session.state == .connecting)
                     }
                 }
+                if let id = session.targetID, !session.demoPreview {
+                    Button(favorites.contains(id) ? "Remove favorite" : "Favorite workspace",
+                           systemImage: favorites.contains(id) ? "star.slash" : "star") {
+                        library.toggleFavorite(id, gateway: gateway)
+                    }
+                }
                 Button("Workspace overview", systemImage: "square.grid.2x2") { showWorkspaces = true }
-                Toggle("Compact rows", isOn: $compact)
-                Button("Refresh sessions", systemImage: "arrow.clockwise") { Task { await session.refresh() } }
-                    .disabled(session.profile == nil)
-                    .accessibilityIdentifier("reconnect")
-                Button("Manage connections") { session.showConnections = true }
+                if !session.demoPreview { Button("Manage connections") { session.showConnections = true } }
             } label: {
-                HStack(spacing: 5) {
-                    Text(session.profile?.name ?? "Choose a connection").lineLimit(1)
-                    Image(systemName: "chevron.right").font(.caption2)
-                    Text(currentTarget?.displayName(in: session.targets) ?? "Workspace").lineLimit(1)
-                    Image(systemName: "chevron.down").font(.caption2)
-                }.font(.caption).frame(minHeight: 44).foregroundStyle(ZLTheme.ink)
+                HStack(spacing: 10) {
+                    ZLGlyph(symbol: "desktopcomputer")
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 5) {
+                            Text(currentTarget?.displayName(in: session.targets) ?? "Workspace")
+                                .font(.subheadline.weight(.semibold)).lineLimit(1)
+                            Image(systemName: "chevron.down").font(.caption2)
+                        }
+                        Text(session.desktopDescription ?? session.profile?.name ?? "Choose a connection")
+                            .font(.caption).foregroundStyle(ZLTheme.muted).lineLimit(1)
+                    }
+                }.frame(minHeight: 44).foregroundStyle(ZLTheme.ink)
             }.accessibilityIdentifier("zed-target-picker")
             Spacer(minLength: 0)
-            if session.targets.count > 1 {
-                Button {
-                    showWorkspaces = true
-                } label: {
-                    Text("\(session.targets.filter { $0.hasLiveIdentity }.count)/\(session.targets.count) online")
-                        .font(.caption.monospacedDigit()).frame(minHeight: 44)
-                }.accessibilityHint("View project status")
-            }
             if !session.demoPreview { ConnectionStatusView(state: session.state) }
-        }.buttonStyle(.borderless).padding(.horizontal, 16).background(ZLTheme.surface)
+            if session.targets.count > 1 { projectFilter }
+        }.buttonStyle(.borderless).padding(.horizontal, 12).padding(.vertical, 6)
+            .background(ZLTheme.surface, in: RoundedRectangle(cornerRadius: 16))
+            .padding(.horizontal, 12)
+        if !shortcuts.isEmpty && !session.demoPreview && verticalSize != .compact {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(shortcuts) { target in
+                        let favorite = favorites.contains(target.id)
+                        Button {
+                            switchProject(target.id)
+                        } label: {
+                            Label(target.displayName(in: session.targets), systemImage: favorite ? "star.fill" : "clock")
+                                .font(.subheadline.weight(.medium)).padding(.horizontal, 12).padding(.vertical, 6)
+                                .background(ZLTheme.focus.opacity(0.10), in: Capsule()).frame(minHeight: 44)
+                        }.accessibilityHint(favorite ? "Switch to favorite workspace" : "Switch to recent workspace")
+                    }
+                }.padding(.horizontal, 16)
+            }.disabled(session.state == .connecting)
+        }
+        if let scopedProject {
+            Button { projectID = nil } label: {
+                Label(scopedProject.displayName(in: session.targets), systemImage: "xmark.circle.fill")
+                    .font(.subheadline).frame(minHeight: 44)
+            }.padding(.horizontal).accessibilityHint("Clear project filter")
+        }
+    }
+}
+
+private struct SessionProjectPicker: View {
+    @EnvironmentObject private var library: SessionLibrary
+    private var gateway: String { session.profile?.gatewayID ?? "" }
+    @EnvironmentObject private var session: SessionManager
+    @State private var query = ""
+    let selected: String?
+    let choose: (String) -> Void
+
+    private var matches: [ZedTarget] {
+        let search = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        return library.ranked(session.targets, gateway: gateway).filter {
+            search.isEmpty || $0.label.localizedCaseInsensitiveContains(search) || $0.id.localizedCaseInsensitiveContains(search)
+        }
+    }
+
+    var body: some View {
+        List {
+            if matches.isEmpty { ContentUnavailableView.search(text: query) }
+            ForEach(matches) { project in
+                let available = project.available && !project.stale
+                let rows = project.id == session.targetID ? session.threads : project.sessions
+                let favorite = library.favoriteProjects[gateway]?.contains(project.id) == true
+                let recent = library.recentProjects[gateway]?.contains(project.id) == true
+                HStack {
+                    Button { choose(project.id) } label: {
+                        HStack(spacing: 12) {
+                            ZLGlyph(symbol: !available ? "wifi.slash" : recent ? "clock" : "folder",
+                                    tint: available ? ZLTheme.focus : ZLTheme.muted)
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(project.displayName(in: session.targets)).font(.headline).foregroundStyle(ZLTheme.ink)
+                                if available, let rows {
+                                    let running = rows.filter { SessionActivity($0).running }.count
+                                    Text((recent && project.id != selected ? "Recent · " : "") + "\(rows.count) shared · \(running) running")
+                                } else {
+                                    Text(available ? "Available" : project.stale ? "Last known" : "Offline")
+                                }
+                            }.font(.caption).foregroundStyle(ZLTheme.muted)
+                            Spacer()
+                            if selected == project.id { Image(systemName: "checkmark") }
+                        }.frame(minHeight: 50).contentShape(Rectangle())
+                    }
+                    .disabled(!available)
+                    .accessibilityAddTraits(selected == project.id ? .isSelected : [])
+                    .accessibilityIdentifier("choose-project-" + project.id)
+                    if !session.demoPreview {
+                        Button { library.toggleFavorite(project.id, gateway: gateway) } label: {
+                            Image(systemName: favorite ? "star.fill" : "star")
+                                .foregroundStyle(favorite ? ZLTheme.warning : ZLTheme.muted)
+                                .frame(width: 44, height: 44)
+                        }.accessibilityLabel((favorite ? "Remove favorite " : "Favorite ") + project.label)
+                    }
+                }.buttonStyle(.borderless)
+            }
+        }
+        .zlGroupedList()
+        .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "Search projects")
+        .navigationTitle("Choose project").navigationBarTitleDisplayMode(.inline)
     }
 }
 
 private struct NewSessionView: View {
+    let onCreated: (String) -> Void
     @Environment(\.dismiss) private var dismiss
     @EnvironmentObject private var session: SessionManager
     @State private var title = ""
     @State private var agentID = "zed-agent"
     @State private var switching = false
     @State private var destination: String?
+    @State private var choosingProject = false
+    @State private var detent = PresentationDetent.medium
+
+    private var project: ZedTarget? {
+        session.targets.first { $0.id == (session.demoPreview ? destination : session.targetID) }
+    }
+    private var titleTooLong: Bool {
+        title.trimmingCharacters(in: .whitespacesAndNewlines).utf8.count > 128
+    }
+
     private var ready: Bool {
-        !switching && destination == session.targetID && session.state == .live && session.createAgents.contains { $0.id == agentID }
+        !titleTooLong && !switching && destination == session.targetID && session.state == .live &&
+            !session.demoPreview && !session.readOnly && !session.creatingThread &&
+            session.capabilities.contains("thread.create") && session.createAgents.contains { $0.id == agentID }
     }
 
     private func choose(_ id: String) async {
@@ -569,53 +885,104 @@ private struct NewSessionView: View {
         switching = true
         defer { switching = false }
         destination = id
-        if id != session.targetID { await session.selectTarget(id) }
-        guard session.targetID == id, session.state == .live else { return }
+        if id != session.targetID && !session.demoPreview { await session.selectTarget(id) }
+        guard session.demoPreview || (session.targetID == id && session.state == .live) else {
+            destination = session.targetID
+            return
+        }
         await session.loadCreateOptions()
-        agentID = session.createAgents.first?.id ?? "zed-agent"
+        if !session.createAgents.contains(where: { $0.id == agentID }) {
+            agentID = session.createAgents.first?.id ?? "zed-agent"
+        }
     }
 
     var body: some View {
         NavigationStack {
-            Form {
-                Section("Session") {
-                    if let project = session.targets.first(where: { $0.id == session.targetID }) {
-                        Menu {
-                            ForEach(session.targets) { workspace in
-                                Button(workspace.displayName(in: session.targets)) { Task { await choose(workspace.id) } }
-                                    .disabled(!workspace.available || workspace.stale || session.demoPreview)
+            List {
+                Section {
+                    Button {
+                        dismissZedLinkKeyboard()
+                        detent = .large
+                        choosingProject = true
+                    } label: {
+                        HStack(spacing: 12) {
+                            ZLGlyph(symbol: "folder")
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(project?.displayName(in: session.targets) ?? "Choose project")
+                                    .font(.headline).foregroundStyle(ZLTheme.ink)
+                                Text(session.profile?.name ?? "Workspace").font(.caption).foregroundStyle(ZLTheme.muted)
                             }
-                        } label: {
-                            LabeledContent("Workspace", value: project.displayName(in: session.targets))
-                        }.accessibilityIdentifier("new-session-workspace")
-                        .disabled(switching || session.creatingThread)
+                            Spacer()
+                            if session.targets.count > 1 {
+                                Text("Switch").font(.subheadline.weight(.medium))
+                                Image(systemName: "chevron.right").font(.caption)
+                            }
+                        }.frame(minHeight: 48).contentShape(Rectangle())
                     }
-                    if switching { ProgressView("Loading agents…") }
+                    .accessibilityLabel(project?.displayName(in: session.targets) ?? "Choose project")
+                    .accessibilityHint(session.targets.count > 1 ? "Switch project for the new session" : "Only one project available")
+                    .accessibilityIdentifier("new-session-workspace")
+                    .disabled(switching || session.creatingThread || session.targets.count < 2)
+                    TextField("Optional title", text: $title)
+                        .disabled(session.creatingThread).accessibilityIdentifier("new-session-title")
+                } footer: {
+                    if titleTooLong {
+                        Text("Shorten the title to 128 UTF-8 bytes or less.").foregroundStyle(ZLTheme.warning)
+                    } else {
+                        Text(session.demoPreview ? "Demo preview · Creation disabled" : "Starts a conversation in the selected Zed workspace.")
+                    }
+                }
+                Section("Agent") {
+                    if switching {
+                        ProgressView("Loading agents…")
+                    } else if session.createAgents.isEmpty, let id = session.targetID {
+                        Button("Retry loading agents") { Task { await choose(id) } }
+                    } else {
+                        ForEach(session.createAgents) { agent in
+                            Button { agentID = agent.id } label: {
+                                HStack(spacing: 12) {
+                                    ZLGlyph(symbol: agent.kind == "external_acp" ? "link" : "sparkles")
+                                    Text(agent.name).foregroundStyle(ZLTheme.ink)
+                                    Spacer()
+                                    if agentID == agent.id { Image(systemName: "checkmark").font(.body.bold()) }
+                                }.contentShape(Rectangle()).frame(minHeight: 44)
+                            }
+                            .accessibilityAddTraits(agentID == agent.id ? .isSelected : [])
+                            .disabled(session.creatingThread)
+                        }
+                    }
                     if !session.issue.isEmpty {
                         Text(session.issue).font(.footnote).foregroundStyle(ZLTheme.warning)
                     }
-                    TextField("Optional title", text: $title)
-                    Picker("Agent", selection: $agentID) {
-                        ForEach(session.createAgents) { agent in
-                            Text("\(agent.name)\(agent.kind == "external_acp" ? " · ACP" : "")").tag(agent.id)
-                        }
-                    }
+                }
+            }.zlGroupedList().scrollDismissesKeyboard(.interactively)
+            .navigationTitle("New Session").navigationBarTitleDisplayMode(.inline)
+            .navigationDestination(isPresented: $choosingProject) {
+                SessionProjectPicker(selected: destination) { id in
+                    choosingProject = false
+                    Task { await choose(id) }
                 }
             }
-            .navigationTitle("New Session").navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() }.disabled(session.creatingThread || switching) }
                 ToolbarItem(placement: .confirmationAction) {
                     Button(session.creatingThread ? "Creating…" : "Create") {
-                        Task { if await session.createThread(title: title, agentID: agentID) { dismiss() } }
-                    }.disabled(!ready || session.demoPreview || session.readOnly || session.state != .live ||
-                               !session.capabilities.contains("thread.create") || session.creatingThread || session.createAgents.isEmpty)
+                        Task {
+                            if await session.createThread(title: title, agentID: agentID), let id = session.selectedThreadID {
+                                dismiss()
+                                onCreated(id)
+                            }
+                        }
+                    }.disabled(!ready)
                 }
             }
             .task {
-                if let id = session.targetID { await choose(id) }
+                if destination == nil, let id = session.targetID { await choose(id) }
             }
         }
+        .presentationDetents([.medium, .large], selection: $detent)
+        .presentationDragIndicator(.visible)
+        .interactiveDismissDisabled(session.creatingThread || switching)
     }
 }
 
@@ -625,6 +992,7 @@ private struct SessionRow: View {
     let live: Bool
     let updated: Bool
     let compact: Bool
+    let draftFiles: Bool
     let openedAt: Date?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private var activity: SessionActivity { SessionActivity(thread) }
@@ -633,31 +1001,38 @@ private struct SessionRow: View {
         let label = activity.running && thread.activity.isWorking ? thread.activity.label : activity.rawValue
         let count = activity == .approval ? thread.approvalCount : activity == .input ? thread.inputCount : nil
         let status = count.map { $0 > 0 ? "\(label) (\($0))" : label } ?? label
+        if live && thread.desktopSelected && activity == .ready { return "Selected in Zed" }
         if thread.status == "Saved copy" { return "Saved conversation" }
         return live ? status : "Last known: \(status)"
     }
 
     var body: some View {
-        HStack(spacing: 10) {
-            Image(systemName: activity.attention ? "exclamationmark.circle" : thread.activity.isCompacting ? "arrow.triangle.2.circlepath" : activity.running ? "waveform" : "bubble.left")
-                .symbolEffect(.variableColor, isActive: live && activity.running && !reduceMotion)
-                .foregroundStyle(tint).frame(width: 20)
-                .accessibilityHidden(true)
+        HStack(alignment: .top, spacing: 12) {
+            ZLGlyph(symbol: !live ? "clock" : activity.attention ? "hand.raised" :
+                        activity.running ? "waveform" : thread.desktopSelected ? "desktopcomputer" : "bubble.left",
+                    tint: live ? tint : ZLTheme.muted, size: compact ? 28 : 34)
+                .symbolEffect(.pulse, isActive: live && activity.running && !reduceMotion)
             VStack(alignment: .leading, spacing: 3) {
-                Text(thread.title).font(.body.weight(.medium)).foregroundStyle(ZLTheme.ink).lineLimit(compact ? 1 : 2)
+                Text(thread.title).font(.body.weight(.semibold)).foregroundStyle(ZLTheme.ink).lineLimit(compact ? 1 : 2)
                 Text(workspace + " · " + thread.agentName)
                     .font(.caption).foregroundStyle(ZLTheme.muted)
-                if !compact || openedAt != nil || activity.running || activity.attention || updated || !live { statusLine }
+                if !compact || draftFiles || openedAt != nil || thread.desktopSelected || activity.running || activity.attention || updated || !live { statusLine }
             }.frame(maxWidth: .infinity, alignment: .leading)
-            Image(systemName: "chevron.right").font(.caption).foregroundStyle(ZLTheme.muted)
-                .accessibilityHidden(true)
-        }.padding(.leading, 16).padding(.vertical, compact ? 4 : 9).frame(minHeight: 44).contentShape(Rectangle())
+        }.padding(.leading, 16).padding(.vertical, compact ? 7 : 14).frame(minHeight: 44).contentShape(Rectangle())
+            .overlay(alignment: .leading) {
+                if live && (activity.running || activity.attention || thread.desktopSelected) {
+                    Capsule().fill(activity.attention ? ZLTheme.warning : ZLTheme.focus)
+                        .frame(width: 3).padding(.vertical, 10)
+                }
+            }
     }
 
     private var statusLine: some View {
         let status = Text(activityLabel).foregroundColor(tint)
         let detail: Text
-        if let openedAt {
+        if draftFiles {
+            detail = Text("Draft with attachments").foregroundColor(ZLTheme.focus)
+        } else if let openedAt {
             detail = Text("Opened \(openedAt, style: .relative) ago").foregroundColor(ZLTheme.muted)
         } else if updated {
             detail = Text("New activity").foregroundColor(ZLTheme.focus)
@@ -674,6 +1049,7 @@ private struct SessionRow: View {
 }
 
 @MainActor struct ConversationView: View {
+    @Environment(\.verticalSizeClass) private var heightClass
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.dismiss) private var dismiss
     @EnvironmentObject private var session: SessionManager
@@ -681,7 +1057,7 @@ private struct SessionRow: View {
     @ObservedObject private var composerLibrary = ComposerLibrary.shared
     let threadID: String
     let changeSession: (Int) -> Void
-    @State private var showingClearConfirmation = false
+    @State private var showingQueue = false
     @State private var showingCommands = false
     @State private var focusComposerAfterCommand = false
     @State private var pendingCommandReplacement: NativeCommand?
@@ -701,8 +1077,14 @@ private struct SessionRow: View {
     @State private var showingModelControls = false
     @State private var selectedElicitationID: String?
     @State private var showingConversationSearch = false
+    @State private var showingSessionActions = false
+    @State private var pendingAction: SessionAction?
+    @State private var actionIdentity: [String] = []
     @State private var showingImages = false
+    @ObservedObject private var lockScreen = LockScreenProgress.shared
     @State private var showingAgentErrorDetails = false
+    @State private var lastToolFailure: Int?
+    @State private var nextReview = 0
     @State private var searchJumpIndex: Int?
     @State private var unreadEntries = 0
     @State private var newActivityWhileReading = false
@@ -716,9 +1098,14 @@ private struct SessionRow: View {
     @State private var rewindPoint: NativeRewindPoint?
     @State private var composerPhoto: PhotosPickerItem?
     @State private var cachedVisibleCount = 24
-    @State private var imageToReview: UIImage?
-    @State private var editingAttachmentID: UUID?
-    @FocusState private var composerFocused: Bool
+    @State private var showingPhotoPicker = false
+    @State private var imageToReview: DraftPhoto?
+    @State private var mediaPreview: RemoteImage?
+    @State private var linkedFile: LinkedProjectFile?
+    @State private var linkProblem: String?
+    @State private var photoScope: [String] = []
+    @State private var loadingPhoto = false
+    @State private var composerFocused = false
 
     private var composerScope: ComposerScope? {
         guard let profile = session.profile, let targetID = session.targetID else { return nil }
@@ -739,6 +1126,10 @@ private struct SessionRow: View {
     private var transcriptLayout: some View {
         VStack(spacing: 0) {
             SessionIssueBanner()
+            if session.demoPreview {
+                Text("DEMO PREVIEW · Try attaching a photo. Sending is off.")
+                    .font(.caption).foregroundStyle(ZLTheme.warning).padding(8)
+            }
             if let snapshot = session.snapshot, snapshot.threadID == threadID {
                 if session.state != .live {
                     let message = session.lastSnapshotAt.map {
@@ -810,7 +1201,9 @@ private struct SessionRow: View {
     private var conversationLifecycle: some View {
         transcriptLayout
         .background(ZLTheme.background)
-        .safeAreaInset(edge: .bottom, spacing: 0) { composer }
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            if session.selectedThreadID == threadID { composer }
+        }
         .safeAreaInset(edge: .top, spacing: 0) { conversationHeader }
         .toolbar(.hidden, for: .navigationBar)
         .toolbar(.hidden, for: .tabBar)
@@ -835,6 +1228,16 @@ private struct SessionRow: View {
     private var conversationNavigation: some View {
         conversationLifecycle
         .sheet(isPresented: $showingImages) { ConversationImages() }
+        .alert("Lock Screen progress", isPresented: Binding(
+            get: { lockScreen.problem != nil }, set: { if !$0 { lockScreen.problem = nil } }
+        )) { Button("OK", role: .cancel) {} } message: { Text(lockScreen.problem ?? "") }
+        .alert("Desktop link unavailable", isPresented: Binding(
+            get: { linkProblem != nil }, set: { if !$0 { linkProblem = nil } }
+        )) { Button("OK", role: .cancel) {} } message: { Text(linkProblem ?? "") }
+        .sheet(item: $linkedFile) { file in
+            ProjectLinkPreview(file: file)
+        }
+        .fullScreenCover(item: $mediaPreview) { ImageViewer(source: $0) }
         .sheet(isPresented: $showingAgentHistory) { SubagentHistoryView() }
         .sheet(isPresented: $showingConversationSearch) {
             ConversationSearchSheet(threadID: threadID) { index in
@@ -849,8 +1252,27 @@ private struct SessionRow: View {
         }
     }
 
+    private func runSelectedAction() {
+        defer { pendingAction = nil }
+        guard actionIdentity == conversationIdentity, let pendingAction else { return }
+        switch pendingAction {
+        case .search: showingConversationSearch = true
+        case .commands: showingCommands = true
+        case .prompts: promptScope = composerScope
+        case .agent: showingModelControls = true
+        case .files: contextInitialTab = .files; showingContext = true
+        case .terminal: contextInitialTab = .terminal; showingContext = true
+        case .changes: contextInitialTab = .changes; showingContext = true
+        case .activity: contextInitialTab = .activity; showingContext = true
+        case .reminder: break
+        }
+    }
+
     private var composerSheets: some View {
         conversationNavigation
+        .sheet(isPresented: $showingSessionActions, onDismiss: runSelectedAction) {
+            SessionActions(threadID: threadID) { pendingAction = $0 }
+        }
         .sheet(isPresented: $showingCommands, onDismiss: {
             if pendingCommandReplacement != nil { showingCommandReplacement = true }
             else if focusComposerAfterCommand { composerFocused = true; focusComposerAfterCommand = false }
@@ -887,14 +1309,12 @@ private struct SessionRow: View {
             focusComposerAfterCommand = false
             focusComposerAfterInputSheet = false
         }
-        .sheet(isPresented: Binding(get: { imageToReview != nil }, set: { if !$0 { imageToReview = nil; editingAttachmentID = nil } })) {
-            if let imageToReview {
-                ImageAnnotationView(image: imageToReview, cancel: { self.imageToReview = nil; editingAttachmentID = nil }) { data in
-                    if let editingAttachmentID, let index = session.attachments.firstIndex(where: { $0.id == editingAttachmentID }) {
-                        session.attachments[index] = PromptAttachment(name: session.attachments[index].name, mimeType: "image/jpeg", data: data)
-                    } else { session.addImage(data) }
-                    self.imageToReview = nil; editingAttachmentID = nil
-                }
+        .photosPicker(isPresented: $showingPhotoPicker, selection: $composerPhoto, matching: .images)
+        .sheet(item: $imageToReview) { photo in
+            ImageAnnotationView(image: photo.image, cancel: { imageToReview = nil }) { data in
+                let error = session.attachImage(data, replacing: photo.replacing, scope: photo.scope)
+                if error == nil { imageToReview = nil }
+                return error
             }
         }
     }
@@ -924,24 +1344,99 @@ private struct SessionRow: View {
         } message: { Text(session.localCommandConfirmation?.confirmation ?? "Confirm this desktop action.") }
         .onChange(of: session.localExposureStopped) { _, stopped in if stopped { dismiss() } }
         .sheet(isPresented: $showingContext) { NativeContextSheet(initialTab: contextInitialTab) }
-        .task(id: composerPhoto) {
-            guard let composerPhoto else { return }
-            let scope = session.operationScope
+        .task(id: showingPhotoPicker ? nil : composerPhoto) {
+            guard !showingPhotoPicker, let item = composerPhoto else { return }
+            let scope = photoScope
+            loadingPhoto = true
+            defer {
+                if composerPhoto == item { composerPhoto = nil; loadingPhoto = false }
+            }
             do {
-                guard let raw = try await composerPhoto.loadTransferable(type: Data.self),
-                      let image = UIImage(data: raw), scope == session.operationScope else { return }
-                imageToReview = image
-            } catch { if scope == session.operationScope { session.reportIssue("Image unavailable: " + error.localizedDescription) } }
-            self.composerPhoto = nil
+                guard let data = try await item.loadTransferable(type: Data.self) else {
+                    throw CocoaError(.fileReadCorruptFile)
+                }
+                let image = await Task.detached(priority: .userInitiated) { DraftPhoto.decode(data) }.value
+                try Task.checkCancellation()
+                guard scope == session.operationScope, session.selectedThreadID == threadID else {
+                    session.attachmentError = "Conversation changed. Choose the photo again."
+                    return
+                }
+                guard let image else { throw CocoaError(.fileReadCorruptFile) }
+                imageToReview = DraftPhoto(image: image, scope: scope)
+            } catch {
+                if !Task.isCancelled && scope == session.operationScope {
+                    session.attachmentError = "Couldn’t open this photo. Check that it’s downloaded or choose another image."
+                }
+            }
+        }
+    }
+
+    private var canPickPhoto: Bool {
+        session.state == .live && session.selectedThreadID == threadID && !session.readOnly &&
+            !loadingPhoto && !showingPhotoPicker && composerPhoto == nil
+    }
+
+    private func choosePhoto(paste: Bool = false) {
+        guard canPickPhoto else { return }
+        composerFocused = false
+        guard session.capabilities.contains("thread.attachments") else {
+            session.attachmentError = "Enable allow_attachments in ZedLink settings on your desktop."
+            return
+        }
+        guard session.supportsImages != false else {
+            session.attachmentError = "This model can’t read images. Choose a different model in Agent settings."
+            return
+        }
+        guard session.attachments.count + session.contextPaths.count < 8 else {
+            session.attachmentError = "Remove an attachment first. The limit is eight."
+            return
+        }
+        session.attachmentError = nil
+        photoScope = session.operationScope
+        #if DEBUG
+        if session.demoPreview, !paste, ProcessInfo.processInfo.arguments.contains("--zedlink-sample-photo") {
+            let bounds = CGRect(x: 0, y: 0, width: 320, height: 180)
+            let sample = UIGraphicsImageRenderer(bounds: bounds).image { context in
+                UIColor.systemIndigo.setFill()
+                context.fill(bounds)
+                UIColor.systemTeal.setFill()
+                context.cgContext.fillEllipse(in: bounds.insetBy(dx: 100, dy: 30))
+            }
+            imageToReview = DraftPhoto(image: sample, scope: photoScope)
+            return
+        }
+        #endif
+        if paste {
+            let scope = photoScope
+            let board = UIPasteboard.general
+            let revision = board.changeCount
+            loadingPhoto = true
+            Task { @MainActor in
+                defer { loadingPhoto = false }
+                guard scope == session.operationScope else { return }
+                guard board.changeCount == revision else {
+                    session.attachmentError = "The clipboard changed. Paste the screenshot again."
+                    return
+                }
+                let image = await MessageTextView.pastedImage(from: board)
+                guard scope == session.operationScope, session.selectedThreadID == threadID,
+                      session.state == .live, !session.readOnly else { return }
+                guard let image else {
+                    session.attachmentError = "Copy the screenshot as an image and paste again, or choose it from Photos."
+                    return
+                }
+                imageToReview = DraftPhoto(image: image, scope: scope)
+            }
+        } else {
+            showingPhotoPicker = true
         }
     }
 
     private func withDialogs(_ screen: some View) -> some View {
         screen
-        .confirmationDialog("Clear uncertain delivery?", isPresented: $showingClearConfirmation) {
-            Button("Clear locally", role: .destructive) { session.clearPending() }
-        } message: {
-            Text("Inspect the desktop transcript first. Clearing this record does not cancel a native turn.")
+        .sheet(isPresented: $showingQueue) {
+            NativeQueueView(scope: session.operationScope)
+                .presentationDetents([.medium, .large])
         }
         .confirmationDialog("Replace your draft?", isPresented: $showingDelegateReplacement) {
             Button("Replace with delegated task draft", role: .destructive) {
@@ -1030,9 +1525,11 @@ private struct SessionRow: View {
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 8) {
                     backButton
-                    headerTitle.frame(minWidth: 180, maxWidth: .infinity, alignment: .leading)
-                    changesButton
-                    workspaceButton
+                    headerTitle.frame(minWidth: 132, maxWidth: .infinity, alignment: .leading)
+                    if !composerFocused {
+                        changesButton
+                        workspaceButton
+                    }
                     headerActions
                 }
                 VStack(alignment: .leading, spacing: 0) {
@@ -1052,15 +1549,15 @@ private struct SessionRow: View {
 
     private var backButton: some View {
         Button { composerFocused = false; dismiss() } label: {
-            Image(systemName: "arrow.left").frame(width: 44, height: 44)
+            Image(systemName: "chevron.left").font(.headline).frame(width: 44, height: 44)
         }.accessibilityLabel("Back to sessions").accessibilityIdentifier("back-to-sessions")
     }
 
     private var headerTitle: some View {
         VStack(alignment: .leading, spacing: 2) {
             Text(lastKnownTitle.isEmpty ? "Agent thread" : lastKnownTitle)
-                .font(.headline).lineLimit(2)
-            if let workspace = session.targets.first(where: { $0.id == session.targetID }) {
+                .font(.headline).lineLimit(composerFocused ? 1 : 2)
+            if !composerFocused, let workspace = session.targets.first(where: { $0.id == session.targetID }) {
                 Text(workspace.displayName(in: session.targets)).font(.caption).foregroundStyle(ZLTheme.muted).lineLimit(1)
             }
             if session.state != .live { ConnectionStatusView(state: session.state) }
@@ -1090,28 +1587,43 @@ private struct SessionRow: View {
 
     private var workspaceButton: some View {
         Button { composerFocused = false; contextInitialTab = .files; showingContext = true } label: {
-            Image(systemName: "square.grid.2x2").frame(width: 44, height: 44)
+            Image(systemName: "folder").frame(width: 44, height: 44)
         }.accessibilityLabel("Workspace").accessibilityIdentifier("open-workspace")
     }
 
     private var changesButton: some View {
         Button { composerFocused = false; contextInitialTab = .changes; showingContext = true } label: {
-            Image(systemName: "square.stack.3d.up").frame(width: 44, height: 44)
+            Image(systemName: "doc.text.magnifyingglass").frame(width: 44, height: 44)
         }.accessibilityLabel("Project changes").accessibilityIdentifier("open-changes")
     }
 
     private var headerActions: some View {
         Menu {
-            Text("Connection: \(session.state.label)")
+            Text(session.demoPreview ? "Demo preview · No connection" : "Connection: \(session.state.label)")
             if session.state == .live && !session.controlsIssue.isEmpty {
                 Text("Session controls: \(session.controlsIssue)")
                 Button("Retry session controls", systemImage: "arrow.clockwise") {
                     Task { await session.refreshSessionControls() }
                 }
             }
-            if session.state == .live && session.capabilities.contains("thread.image") {
+            if session.state == .live && (session.capabilities.contains("thread.image") || session.capabilities.contains("project.image")) {
                 Button("Conversation images", systemImage: "photo.on.rectangle") { showingImages = true }
             }
+            if lockScreen.following {
+                Button("Stop Lock Screen activity", systemImage: "stop.circle") { Task { await lockScreen.stop() } }
+                Text(lockScreen.status)
+            } else if session.state == .live && !session.demoPreview && session.snapshot?.currentTurnID != nil &&
+                        Bundle.main.object(forInfoDictionaryKey: "NSSupportsLiveActivities") as? Bool == true {
+                Button("Follow on Lock Screen", systemImage: "lock.rectangle.stack") {
+                    Task { await session.followOnLockScreen() }
+                }.disabled(lockScreen.starting)
+                if !lockScreen.status.isEmpty { Text(lockScreen.status) }
+            }
+            Button("Session actions", systemImage: "command") {
+                composerFocused = false
+                actionIdentity = conversationIdentity
+                showingSessionActions = true
+            }.keyboardShortcut("k", modifiers: .command)
             Button("Find in conversation", systemImage: "magnifyingglass") { showingConversationSearch = true }
             if !session.delivery.isEmpty { Menu("Recent delivery status") { Text(session.delivery) } }
             Button("Reconnect and refresh", systemImage: "arrow.clockwise") {
@@ -1148,7 +1660,20 @@ private struct SessionRow: View {
             matchingReviewIndex = snapshot.entryMeta.firstIndex { $0?.elicitationID == question.id }
         }
         let reviewIndex = live ? matchingReviewIndex.map { snapshot.entryStartIndex + $0 } : nil
-        let showReviewShortcut = live && !pendingReviewVisible && (reviewIndex != nil || !fallbackApprovals.isEmpty || !fallbackQuestions.isEmpty)
+        let failures = snapshot.entryMeta.indices.filter { snapshot.entryMeta[$0]?.toolFailed == true }
+            .map { snapshot.entryStartIndex + $0 }.reversed()
+        let reviews = snapshot.pendingApprovals.compactMap { approval -> Int? in
+            guard approval.subagentID == nil,
+                  let offset = snapshot.entryMeta.firstIndex(where: { $0?.callID == approval.id }) else { return nil }
+            return snapshot.entryStartIndex + offset
+        }
+        let questions = session.elicitations.compactMap { question -> Int? in
+            guard let offset = snapshot.entryMeta.firstIndex(where: { $0?.elicitationID == question.id }) else { return nil }
+            return snapshot.entryStartIndex + offset
+        }
+        let destinations = reviews + questions
+        let reviewCount = destinations.count + (fallbackApprovals.isEmpty ? 0 : 1) + (fallbackQuestions.isEmpty ? 0 : 1)
+        let showReviewShortcut = live && (!pendingReviewVisible || reviewCount > 1) && reviewCount > 0
         return ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 0) {
@@ -1220,23 +1745,46 @@ private struct SessionRow: View {
             .simultaneousGesture(DragGesture().onChanged { _ in userScrolling = true; followsConversation = false }.onEnded { _ in userScrolling = false })
             .scrollDismissesKeyboard(.interactively)
             .safeAreaInset(edge: .bottom, spacing: 0) {
-                Group {
-                    if showReviewShortcut {
-                        Button {
-                            followScrollTask?.cancel()
-                            followsConversation = false
-                            composerFocused = false
-                            if let reviewIndex { proxy.scrollTo(reviewIndex, anchor: .bottom) }
-                            else { proxy.scrollTo(fallbackApprovals.isEmpty ? "pending-input" : "pending-review", anchor: .center) }
-                        } label: {
-                            Label("Review pending action", systemImage: "hand.raised")
-                                .font(.caption).frame(maxWidth: .infinity, minHeight: 44)
-                        }.buttonStyle(.plain).background(ZLTheme.warning.opacity(0.1))
-                            .accessibilityIdentifier("review-pending-action")
-                            .transition(.opacity)
-                    }
+                if showReviewShortcut || !failures.isEmpty {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 14) {
+                            if showReviewShortcut {
+                                Button {
+                                    followScrollTask?.cancel()
+                                    followsConversation = false
+                                    composerFocused = false
+                                    let index = nextReview % max(reviewCount, 1)
+                                    nextReview = (index + 1) % max(reviewCount, 1)
+                                    if index < destinations.count { proxy.scrollTo(destinations[index], anchor: .bottom) }
+                                    else if index == destinations.count && !fallbackApprovals.isEmpty {
+                                        proxy.scrollTo("pending-review", anchor: .center)
+                                    } else if !fallbackQuestions.isEmpty {
+                                        proxy.scrollTo("pending-input", anchor: .center)
+                                    }
+                                } label: {
+                                    Label(snapshot.pendingApprovals.isEmpty ? "Review input" : "Approvals \(snapshot.pendingApprovals.count)",
+                                          systemImage: "hand.raised")
+                                }.foregroundStyle(ZLTheme.warning).accessibilityIdentifier("review-pending-action")
+                                    .accessibilityHint("Jump to the next outstanding approval or question")
+                            }
+                            if !failures.isEmpty {
+                                Button {
+                                    let indices = Array(failures)
+                                    let current = lastToolFailure.flatMap { indices.firstIndex(of: $0) } ?? -1
+                                    let destination = indices[(current + 1) % indices.count]
+                                    lastToolFailure = destination
+                                    followScrollTask?.cancel()
+                                    followsConversation = false
+                                    composerFocused = false
+                                    proxy.scrollTo(destination, anchor: .center)
+                                } label: {
+                                    Label("Errors \(failures.count)", systemImage: "exclamationmark.triangle")
+                                }.foregroundStyle(ZLTheme.danger).accessibilityIdentifier("jump-to-error")
+                            }
+                        }.font(.subheadline.weight(.medium)).buttonStyle(.borderless)
+                            .frame(minHeight: 44).padding(.horizontal, 16)
+                    }.background(ZLTheme.surface)
                 }
-                .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: showReviewShortcut)
                 if !followsConversation {
                     HStack {
                         Spacer()
@@ -1291,6 +1839,37 @@ private struct SessionRow: View {
         }
     }
 
+    private func openConversationLink(_ url: URL, live: Bool) -> OpenURLAction.Result {
+        if !LocalPage.accepts(url), let scheme = url.scheme?.lowercased(),
+           ["https", "http", "mailto", "tel"].contains(scheme) { return .systemAction }
+        guard live, session.state == .live, session.selectedThreadID == threadID else {
+            linkProblem = "Reconnect to this conversation to open a desktop link."
+            return .handled
+        }
+        composerFocused = false
+        if LocalPage.accepts(url) {
+            previewPage(url)
+        } else if let path = RemoteImage.relativeFile(url.relativeString) {
+            let image = RemoteImage.supports(path)
+            if !session.capabilities.contains(image ? "project.image" : "project.file") {
+                linkProblem = "Opening this file needs project context access in desktop Zed."
+            } else if image {
+                mediaPreview = RemoteImage(scope: session.operationScope, location: .file(path))
+            } else {
+                linkedFile = LinkedProjectFile(path: path, scope: session.operationScope)
+            }
+        } else {
+            linkProblem = "This link can’t open on iPhone. Ask for a path relative to the shared project or an HTTPS link."
+        }
+        return .handled
+    }
+
+    private func previewPage(_ url: URL) {
+        guard session.selectedThreadID == threadID, session.state == .live else { return }
+        composerFocused = false
+        mediaPreview = RemoteImage(scope: session.operationScope, location: .page(url))
+    }
+
     private func transcriptRow(_ snapshot: ThreadSnapshot, index: Int, live: Bool, reviewIndex: Int?) -> some View {
         let offset = index - snapshot.entryStartIndex
         let meta = snapshot.entryMeta.indices.contains(offset) ? snapshot.entryMeta[offset] : nil
@@ -1300,6 +1879,35 @@ private struct SessionRow: View {
                 NativeEntryView(markdown: snapshot.entries[offset], index: index,
                                 thinkingLive: live && snapshot.isBusy && !waitingForUser(snapshot) && session.liveActivity.phase != "paused_tool" && index == snapshot.totalEntries - 1)
                     .equatable()
+                    .environment(\.openURL, OpenURLAction { url in
+                        openConversationLink(url, live: live)
+                    })
+                if live && !session.readOnly {
+                    ForEach(LocalPage.links(in: snapshot.entries[offset]), id: \.self) { url in
+                        Button { previewPage(url) } label: {
+                            Label {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text("Preview desktop page").font(.subheadline.weight(.semibold))
+                                    Text(url.absoluteString).font(.caption.monospaced()).lineLimit(2).truncationMode(.middle)
+                                }
+                            } icon: { Image(systemName: "globe") }
+                            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                            .padding(10).background(ZLTheme.focus.opacity(0.09), in: RoundedRectangle(cornerRadius: 12))
+                        }.padding(.horizontal, 16).padding(.bottom, 10)
+                    }
+                }
+            }
+            if live {
+                let files = RemoteImage.linkedFiles(in: snapshot.entries[offset], scope: session.operationScope)
+                if !files.isEmpty {
+                    if session.capabilities.contains("project.image") {
+                        ImageGrid(images: files).padding(.horizontal, 16).padding(.bottom, 10)
+                    } else {
+                        Label("Enable project context in desktop Zed to open linked images.", systemImage: "photo")
+                            .font(.footnote).foregroundStyle(ZLTheme.muted)
+                            .padding(.horizontal, 16).padding(.bottom, 10)
+                    }
+                }
             }
             if live, session.capabilities.contains("thread.image"), let meta, !meta.imageIDs.isEmpty {
                 ImageGrid(images: RemoteImage.entries(meta.imageIDs, index: index, scope: session.operationScope))
@@ -1401,11 +2009,18 @@ private struct SessionRow: View {
                 }
             }
             if !session.queuedMessages.isEmpty {
-                HStack {
-                    Text("\(session.queuedMessages.count) queued message\(session.queuedMessages.count == 1 ? "" : "s")")
-                    Spacer()
-                    Button("Clear queue", role: .destructive) { Task { await session.clearQueue() } }
-                }.font(.footnote)
+                Button {
+                    composerFocused = false
+                    showingQueue = true
+                } label: {
+                    HStack {
+                        Label("\(session.queuedMessages.count) queued", systemImage: "list.bullet")
+                        Spacer()
+                        Text("Manage")
+                        Image(systemName: "chevron.right").font(.caption)
+                    }.font(.subheadline).frame(minHeight: 44).contentShape(Rectangle())
+                }
+                .accessibilityIdentifier("review-queue")
             }
         }
         .padding(.horizontal, 12).padding(.vertical, 4)
@@ -1413,9 +2028,64 @@ private struct SessionRow: View {
         .disabled(session.state != .live)
     }
 
+    @ViewBuilder private var attachmentTray: some View {
+        if loadingPhoto {
+            ProgressView("Preparing photo…").font(.footnote).padding(.horizontal, 10)
+        }
+        if !session.attachments.isEmpty || !session.contextPaths.isEmpty {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(session.attachments) { image in
+                        DraftThumbnail(attachment: image) { preview in
+                            composerFocused = false
+                            imageToReview = DraftPhoto(image: preview, scope: session.operationScope, replacing: image.id)
+                        } remove: {
+                            session.attachments.removeAll { $0.id == image.id }
+                            session.attachmentError = nil
+                        }
+                    }
+                    ForEach(Array(session.contextPaths).sorted(), id: \.self) { path in
+                        Button {
+                            session.contextPaths.remove(path)
+                            session.attachmentError = nil
+                        } label: { Label(path, systemImage: "xmark.circle").frame(minHeight: 44) }
+                    }
+                }.font(.caption).padding(.horizontal, 6)
+            }.accessibilityIdentifier("prompt-attachments")
+        }
+        if let error = session.attachmentError {
+            HStack {
+                Label(error, systemImage: "exclamationmark.circle").foregroundStyle(ZLTheme.warning)
+                Spacer(minLength: 0)
+                Button { session.attachmentError = nil } label: {
+                    Image(systemName: "xmark").frame(width: 44, height: 44)
+                }.accessibilityLabel("Dismiss attachment error")
+            }.font(.footnote).padding(.leading, 8).accessibilityIdentifier("attachment-error")
+        } else if session.needsCaption && session.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            Text(session.contextPaths.isEmpty
+                 ? "This version of Zed needs a caption with the photo."
+                 : "Add a message to send project files.")
+                .font(.footnote).foregroundStyle(ZLTheme.muted).padding(.horizontal, 10)
+        }
+    }
+
+    private var readyToSend: Bool {
+        guard !loadingPhoto, composerPhoto == nil, session.selectedThreadID == threadID, session.canSend else { return false }
+        return !session.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
+            (!session.needsCaption && !session.attachments.isEmpty)
+    }
+
     private var composer: some View {
         VStack(alignment: .leading, spacing: 8) {
-            if session.state == .live, session.selectedThreadID == threadID,
+            let remaining = PendingSend.maximumPromptBytes - session.draftBytes
+            if remaining < 300 {
+                Text(remaining < 0 ? "Shorten your message by \(-remaining) UTF-8 bytes." : "\(remaining) UTF-8 bytes remaining")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(remaining < 0 ? ZLTheme.warning : ZLTheme.muted)
+                    .padding(.horizontal, 12)
+                    .accessibilityIdentifier("message-length")
+            }
+            if !composerFocused, session.state == .live, session.selectedThreadID == threadID,
                let settings = session.threadSettings {
                 let agent = session.threads.first { $0.id == threadID }?.agentName ?? "Zed Agent"
                 Button {
@@ -1426,26 +2096,12 @@ private struct SessionRow: View {
                 }.buttonStyle(.plain).padding(.horizontal, 12)
                     .accessibilityIdentifier("composer-model-settings")
             }
-            if !session.attachments.isEmpty || !session.contextPaths.isEmpty {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack {
-                        ForEach(session.attachments) { image in
-                            Menu {
-                                Button("Annotate") { editingAttachmentID = image.id; imageToReview = UIImage(data: image.data) }
-                                Button("Remove", role: .destructive) { session.attachments.removeAll { $0.id == image.id } }
-                            } label: { Label(image.name, systemImage: "photo") }
-                        }
-                        ForEach(Array(session.contextPaths).sorted(), id: \.self) { path in
-                            Button { session.contextPaths.remove(path) } label: { Label(path, systemImage: "xmark.circle") }
-                        }
-                    }.font(.caption).padding(4)
-                }.accessibilityIdentifier("prompt-attachments")
-            }
-            if !session.delivery.isEmpty && (session.pending != nil || session.state != .live) {
+            attachmentTray
+            if session.pending != nil {
+                DeliveryReview()
+            } else if !session.delivery.isEmpty && session.state != .live {
                 Text(session.delivery).font(.caption).foregroundStyle(ZLTheme.muted)
-                    .lineLimit(2).accessibilityIdentifier("delivery-status")
             }
-            if session.pending != nil { uncertainDelivery }
             if session.draft.hasPrefix("/"), session.draft != dismissedSlashDraft, !session.draft.contains(where: { $0.isWhitespace }) {
                 NativeSlashSuggestions(commands: session.commands, query: String(session.draft.dropFirst())) { command in
                     session.insertCommand(command); dismissedSlashDraft = session.draft
@@ -1453,17 +2109,16 @@ private struct SessionRow: View {
                 }.task { await session.refreshCommands() }
             }
             VStack(alignment: .leading, spacing: 0) {
-                composerTextField.frame(maxWidth: .infinity, alignment: .leading)
-                HStack(spacing: 8) {
+                composerTextField
+                if composerFocused { Hairline().padding(.horizontal, 8) }
+                HStack(spacing: 2) {
                     Menu {
                         Section("Add to message") {
+                            Button("Photo library", systemImage: "photo") { choosePhoto() }.disabled(!canPickPhoto)
                             Button("Paste image from phone", systemImage: "doc.on.clipboard") {
-                                guard let image = UIPasteboard.general.image else {
-                                    session.reportIssue("Clipboard does not contain a supported image."); return
-                                }
-                                imageToReview = image
-                            }
-                            .disabled(!session.capabilities.contains("thread.attachments") || session.supportsImages == false)
+                                choosePhoto(paste: true)
+                            }.disabled(!canPickPhoto)
+                            .accessibilityIdentifier("paste-phone-image")
                             Button("Paste text from phone", systemImage: "text.alignleft") {
                                 _ = appendToDraft(UIPasteboard.general.string ?? "")
                             }
@@ -1476,6 +2131,12 @@ private struct SessionRow: View {
                             }
                         }
                         Section("Draft tools") {
+                            if composerFocused, session.threadSettings != nil {
+                                Button("Agent settings", systemImage: "slider.horizontal.3") {
+                                    composerFocused = false
+                                    showingModelControls = true
+                                }
+                            }
                             Button("Slash commands", systemImage: "terminal") {
                                 composerFocused = false; showingCommands = true
                             }
@@ -1499,61 +2160,95 @@ private struct SessionRow: View {
                     }
                     .accessibilityLabel("Add to message or choose a slash command")
                     .accessibilityIdentifier("composer-add")
-                    if session.state == .live && session.selectedThreadID == threadID && !session.readOnly
-                        && session.capabilities.contains("thread.attachments") && session.supportsImages != false {
-                        PhotosPicker(selection: $composerPhoto, matching: .images) {
-                            Image(systemName: "paperclip").frame(width: 44, height: 44).contentShape(Rectangle())
+                    if !session.readOnly {
+                        Button { choosePhoto() } label: {
+                            Image(systemName: "photo").frame(width: 44, height: 44).contentShape(Rectangle())
                         }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("Add image")
-                        .accessibilityIdentifier("composer-add-image")
+                        .buttonStyle(.plain).disabled(!canPickPhoto)
+                        .accessibilityLabel("Add image").accessibilityIdentifier("composer-add-image")
                     }
                     VoiceDraftButton(text: $session.draft, scope: "\(session.profile?.id.uuidString ?? "").\(session.targetID ?? "").\(session.instanceID ?? "").\(session.epoch ?? "").\(session.selectedThreadID ?? "")")
                     Spacer(minLength: 0)
-                    sendOrStopButton
+                    composerActions
                 }.padding(.horizontal, 4)
             }
-            .padding(4)
-            .background(ZLTheme.surface)
-            .clipShape(RoundedRectangle(cornerRadius: 20))
-            .overlay(RoundedRectangle(cornerRadius: 20).stroke(ZLTheme.line, lineWidth: 1))
+            .padding(5)
+            .background(ZLTheme.surface, in: RoundedRectangle(cornerRadius: 15))
+            .overlay(RoundedRectangle(cornerRadius: 15).stroke(composerFocused ? ZLTheme.focus : ZLTheme.line, lineWidth: 1)
+                .allowsHitTesting(false))
         }
         .padding(.horizontal, 10).padding(.top, 6).padding(.bottom, 6)
         .background(ZLTheme.background)
         .overlay(alignment: .top) { Hairline() }
     }
 
-    private var composerTextField: some View {
-        TextField("Message Zed Agent…", text: $session.draft, axis: .vertical)
-            .lineLimit(1...8).padding(.horizontal, 11).padding(.top, 6).padding(.bottom, 2)
-            .focused($composerFocused)
-            .submitLabel(.send)
-            .onSubmit { sendAndDismissKeyboard() }
-            .accessibilityLabel("Message to native Zed Agent")
-            .accessibilityIdentifier("composer")
+    private var isFollowUp: Bool {
+        session.state == .live && session.snapshot?.threadID == threadID &&
+            (session.snapshot?.isBusy == true || !session.queuedMessages.isEmpty)
     }
 
-    private var sendOrStopButton: some View {
-        Group {
-            if session.canCancel {
-                Button { composerFocused = false; Task { await session.cancelCurrentTurn() } } label: {
-                    Image(systemName: "stop.fill")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(ZLTheme.danger)
-                        .frame(width: 32, height: 32)
-                        .background(ZLTheme.danger.opacity(0.12), in: Circle())
-                        .frame(width: 44, height: 44)
-                        .contentShape(Rectangle())
-                }.buttonStyle(.plain)
-                    .accessibilityLabel("Stop current turn").accessibilityIdentifier("stop-current-turn")
-            } else {
-                Button { sendAndDismissKeyboard() } label: {
-                    Image(systemName: "arrow.up").font(.headline).frame(width: 44, height: 44)
-                }.foregroundStyle(ZLTheme.background).background(ZLTheme.ink).clipShape(Circle())
-                    .disabled(!session.canSend || session.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && session.attachments.isEmpty && session.contextPaths.isEmpty)
-                    .accessibilityLabel("Send").accessibilityIdentifier("send-prompt")
+    private var composerTextField: some View {
+        MessageEditor(text: $session.draft, focused: $composerFocused,
+                      lines: heightClass == .compact ? 2 : 5) {
+            choosePhoto(paste: true)
+        }
+        .id(session.operationScope)
+        .overlay(alignment: .topLeading) {
+            if session.draft.isEmpty {
+                Text(isFollowUp ? "Queue a follow-up…" : session.attachments.isEmpty ? "Message your agent…" : "Ask about the photo…")
+                    .font(.body).foregroundStyle(ZLTheme.muted).lineLimit(1)
+                    .padding(.top, 10).allowsHitTesting(false).accessibilityHidden(true)
             }
         }
+        .padding(.horizontal, 10)
+    }
+
+    @ViewBuilder private var composerActions: some View {
+        if session.canCancel {
+            Button { Task { await session.cancelCurrentTurn() } } label: {
+                Image(systemName: "stop.fill")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(ZLTheme.danger)
+                    .frame(width: 32, height: 32)
+                    .background(ZLTheme.danger.opacity(0.12), in: RoundedRectangle(cornerRadius: 9))
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(session.demoPreview)
+            .accessibilityLabel("Stop current turn").accessibilityIdentifier("stop-current-turn")
+        }
+        Button {
+            guard readyToSend else { return }
+            let scope = session.operationScope
+            if !isFollowUp { composerFocused = false }
+            Task {
+                guard scope == session.operationScope else { return }
+                await session.send()
+            }
+        } label: {
+            Group {
+                if isFollowUp {
+                    ViewThatFits(in: .horizontal) {
+                        Label("Queue", systemImage: "text.badge.plus")
+                            .font(.subheadline.weight(.semibold)).fixedSize()
+                            .padding(.horizontal, 10)
+                        Image(systemName: "text.badge.plus").font(.headline)
+                    }
+                } else {
+                    Image(systemName: "arrow.up").font(.headline)
+                }
+            }
+            .frame(minWidth: 38, minHeight: 36)
+            .foregroundStyle(readyToSend ? ZLTheme.background : ZLTheme.muted)
+            .background(readyToSend ? ZLTheme.focus : ZLTheme.raised, in: RoundedRectangle(cornerRadius: 10))
+            .frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!readyToSend)
+        .accessibilityLabel(isFollowUp ? "Queue follow-up" : "Send")
+        .accessibilityHint(isFollowUp ? "Adds a message without stopping the current turn" : "Send this message to desktop Zed")
+        .accessibilityIdentifier("send-prompt")
     }
 
     private func waitingForUser(_ snapshot: ThreadSnapshot) -> Bool {
@@ -1577,12 +2272,6 @@ private struct SessionRow: View {
         .font(.caption2)
         .accessibilityElement(children: .combine)
         .accessibilityIdentifier("agent-working-indicator")
-    }
-
-    private func sendAndDismissKeyboard() {
-        guard session.canSend, !session.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !session.attachments.isEmpty || !session.contextPaths.isEmpty else { return }
-        composerFocused = false
-        Task { await session.send() }
     }
 
     @discardableResult private func appendToDraft(_ text: String) -> Bool {
@@ -1627,19 +2316,146 @@ private struct SessionRow: View {
         }
     }
 
-    private var uncertainDelivery: some View {
-        HStack(spacing: 14) {
-            Text("Delivery needs review").font(.caption.monospaced()).foregroundStyle(ZLTheme.warning)
-            Spacer()
-            Button("Check") { Task { await session.reconcilePending() } }
-                .accessibilityIdentifier("check-request-status")
-            if session.pending?.text != nil {
-                Button("Retry") { Task { await session.retryPending() } }
-                    .accessibilityIdentifier("retry-same-request")
+}
+
+private struct DeliveryReview: View {
+    @EnvironmentObject private var session: SessionManager
+    @State private var clearID: String?
+
+    var body: some View {
+        if let pending = session.pending {
+            VStack(alignment: .leading, spacing: 2) {
+                if session.sending {
+                    ProgressView("Sending to desktop Zed…")
+                } else {
+                    if session.selectedThreadID != pending.threadID {
+                        let title = session.threads.first(where: { $0.id == pending.threadID })?.title ?? "another session"
+                        Text("Pending message in \(title)").fontWeight(.medium)
+                    }
+                    Text(session.delivery).foregroundStyle(ZLTheme.warning)
+                        .accessibilityIdentifier("delivery-status")
+                    HStack(spacing: 16) {
+                        if session.state == .live, session.instanceID == pending.instanceID, session.epoch == pending.epoch {
+                            Button("Check status") { Task { await session.reconcilePending() } }
+                                .accessibilityIdentifier("check-request-status")
+                        }
+                        if session.canRetryPending {
+                            Button("Retry same request") { Task { await session.retryPending(requestID: pending.id) } }
+                                .accessibilityIdentifier("retry-same-request")
+                        }
+                        Spacer(minLength: 0)
+                        Button("Clear", role: .destructive) { clearID = pending.id }
+                    }
+                    .frame(minHeight: 44)
+                }
             }
-            Button("Clear") { showingClearConfirmation = true }
+            .font(.footnote)
+            .confirmationDialog("Clear uncertain delivery?", isPresented: Binding(
+                get: { clearID != nil }, set: { if !$0 { clearID = nil } }
+            ), presenting: clearID) { id in
+                Button("Clear locally", role: .destructive) { session.clearPending(requestID: id) }
+            } message: { _ in
+                Text("Check desktop Zed first. Clearing this record leaves the native turn running. Sending again could duplicate your message.")
+            }
         }
-        .font(.caption)
+    }
+}
+
+private struct NativeQueueView: View {
+    @EnvironmentObject private var session: SessionManager
+    @Environment(\.dismiss) private var dismiss
+    let scope: [String]
+    @State private var action: SessionManager.QueueAction?
+    @State private var feedback: String?
+
+    private var canClear: Bool {
+        !session.readOnly && session.capabilities.contains("thread.queue.clear") &&
+            session.queuedMessages.allSatisfy { $0.queueEntryID != nil }
+    }
+
+    private func submit(_ change: SessionManager.QueueAction) {
+        feedback = nil
+        Task { feedback = await session.updateQueue(change, scope: scope) }
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                if let feedback { Text(feedback).foregroundStyle(ZLTheme.warning) }
+                if session.queuedMessages.isEmpty {
+                    Label("No messages waiting", systemImage: "checkmark.circle")
+                } else {
+                    Section("Waiting in desktop Zed") {
+                        ForEach(session.queuedMessages) { entry in
+                            VStack(alignment: .leading, spacing: 6) {
+                                if entry == session.queuedMessages.first {
+                                    Label("Up next", systemImage: "arrow.turn.up.right")
+                                        .font(.caption.bold()).foregroundStyle(ZLTheme.focus)
+                                }
+                                Text(entry.preview).fixedSize(horizontal: false, vertical: true)
+                                if entry.steer { Label("Steer", systemImage: "arrow.turn.up.right").font(.caption) }
+                                if entry.originalRequestID != nil {
+                                    Text("From this device").font(.caption).foregroundStyle(.secondary)
+                                    HStack(spacing: 20) {
+                                        if !session.readOnly, session.capabilities.contains("thread.queue.prioritize"),
+                                           entry.canRunNext(in: session.queuedMessages) {
+                                            Button("Run next", systemImage: "arrow.up.to.line") {
+                                                submit(.prioritize(entry, session.queuedMessages))
+                                            }
+                                            .buttonStyle(.borderless).frame(minHeight: 44)
+                                            .accessibilityHint("Moves this message first without stopping the current turn")
+                                        }
+                                        if !session.readOnly, entry.queueEntryID != nil,
+                                           session.capabilities.contains("thread.queue.remove") {
+                                            Button("Remove", role: .destructive) { action = .remove(entry) }
+                                                .buttonStyle(.borderless).frame(minHeight: 44)
+                                                .accessibilityLabel("Remove \(String(entry.preview.prefix(60))) from queue")
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if canClear {
+                        Section {
+                            Button("Clear all queued messages", role: .destructive) {
+                                action = .clear(session.queuedMessages)
+                            }
+                        }
+                    }
+                }
+            }
+            .disabled(session.changingQueue)
+            .navigationTitle("Message queue").navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    if session.changingQueue { ProgressView() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { dismiss() }
+                }
+            }
+            .confirmationDialog("Change the desktop queue?", isPresented: Binding(
+                get: { action != nil }, set: { if !$0 { action = nil } }
+            ), presenting: action) { change in
+                switch change {
+                case .prioritize:
+                    EmptyView()
+                case .remove:
+                    Button("Remove message", role: .destructive) { submit(change) }
+                case .clear:
+                    Button("Clear all", role: .destructive) { submit(change) }
+                }
+            } message: { change in
+                switch change {
+                case .prioritize: EmptyView()
+                case .remove(let entry): Text("Remove “\(String(entry.preview.prefix(100)))” from the queue?")
+                case .clear(let entries): Text("This removes all \(entries.count) waiting messages, including those from the desktop and other devices. The running turn continues.")
+                }
+            }
+        }
+        .onChange(of: session.operationScope) { _, _ in dismiss() }
+        .onChange(of: session.state) { _, state in if state != .live { dismiss() } }
     }
 }
 
@@ -1735,13 +2551,14 @@ private struct AgentEditDecisions: View {
 }
 
 private enum WorkspaceTab: String, CaseIterable, Identifiable {
-    case files = "Files", changes = "Changes", terminal = "Terminal", debug = "Debug", activity = "Activity"
+    case files = "Files", changes = "Changes", terminal = "Terminal", debug = "Debug", activity = "Activity", benchmarks = "Benchmarks"
     var id: String { rawValue }
 }
 
 private struct NativeContextSheet: View {
     @Environment(\.dismiss) private var dismiss
     @EnvironmentObject private var session: SessionManager
+    @Environment(\.scenePhase) private var phase
     @State private var tab: WorkspaceTab
     @State private var activityExpanded = true
     @State private var selectedDiffLine: Int? = nil
@@ -1760,11 +2577,7 @@ private struct NativeContextSheet: View {
                                 dismissZedLinkKeyboard()
                                 tab = item
                             } label: {
-                                Text(item.rawValue).font(.caption.weight(tab == item ? .semibold : .regular))
-                                    .padding(.horizontal, 8).frame(minWidth: 44, minHeight: 44)
-                                    .overlay(alignment: .bottom) {
-                                        if tab == item { Rectangle().fill(ZLTheme.ink).frame(height: 2) }
-                                    }
+                                ZLChoice(title: item.rawValue, selected: tab == item)
                             }
                             .buttonStyle(.plain)
                             .accessibilityAddTraits(tab == item ? .isSelected : [])
@@ -1787,10 +2600,15 @@ private struct NativeContextSheet: View {
                         NativeTerminalScreen(embedded: true)
                     case .debug:
                         debugger
+                    case .benchmarks:
+                        BenchmarkView { dismiss() }
                     case .activity:
                         ScrollView {
                             if let snapshot = session.snapshot {
-                                ActivityPanel(snapshot: snapshot, expanded: $activityExpanded).padding(12)
+                                VStack(spacing: 12) {
+                                    SessionOverview(snapshot: snapshot)
+                                    ActivityPanel(snapshot: snapshot, expanded: $activityExpanded)
+                                }.padding(12)
                             } else {
                                 ContentUnavailableView("No activity", systemImage: "clock")
                             }
@@ -1807,11 +2625,21 @@ private struct NativeContextSheet: View {
                 }
             }
             .task(id: tab) {
+                guard tab != .terminal, tab != .benchmarks else { return }
                 let scope = session.operationScope
                 await session.loadProjectContext(page: WorkspacePage(rawValue: tab.rawValue.lowercased()))
                 if !Task.isCancelled, scope == session.operationScope, tab == .changes, session.editReview != nil,
                    !session.changes.isEmpty, session.diffContent.isEmpty {
                     await session.loadDiff()
+                }
+            }
+            .task(id: phase == .active && tab == .debug && session.state == .live) {
+                guard phase == .active, tab == .debug, session.state == .live else { return }
+                let scope = session.operationScope
+                while !Task.isCancelled {
+                    do { try await Task.sleep(for: .seconds(5)) } catch { return }
+                    guard scope == session.operationScope, session.capabilities.contains("debugger.snapshot") else { return }
+                    await session.loadProjectContext(page: .debug, backgroundRefresh: true)
                 }
             }
             .onChange(of: session.changesRevision) { _, _ in selectedDiffLine = nil }
@@ -1830,6 +2658,7 @@ private struct NativeContextSheet: View {
                 }.frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 12)
             }
             HStack {
+                WorkspaceActions()
                 Button("Refresh diff") { Task { await session.loadDiff() } }
                     .disabled(session.state != .live || !session.capabilities.contains("changes.diff") || session.changesRevision == nil || session.diffLoading)
                 Spacer()
@@ -1878,7 +2707,8 @@ private struct NativeContextSheet: View {
 
     private var debugger: some View {
         List {
-                Section("Debugger") {
+                DebugOverview().listRowBackground(ZLTheme.surface)
+                Section("Launch configurations") {
                     if !session.capabilities.contains("debugger.catalog") {
                         Text("Enable Start Configured Debuggers in desktop ZedLink settings.")
                             .font(.caption).foregroundStyle(.secondary)
@@ -1889,10 +2719,19 @@ private struct NativeContextSheet: View {
                         Button {
                             Task { await session.launchDebugger(scenario) }
                         } label: {
-                            HStack { Text(scenario.label); Spacer(); Text(scenario.adapter.uppercased()).font(.caption.monospaced()).foregroundStyle(.secondary) }
+                            HStack(spacing: 12) {
+                                ZLGlyph(symbol: "play.fill", tint: ZLTheme.healthy)
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(scenario.label).font(.headline).foregroundStyle(ZLTheme.ink)
+                                    Text("\(scenario.adapter) · \(scenario.source)").font(.caption.monospaced()).foregroundStyle(ZLTheme.muted)
+                                }
+                            }.frame(minHeight: 48)
+                            .accessibilityHint("Launch this configuration in desktop Zed")
                         }
-                        .disabled(session.state != .live || !session.capabilities.contains("debugger.launch"))
+                        .disabled(session.readOnly || session.state != .live || !session.capabilities.contains("debugger.launch"))
                     }
+                }
+                Section("Sessions & threads") {
                     if !session.capabilities.contains("debugger.snapshot") {
                         Text("Enable View Debugger Sessions in desktop ZedLink settings.")
                             .font(.caption).foregroundStyle(.secondary)
@@ -1903,8 +2742,9 @@ private struct NativeContextSheet: View {
                         VStack(alignment: .leading, spacing: 8) {
                             HStack {
                                 VStack(alignment: .leading) {
-                                    Text(debugger.label)
-                                    Text(debugger.adapter).font(.caption.monospaced()).foregroundStyle(.secondary)
+                                    Text(debugger.label).font(.headline)
+                                    Text("\(debugger.adapter) · \(debugger.terminated ? "Ended" : "Active") · \(debugger.threads.count) threads")
+                                        .font(.caption.monospaced()).foregroundStyle(ZLTheme.muted)
                                 }
                                 Spacer()
                                 if !debugger.terminated {
@@ -1913,14 +2753,18 @@ private struct NativeContextSheet: View {
                                             Button("Restart") { Task { await session.controlDebugger(debugger, action: "restart") } }
                                         }
                                         Button("Stop", role: .destructive) { Task { await session.controlDebugger(debugger, action: "stop") } }
-                                    }.disabled(session.state != .live || !session.capabilities.contains("debugger.control"))
+                                    }.disabled(session.readOnly || session.state != .live || !session.capabilities.contains("debugger.control"))
                                 }
                             }
+                            if debugger.threads.isEmpty { Text("No threads reported by the adapter.").font(.footnote).foregroundStyle(ZLTheme.muted) }
                             ForEach(debugger.threads) { thread in
+                                Hairline()
                                 HStack {
+                                    Image(systemName: thread.status == "stopped" ? "pause.fill" : "circle.fill")
+                                        .font(.caption2).foregroundStyle(thread.status == "stopped" ? ZLTheme.warning : ZLTheme.focus)
                                     VStack(alignment: .leading) {
                                         Text(thread.name)
-                                        Text(thread.status.uppercased()).font(.caption.monospaced()).foregroundStyle(.secondary)
+                                        Text("#\(thread.id) · \(thread.status.capitalized)").font(.caption.monospaced()).foregroundStyle(.secondary)
                                     }
                                     Spacer()
                                     Menu("Controls") {
@@ -1935,13 +2779,13 @@ private struct NativeContextSheet: View {
                                                 Button("Step back") { Task { await session.controlDebugger(debugger, action: "step_back", thread: thread) } }
                                             }
                                         }
-                                    }.disabled(session.state != .live || !session.capabilities.contains("debugger.control"))
+                                    }.disabled(debugger.terminated || session.readOnly || session.state != .live || !session.capabilities.contains("debugger.control") || !["running", "stopped"].contains(thread.status))
                                 }
                             }
-                        }
+                        }.padding(.vertical, 6)
                     }
                 }
-        }.scrollContentBackground(.hidden)
+        }.zlGroupedList()
             .refreshable { await session.loadProjectContext(page: .debug) }
     }
 }
@@ -1965,7 +2809,7 @@ private struct ActivityPanel: View {
                         .foregroundStyle(snapshot.isBusy ? ZLTheme.focus : ZLTheme.muted)
                     Text(snapshot.isBusy ? session.liveActivity.displayText : "Recent activity").font(.subheadline.weight(.semibold))
                     Spacer()
-                    Text(snapshot.isBusy ? "LIVE" : "DONE").font(.caption2.monospaced())
+                    Text(session.state != .live ? "SAVED" : snapshot.isBusy ? "LIVE" : "RECENT").font(.caption2.monospaced())
                         .foregroundStyle(snapshot.isBusy ? ZLTheme.focus : ZLTheme.muted)
                     Image(systemName: expanded ? "chevron.up" : "chevron.down").font(.caption)
                 }
@@ -2042,9 +2886,8 @@ struct NativeMessageView: View, Equatable {
             UIPasteboard.general.string = message.kind == .assistant ? message.body : selectableText
             copied = true
         } label: {
-            Label(copied ? "Copied" : message.kind == .assistant ? "Copy reply" : "Copy",
-                  systemImage: copied ? "checkmark" : "doc.on.doc")
-                .font(.caption).foregroundStyle(ZLTheme.muted)
+            Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                .font(.subheadline).foregroundStyle(copied ? ZLTheme.healthy : ZLTheme.muted)
                 .frame(minWidth: 44, minHeight: 44)
         }
         .task(id: copied) {
@@ -2061,35 +2904,31 @@ struct NativeMessageView: View, Equatable {
     @ViewBuilder private var content: some View {
         switch message.kind {
         case .user:
-            HStack {
-                Spacer(minLength: 42)
-                VStack(alignment: .leading, spacing: 7) {
-                    HStack(spacing: 4) {
-                        SectionLabel(message.label)
-                        Spacer(minLength: 0)
-                        if !selectableText.isEmpty { copyMessageButton }
-                    }
+            if !selectableText.isEmpty {
+                HStack(alignment: .bottom, spacing: 4) {
+                    Spacer(minLength: 16)
+                    copyMessageButton
                     NativeMarkdownView(markdown: message.body)
-                }
-                .padding(.horizontal, 14).padding(.vertical, 11)
-                .background(ZLTheme.raised, in: RoundedRectangle(cornerRadius: 16))
+                        .padding(.horizontal, 15).padding(.vertical, 11)
+                        .background(ZLTheme.focus.opacity(0.13), in: RoundedRectangle(cornerRadius: 18))
+                        .accessibilityLabel("You, " + message.body)
+                }.padding(.horizontal, 16).padding(.vertical, 10)
             }
-            .padding(.horizontal, 14).padding(.vertical, 12)
         case .tool:
             ToolMessageView(message: message, copyText: selectableText).padding(.horizontal, 14)
         default:
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 4) {
+                    if message.kind == .assistant { ZLGlyph(symbol: "sparkles", size: 26) }
                     SectionLabel(message.label)
                     Spacer(minLength: 0)
-                    if message.kind != .assistant && !selectableText.isEmpty { copyMessageButton }
+                    if !(message.kind == .assistant ? message.body : selectableText).isEmpty { copyMessageButton }
                 }
                 ForEach(Array(message.reasoning.enumerated()), id: \.offset) { _, thought in
                     ThinkingDisclosure(thought: thought, live: thinkingLive)
                 }
                 if !message.body.isEmpty {
                     NativeMarkdownView(markdown: message.body)
-                    if message.kind == .assistant { copyMessageButton }
                 }
             }
             .padding(.horizontal, 16).padding(.vertical, 14)
@@ -2181,6 +3020,10 @@ private struct ToolMessageView: View {
             }
             if expanded { NativeMarkdownView(markdown: message.body).padding(.bottom, 8) }
         }
+        .padding(.leading, 12).padding(.trailing, 4).padding(.vertical, 6)
+        .background(ZLTheme.surface, in: RoundedRectangle(cornerRadius: 14))
+        .overlay(RoundedRectangle(cornerRadius: 14).stroke(ZLTheme.line))
+        .padding(.vertical, 3)
     }
 }
 
@@ -2533,19 +3376,30 @@ private struct NativeElicitationView: View {
     }
 }
 
-private struct NativeTerminalScreen: View {
+struct NativeTerminalScreen: View {
     var embedded = false
     @Environment(\.dismiss) private var dismiss
     @EnvironmentObject private var session: SessionManager
-    @State private var input = ""
+    @Environment(\.scenePhase) private var scenePhase
     @State private var sending = false
     @State private var followOutput = true
     @AppStorage("zedlink.terminalWrap") private var wrapOutput = true
+    @AppStorage("zedlink.terminalSize") private var size = 15
     @State private var showingClipboard = false
-    @FocusState private var keyboardFocused: Bool
-    private let keys: [(String, String)] = [("Esc", "\u{1b}"), ("Tab", "\t"), ("Ctrl C", "\u{03}"), ("↑", "\u{1b}[A"), ("↓", "\u{1b}[B"), ("←", "\u{1b}[D"), ("→", "\u{1b}[C")]
+    @Environment(\.verticalSizeClass) private var terminalHeight
+    @State private var keyboardFocused = false
+    private var compactTyping: Bool { terminalHeight == .compact && keyboardFocused }
+    @State private var input = ""
+    @State private var loadedScope: [String] = []
+    private var fontSize: CGFloat { CGFloat(min(24, max(12, size))) }
 
-    private var recoveryKey: String { "zedlink.terminalDraft.\(session.profile?.id.uuidString ?? "").\(session.targetID ?? "").\(session.instanceID ?? "").\(session.epoch ?? "").\(session.terminalSnapshot?.terminal.id ?? "")" }
+    private func draft(_ scope: [String]) -> Binding<String> {
+        Binding(get: { loadedScope == scope ? input : "" }, set: { value in
+            guard loadedScope == scope, session.terminalInputScope == scope else { return }
+            input = value
+            session.terminalDrafts[scope] = value.isEmpty ? nil : value
+        })
+    }
 
     var body: some View {
         Group {
@@ -2567,7 +3421,13 @@ private struct NativeTerminalScreen: View {
                                 Label("\(index + 1). \(terminal.title)", systemImage: session.terminalSnapshot?.terminal.id == terminal.id ? "checkmark" : "terminal")
                             }
                         }
-                    } label: { Text(session.terminalSnapshot?.terminal.title ?? "Choose terminal").lineLimit(1) }.disabled(sending || session.creatingTerminal)
+                    } label: {
+                        HStack(spacing: 7) {
+                            Image(systemName: "terminal.fill").foregroundStyle(ZLTheme.focus)
+                            Text(session.terminalSnapshot?.terminal.title ?? "Choose terminal").lineLimit(1).font(.subheadline.bold())
+                            Image(systemName: "chevron.down").font(.caption)
+                        }.frame(minHeight: 44)
+                    }.disabled(sending || session.creatingTerminal)
                     Button {
                         keyboardFocused = false
                         Task { await session.createTerminal() }
@@ -2577,6 +3437,11 @@ private struct NativeTerminalScreen: View {
                     }.accessibilityLabel("New terminal")
                         .disabled(session.creatingTerminal || session.state != .live || !session.capabilities.contains("terminal.create"))
                     Menu {
+                        Picker("Text size", selection: $size) {
+                            ForEach([12, 15, 18, 21, 24], id: \.self) { value in
+                                Text("\(value) pt").tag(value)
+                            }
+                        }
                         Toggle("Wrap output", isOn: $wrapOutput)
                         if session.capabilities.contains("task.catalog") {
                             Menu("Run configured task") {
@@ -2590,12 +3455,16 @@ private struct NativeTerminalScreen: View {
                         Button("Recover session") { Task { await session.refresh(); await session.loadProjectContext(page: .terminal) } }
                     } label: { Image(systemName: "ellipsis").frame(width: 44, height: 44) }
                     Spacer()
-                    Text(session.capabilities.contains("terminal.input") ? "Interactive" : "Read only").font(.caption)
+                    if session.demoPreview { Text("Demo").font(.caption) }
+                    else if session.state != .live { Text("Offline").font(.caption).foregroundStyle(ZLTheme.warning) }
+                    else if session.readOnly || !session.capabilities.contains("terminal.input") { Text("Read only").font(.caption) }
                     if !followOutput { Button("Latest") { followOutput = true }.font(.caption) }
                     if session.terminalSnapshot?.terminal.taskState == "running" && session.capabilities.contains("task.stop") {
                         Button("Stop", role: .destructive) { Task { await session.stopTerminalTask() } }.font(.caption)
                     }
-                }.padding(10)
+                }.padding(.horizontal, 12)
+                .frame(height: compactTyping ? 0 : nil).clipped()
+                .accessibilityHidden(compactTyping)
                 GeometryReader { geometry in
                 ScrollViewReader { reader in
                 ScrollView(wrapOutput ? .vertical : [.horizontal, .vertical]) {
@@ -2612,63 +3481,71 @@ private struct NativeTerminalScreen: View {
                             }
                         }
                     }
-                    terminalText(session.terminalSnapshot)
-                        .font(.system(size: 12, design: .monospaced)).textSelection(.enabled)
+                    if let snapshot = session.terminalSnapshot {
+                        TerminalOutput(snapshot: snapshot, size: fontSize)
+                        .equatable().textSelection(.enabled)
                         .fixedSize(horizontal: !wrapOutput, vertical: true)
                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading).padding(10)
+                    }
                     Color.clear.frame(height: 1).id("terminal-bottom")
                     }
                 }.background(Color.black).foregroundStyle(Color.white)
+                    .scrollDismissesKeyboard(.interactively)
                     .simultaneousGesture(DragGesture().onChanged { _ in followOutput = false })
                 .onChange(of: session.terminalSnapshot?.content) { _, _ in if followOutput { reader.scrollTo("terminal-bottom", anchor: .bottom) } }
                 .onChange(of: followOutput) { _, follow in if follow { reader.scrollTo("terminal-bottom", anchor: .bottom) } }
+                .onChange(of: geometry.size, initial: true) { _, _ in
+                    if followOutput { reader.scrollTo("terminal-bottom", anchor: .bottom) }
                 }
-                .task(id: "\(session.terminalSnapshot?.terminal.id ?? ""):\(Int(geometry.size.width)):\(Int(geometry.size.height))") {
-                    let columns = min(max(Int((geometry.size.width - 20) / 7.3), 24), 120)
-                    let rows = min(max(Int((geometry.size.height - 20) / 16), 8), 80)
+                }
+                .task(id: "\(session.terminalSnapshot?.terminal.id ?? ""):\(size):\(Int(geometry.size.width)):\(Int(geometry.size.height))") {
+                    do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
+                    let font = UIFont.monospacedSystemFont(ofSize: fontSize, weight: .regular)
+                    let cell = ("M" as NSString).size(withAttributes: [.font: font]).width
+                    let columns = min(max(Int((geometry.size.width - 20) / max(cell, 1)), 24), 120)
+                    let rows = min(max(Int((geometry.size.height - 20) / ceil(font.lineHeight)), 8), 80)
                     await session.resizeTerminal(columns: columns, rows: rows)
                 }
                 }.frame(maxWidth: .infinity, maxHeight: .infinity).background(Color.black)
-                if session.capabilities.contains("terminal.input") {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 4) {
-                            ForEach(keys, id: \.0) { key in
-                                Button(key.0) {
-                                    let pending = input; sending = true
-                                    Task {
-                                        defer { sending = false }
-                                        if !pending.isEmpty {
-                                            guard await session.sendTerminalInput(pending, appendReturn: false) else { return }
-                                            if input == pending { input = "" }
-                                        }
-                                        await session.sendTerminalInput(key.1, appendReturn: false)
-                                    }
-                                }.font(.system(size: 13, design: .monospaced)).frame(minWidth: 44, minHeight: 44)
-                                    .background(ZLTheme.surface).disabled(sending || session.state != .live || session.terminalSnapshot == nil)
-                            }
-                        }.padding(6)
+            }
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                if session.capabilities.contains("terminal.input") && !session.readOnly {
+                    if session.terminalSnapshot != nil {
+                        let scope = session.terminalInputScope
+                        TerminalComposer(sending: $sending, focused: $keyboardFocused, input: draft(scope),
+                                         scope: scope, pointSize: fontSize)
+                            .id(scope)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .background(Color.black)
                     }
-                    HStack {
-                        Text("›").foregroundStyle(ZLTheme.healthy)
-                        TextField("Command or reply", text: $input).focused($keyboardFocused)
-                            .textInputAutocapitalization(.never).autocorrectionDisabled().font(.body.monospaced())
-                            .submitLabel(.send).onSubmit { send() }
-                        VoiceDraftButton(text: $input, scope: recoveryKey)
-                        Button { send() } label: { Image(systemName: "return") }.frame(width: 44, height: 44).disabled(sending || session.state != .live || session.terminalSnapshot == nil)
-                    }.padding(.horizontal, 10)
                 } else { Text("Enable Send Terminal Input in desktop ZedLink settings.").font(.caption).padding(10) }
             }
-            .task(id: recoveryKey) { input = UserDefaults.standard.string(forKey: recoveryKey) ?? "" }
-            .onChange(of: input) { _, value in if session.terminalSnapshot != nil { UserDefaults.standard.set(value, forKey: recoveryKey) } }
-            .sheet(isPresented: $showingClipboard) { RemoteClipboardView { input = $0 } }
+            .onChange(of: keyboardFocused) { _, focused in
+                if focused { followOutput = true }
+            }
+            .onChange(of: session.terminalInputScope, initial: true) { _, scope in
+                keyboardFocused = false
+                showingClipboard = false
+                followOutput = true
+                loadedScope = scope
+                let key = "zedlink.terminalDraft." + scope.joined(separator: ".")
+                input = session.terminalDrafts[scope] ?? UserDefaults.standard.string(forKey: key) ?? ""
+                if !input.isEmpty { session.terminalDrafts[scope] = input }
+                UserDefaults.standard.removeObject(forKey: key)
+            }
+            .sheet(isPresented: $showingClipboard) {
+                let binding = draft(session.terminalInputScope)
+                RemoteClipboardView { binding.wrappedValue = $0 }
+            }
             .navigationTitle(embedded ? "Workspace" : "Terminal").navigationBarTitleDisplayMode(.inline)
+            .toolbar(compactTyping ? .hidden : .automatic, for: .navigationBar)
             .toolbar {
                 if !embedded {
                     ToolbarItem(placement: .topBarTrailing) { Button("Done") { keyboardFocused = false; dismiss() } }
                 }
-                ToolbarItemGroup(placement: .keyboard) { Spacer(); Button("Hide keyboard") { keyboardFocused = false } }
             }
-            .task {
+            .task(id: scenePhase) {
+                guard scenePhase == .active, !session.demoPreview else { return }
                 await session.loadProjectContext(page: .terminal)
                 if session.terminalSnapshot == nil, let terminal = session.terminals.first {
                     await session.loadTerminal(terminal)
@@ -2680,16 +3557,17 @@ private struct NativeTerminalScreen: View {
             }
     }
 
-    private func send() {
-        guard !sending, session.state == .live, session.terminalSnapshot != nil else { return }
-        let value = input; sending = true
-        Task {
-            defer { sending = false }
-            if await session.sendTerminalInput(value.isEmpty ? "\r" : value + "\n", appendReturn: false) { if input == value { input = "" } }
-        }
-    }
 }
 
+private struct TerminalOutput: View, Equatable {
+    let snapshot: NativeTerminalSnapshot
+    let size: CGFloat
+
+    var body: some View {
+        terminalText(snapshot, size: size)
+            .font(.system(size: size, design: .monospaced))
+    }
+}
 
 private let terminalFontRegistered: Bool = {
     guard let url = Bundle.main.url(forResource: "terminal-icons", withExtension: "ttf") else { return false }
@@ -2701,7 +3579,7 @@ private func terminalColor(_ hex: String) -> Color? {
     return Color(red: Double((value >> 16) & 255) / 255, green: Double((value >> 8) & 255) / 255, blue: Double(value & 255) / 255)
 }
 
-private func terminalText(_ snapshot: NativeTerminalSnapshot?) -> Text {
+private func terminalText(_ snapshot: NativeTerminalSnapshot?, size: CGFloat) -> Text {
     guard let snapshot else { return Text("") }
     var text = AttributedString()
     let runs = snapshot.styledRuns.isEmpty ? [NativeTerminalRun(text: snapshot.content, foreground: "", background: "", bold: false, italic: false, underline: false, dim: false)] : snapshot.styledRuns
@@ -2716,7 +3594,7 @@ private func terminalText(_ snapshot: NativeTerminalSnapshot?) -> Text {
         }
         for (segment, icon) in segments {
             var part = AttributedString(segment)
-            var font = icon && terminalFontRegistered ? Font.custom("SymbolsNFM", size: 12) : Font.system(size: 12, design: .monospaced)
+            var font = icon && terminalFontRegistered ? Font.custom("SymbolsNFM", size: size) : Font.system(size: size, design: .monospaced)
             if run.bold { font = font.bold() }
             if run.italic { font = font.italic() }
             part.font = font
