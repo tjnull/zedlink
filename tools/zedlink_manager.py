@@ -25,6 +25,8 @@ import time
 import uuid
 from urllib.parse import urlsplit
 
+from connection_support import endpoint_check, format_host, netbird_address, wireguard_addresses, zerotier_address
+
 
 ROOT = Path(__file__).resolve().parent.parent
 GATEWAY = ROOT / "gateway/target/debug/zedlink-gateway"
@@ -43,6 +45,19 @@ PROVIDERS = {
     "custom": "Custom private HTTPS",
 }
 PROXY_PROVIDERS = {"cloudflare", "ssh-reverse"}
+PROVIDER_HELP = {
+    "tailscale": "Connect the tailnet and check MagicDNS, HTTPS certificates and access rules.",
+    "headscale": "Check the Tailscale client is using your Headscale server. Supply your own trusted DNS name and certificate.",
+    "netbird": "Permit phone-to-workstation TCP access in NetBird and check peer DNS.",
+    "wireguard": "Check both peers' AllowedIPs, DNS and the gateway TCP port.",
+    "zerotier": "Authorize both devices on the same private network and allow the listener port in your flow rules.",
+    "twingate": "Enter the private IP reachable from your Connector. Grant the client access to the HTTPS resource and TCP port.",
+    "lan": "Enter this workstation's private LAN address. Check local DNS, firewall rules and Wi-Fi client isolation.",
+    "custom": "Enter the private listener address and verify the client can reach HTTPS and WSS.",
+    "ssh-local": "Open the local forward on the client and resolve the HTTPS name to client loopback.",
+    "ssh-reverse": "The VPS terminates TLS. Check Caddy's origin trust and keep the reverse forward on VPS loopback.",
+    "cloudflare": "Cloudflare can read traffic. Protect the browser hostname with Access and check Tunnel origin trust.",
+}
 DESKTOP_ENTRY_NAME = "dev.zed.Zed-Dev.desktop"
 DESKTOP_ENTRY_MARKER = "X-ZedLink-Managed=true"
 CLI_LAUNCHER_MARKER = "# ZedLink managed patched-Zed launcher"
@@ -535,9 +550,16 @@ def certificate_health(cert_path: Path, key_path: Path, hostname: str, *, requir
     if key_path.stat().st_mode & 0o077:
         return False, "private key permissions must be 0600"
     try:
-        subprocess.run(
-            ["openssl", "x509", "-in", str(cert_path), "-checkhost", hostname, "-noout"],
+        try:
+            ipaddress.ip_address(hostname)
+            match = "-checkip"
+        except ValueError:
+            match = "-checkhost"
+        checked = subprocess.run(
+            ["openssl", "x509", "-in", str(cert_path), match, hostname, "-noout"],
             capture_output=True, text=True, timeout=5, check=True)
+        if "does not match" in checked.stdout.lower():
+            return False, "certificate validation failed for this hostname or IP"
         cert_public = subprocess.check_output(
             ["openssl", "x509", "-in", str(cert_path), "-pubkey", "-noout"],
             text=True, timeout=5)
@@ -546,10 +568,11 @@ def certificate_health(cert_path: Path, key_path: Path, hostname: str, *, requir
             text=True, timeout=5, stderr=subprocess.DEVNULL)
         if cert_public.strip() != key_public.strip():
             return False, "certificate and private key do not match"
-        end_date = subprocess.check_output(
-            ["openssl", "x509", "-in", str(cert_path), "-enddate", "-noout"],
-            text=True, timeout=5).strip().removeprefix("notAfter=")
-        expires = datetime.strptime(end_date, "%b %d %H:%M:%S %Y %Z").replace(tzinfo=timezone.utc)
+        dates = subprocess.check_output(
+            ["openssl", "x509", "-in", str(cert_path), "-dates", "-noout"],
+            text=True, timeout=5).splitlines()
+        starts, expires = (datetime.strptime(line.partition("=")[2], "%b %d %H:%M:%S %Y %Z")
+                           .replace(tzinfo=timezone.utc) for line in dates)
     except FileNotFoundError:
         return False, "OpenSSL is required to validate the TLS certificate"
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired, ValueError) as error:
@@ -558,14 +581,18 @@ def certificate_health(cert_path: Path, key_path: Path, hostname: str, *, requir
         try:
             # The PEM can contain intermediates. Keep roots in the system trust store.
             verified = subprocess.run(
-                ["openssl", "verify", "-purpose", "sslserver", "-verify_hostname", hostname,
+                ["openssl", "verify", "-purpose", "sslserver",
+                 "-verify_ip" if match == "-checkip" else "-verify_hostname", hostname,
                  "-untrusted", str(cert_path), str(cert_path)],
                 capture_output=True, text=True, timeout=5)
         except (FileNotFoundError, subprocess.TimeoutExpired):
             return False, "certificate chain verification could not be completed"
         if verified.returncode != 0:
             return False, "certificate chain is not trusted by this host; replace self-signed or incomplete certificates with a trusted Tailscale certificate"
-    remaining = expires - datetime.now(timezone.utc)
+    now = datetime.now(timezone.utc)
+    if starts > now:
+        return False, f"certificate is not valid until {starts.isoformat()}"
+    remaining = expires - now
     if remaining.total_seconds() <= 0:
         return False, f"certificate expired {expires.date().isoformat()}"
     return True, f"valid for {hostname} until {expires.date().isoformat()} ({remaining.days} days)"
@@ -604,8 +631,10 @@ def split_bind(bind: str) -> tuple[ipaddress.IPv4Address | ipaddress.IPv6Address
 
 
 def validate_origin(url: str) -> tuple[str, int | None]:
+    if any(ord(c) <= 32 for c in url) or any(c in url for c in "@?#\\"):
+        raise ValueError("use a plain HTTPS origin without credentials or extra parameters")
     parsed = urlsplit(url)
-    if (parsed.scheme != "https" or not parsed.hostname or parsed.username or
+    if (parsed.scheme != "https" or not parsed.hostname or parsed.port == 0 or parsed.username or
             parsed.password or parsed.path not in ("", "/") or parsed.query or
             parsed.fragment):
         raise ValueError("URL must be a trusted HTTPS origin without a path")
@@ -629,33 +658,41 @@ def validate_route(route: dict) -> dict:
     kind = str(route.get("kind", "proxy_tls" if provider in PROXY_PROVIDERS else "direct_tls"))
     if kind not in ("direct_tls", "proxy_tls"):
         raise ValueError("route kind must be direct_tls or proxy_tls")
+    if provider in PROXY_PROVIDERS and kind != "proxy_tls":
+        raise ValueError("proxy providers require a loopback TLS origin")
+    if provider == "ssh-local" and (kind != "direct_tls" or not address.is_loopback):
+        raise ValueError("SSH local forwarding requires a direct loopback TLS listener")
     if kind == "direct_tls" and (url_port or 443) != bind_port:
         raise ValueError("direct route URL and bind port must match")
     if kind == "proxy_tls" and not address.is_loopback:
         raise ValueError("proxy frontend origins must bind only to loopback")
     if not str(route.get("cert", "")).strip() or not str(route.get("key", "")).strip():
         raise ValueError("TLS certificate and private key paths are required")
-    cert = Path(route["cert"]).expanduser().resolve(strict=True)
-    key = Path(route["key"]).expanduser().resolve(strict=True)
-    if not cert.is_file() or not key.is_file():
-        raise ValueError("certificate and key must be files")
-    if key.stat().st_mode & 0o077:
-        raise ValueError("TLS key must be mode 0600 or stricter")
+    enabled = bool(route.get("enabled", True))
+    cert = Path(route["cert"]).expanduser().resolve()
+    key = Path(route["key"]).expanduser().resolve()
+    if enabled:
+        if not cert.is_file() or not key.is_file():
+            raise ValueError("certificate and key must be files")
+        if key.stat().st_mode & 0o077:
+            raise ValueError("TLS key must be mode 0600 or stricter")
     origin_tls_name = str(route.get("origin_tls_name", "")).strip()
     if kind == "proxy_tls" and not origin_tls_name:
         raise ValueError("proxy route requires the TLS hostname served by its local certificate")
-    if origin_tls_name and (len(origin_tls_name) > 253 or "/" in origin_tls_name):
+    if origin_tls_name and (kind != "proxy_tls" or not valid_dns_name(origin_tls_name)):
         raise ValueError("invalid origin TLS hostname")
+    if provider in PROXY_PROVIDERS and not valid_dns_name(urlsplit(url).hostname):
+        raise ValueError("The proxy needs a dedicated DNS hostname")
     return {
         "id": identifier,
         "label": label,
         "provider": provider,
         "kind": kind,
-        "bind": bind,
+        "bind": f"{format_host(str(address))}:{bind_port}",
         "url": url,
         "cert": str(cert),
         "key": str(key),
-        "enabled": bool(route.get("enabled", True)),
+        "enabled": enabled,
         **({"origin_tls_name": origin_tls_name} if origin_tls_name else {}),
     }
 
@@ -712,7 +749,7 @@ def validate(data: dict) -> dict:
         raise ValueError("configure between 1 and 16 routes")
     routes = [validate_route(route) for route in raw_routes]
     ids = [route["id"] for route in routes]
-    binds = [route["bind"] for route in routes if route["enabled"]]
+    binds = [split_bind(route["bind"]) for route in routes if route["enabled"]]
     if len(ids) != len(set(ids)):
         raise ValueError("route ids must be unique")
     if len(binds) != len(set(binds)):
@@ -800,6 +837,30 @@ def write_zed_settings(data: dict, settings: dict) -> None:
             temporary.unlink()
 
 
+def provider_defaults(provider: str) -> tuple[str | None, str | None]:
+    address = None
+    hostname = None
+    if provider in ("tailscale", "headscale"):
+        address, hostname = tailscale_defaults()
+    elif provider == "netbird":
+        address, hostname = netbird_defaults()
+    elif provider == "wireguard":
+        address, hostname = wireguard_defaults()
+    elif provider == "zerotier":
+        address = zerotier_address()
+    elif provider in PROXY_PROVIDERS or provider == "ssh-local":
+        address = "127.0.0.1"
+    return address, hostname
+
+
+def check_route_certificate(route: dict) -> None:
+    if route["enabled"]:
+        hostname = route.get("origin_tls_name") or urlsplit(route["url"]).hostname
+        valid, detail = certificate_health(Path(route["cert"]), Path(route["key"]), hostname)
+        if not valid:
+            raise ValueError(f"Check the listener certificate for {hostname}. {detail}")
+
+
 def prepare_connection_settings(data: dict, settings: dict) -> dict:
     zedlink = settings.get("zedlink")
     if not isinstance(zedlink, dict):
@@ -812,28 +873,24 @@ def prepare_connection_settings(data: dict, settings: dict) -> dict:
         _, port = split_bind(str(zedlink.get("connection_bind", "")))
     except ValueError:
         port = next_route_port(data)
-    address = None
-    hostname = None
-    if provider in ("tailscale", "headscale"):
-        address, hostname = tailscale_defaults()
-    elif provider == "netbird":
-        address, hostname = netbird_defaults()
-    elif provider in PROXY_PROVIDERS or provider == "ssh-local":
-        address = "127.0.0.1"
+    address, hostname = provider_defaults(provider)
     if address is None:
         raise ValueError(
-            "automatic address detection is available for Tailscale, Headscale, NetBird, "
-            "Cloudflare, and SSH profiles; enter this provider's private IP and hostname manually")
+            f"No unique address detected. {PROVIDER_HELP[provider]} Enter the listener manually.")
     updated = json.loads(json.dumps(settings))
     draft = updated["zedlink"]
     draft["connection_label"] = PROVIDERS[provider]
-    draft["connection_bind"] = f"{address}:{port}"
-    if hostname:
+    draft["connection_bind"] = f"{format_host(address)}:{port}"
+    switching = current.get("provider") != provider
+    if switching:
+        for field, key in (("connection_url", "url"), ("connection_tls_certificate", "cert"),
+                           ("connection_tls_private_key", "key"), ("connection_origin_tls_name", "origin_tls_name")):
+            if draft.get(field) == current.get(key):
+                draft[field] = ""
+    if hostname and not draft.get("connection_url"):
         draft["connection_url"] = f"https://{hostname}:{port}"
-    draft["connection_tls_certificate"] = current["cert"]
-    draft["connection_tls_private_key"] = current["key"]
-    draft["connection_origin_tls_name"] = (
-        urlsplit(current["url"]).hostname or "" if provider in PROXY_PROVIDERS else "")
+    if provider not in PROXY_PROVIDERS:
+        draft["connection_origin_tls_name"] = ""
     return updated
 
 
@@ -852,7 +909,9 @@ def update_connection_from_settings(data: dict, settings: dict) -> dict:
     updated = dict(data)
     updated["routes"] = routes
     updated["primary_route_id"] = route["id"]
-    return validate(updated)
+    updated = validate(updated)
+    check_route_certificate(primary_route(updated))
+    return updated
 
 
 def select_connection_from_settings(data: dict, settings: dict) -> dict:
@@ -865,6 +924,7 @@ def select_connection_from_settings(data: dict, settings: dict) -> dict:
         raise ValueError(f"connection profile does not exist: {identifier}")
     if not route["enabled"]:
         raise ValueError("enable the connection before making it primary")
+    check_route_certificate(route)
     updated = dict(data)
     updated["primary_route_id"] = identifier
     return validate(updated)
@@ -1218,100 +1278,17 @@ def configure() -> None:
     else:
         old = validate(saved)
 
-    tailscale_address, tailscale_hostname = tailscale_defaults()
-    default_bind = f"{tailscale_address}:44679" if tailscale_address else "127.0.0.1:44679"
-    default_url = (f"https://{tailscale_hostname}:44679" if tailscale_hostname
-                   else "https://localhost:44679")
-    tls_directory = config_path().parent / "tls"
-    default_cert = str(tls_directory / f"{tailscale_hostname}.crt") if tailscale_hostname else ""
-    default_key = str(tls_directory / f"{tailscale_hostname}.key") if tailscale_hostname else ""
-    defaults = dict(project_root="",
-                    state_dir=str(Path.home() / ".local/state/zedlink"),
-                    bind=default_bind, url=default_url,
-                    cert=default_cert, key=default_key, zed_user_data_dir="")
-    prompts = dict(project_root="Project to open in patched Zed",
-                   state_dir="Private state directory",
-                   bind="Gateway bind address (private IP:port)",
-                   url="Phone HTTPS origin matching certificate and port",
-                   cert="TLS certificate PEM path", key="TLS private key PEM path",
-                   zed_user_data_dir="Existing Zed user data directory (blank for default profile)")
-    help_text = dict(
-        project_root="Full path of the project containing the native Agent thread you want on the phone.",
-        state_dir="Private local storage for the socket, gateway identity, and paired-device records.",
-        bind="Use the workstation's private VPN address. Tailscale uses an address in 100.64.0.0/10.",
-        url="Use the trusted certificate hostname, never a raw IP or an http:// address.",
-        cert="Full path to the certificate for the HTTPS hostname above.",
-        key="Full path to the matching private key; its permissions must be 0600.",
-        zed_user_data_dir="Press Enter for your normal Zed profile. Close other Zed windows before starting patched Zed if they use that profile.",
-    )
     print("\nZedLink connection setup")
-    print("Press Enter to keep a value shown in [brackets].")
-    print("This saves local paths and network settings; it does not copy model credentials.\n")
-    if tailscale_address:
-        print(f"Detected Tailscale address: {tailscale_address}")
-    if tailscale_hostname:
-        print(f"Detected Tailscale DNS name: {tailscale_hostname}")
-    current_route = primary_route(old) if old else {}
-    old_values = {
-        "project_root": old.get("project_root", ""),
-        "state_dir": old.get("state_dir", ""),
-        "bind": current_route.get("bind", ""),
-        "url": current_route.get("url", ""),
-        "cert": current_route.get("cert", ""),
-        "key": current_route.get("key", ""),
-        "zed_user_data_dir": old.get("zed_user_data_dir", ""),
+    current = primary_route(old) if old else None
+    provider = current["provider"] if current else choose_provider()
+    answers = {
+        "project_root": prompt_value("Project to open in patched Zed", old.get("project_root", "")),
+        "state_dir": prompt_value("Private state directory", old.get("state_dir", str(Path.home() / ".local/state/zedlink"))),
+        "zed_user_data_dir": prompt_value("Existing Zed user data directory (blank for default profile)",
+                                          old.get("zed_user_data_dir", ""), required=False),
     }
-    answers = {}
-    prompt_fields = list(prompts)
-    if tailscale_hostname:
-        prompt_fields.remove("cert")
-        prompt_fields.remove("key")
-        old_route_hostname = urlsplit(current_route.get("url", "")).hostname
-        answers["cert"] = (old_values.get("cert") if old_route_hostname == tailscale_hostname
-                           else "") or defaults["cert"]
-        answers["key"] = (old_values.get("key") if old_route_hostname == tailscale_hostname
-                          else "") or defaults["key"]
-        print("Certificate paths are managed automatically for the detected Tailscale hostname.")
-        print(f"  Certificate: {answers['cert']}")
-        print(f"  Private key: {answers['key']}")
-    for field in prompt_fields:
-        label = prompts[field]
-        current = old_values.get(field) or defaults[field]
-        print(f"\n{label}")
-        print(f"  {help_text[field]}")
-        while True:
-            suffix = f" [{current}]" if current else ""
-            answer = input(f"{label}{suffix}: ").strip() or current
-            if field == "project_root" and not answer:
-                print("  A project path is required. Example: /home/you/Documents/my-project")
-                continue
-            answers[field] = answer
-            break
-    route_hostname = urlsplit(answers["url"]).hostname
-    if tailscale_hostname and route_hostname != tailscale_hostname:
-        for field in ("cert", "key"):
-            label = prompts[field]
-            current = old_values.get(field, "")
-            print(f"\n{label}")
-            print(f"  {help_text[field]}")
-            suffix = f" [{current}]" if current else ""
-            answers[field] = input(f"{label}{suffix}: ").strip() or current
-    cert_path = Path(answers["cert"]).expanduser()
-    key_path = Path(answers["key"]).expanduser()
-    if tailscale_hostname and route_hostname == tailscale_hostname:
-        ensure_tailscale_certificate(cert_path, key_path, tailscale_hostname)
-    route_id = current_route.get("id", "tailscale" if route_hostname == tailscale_hostname else "primary")
-    updated_route = {
-        "id": route_id,
-        "label": current_route.get("label", "Tailscale" if route_hostname == tailscale_hostname else "Primary route"),
-        "provider": current_route.get("provider", "tailscale" if route_hostname == tailscale_hostname else "custom"),
-        "kind": current_route.get("kind", "direct_tls"),
-        "bind": answers["bind"],
-        "url": answers["url"],
-        "cert": answers["cert"],
-        "key": answers["key"],
-        "enabled": True,
-    }
+    updated_route = prompt_route(old or {"routes": []}, provider, current=current, primary=True)
+    route_id = updated_route["id"]
     routes = [route for route in old.get("routes", []) if route["id"] != route_id]
     routes.insert(0, updated_route)
     data = {
@@ -1328,6 +1305,12 @@ def configure() -> None:
     elif old and len(old["targets"]) > 1:
         raise ValueError("Changing the default folder or state directory would discard registered projects. "
                          "Use Projects and Windows to register this folder instead.")
+    data = validate(data)
+    if not old:
+        private_directory(Path(data["state_dir"]))
+        template = write_frontend_template(primary_route(data), Path(data["state_dir"]))
+        if template:
+            print(f"Frontend template: {template}")
     save_config(data)
     sync_zed_settings(data)
     enable_certificate_renewal_during_setup(data)
@@ -1392,15 +1375,17 @@ def netbird_defaults() -> tuple[str | None, str | None]:
         status = json.loads(subprocess.check_output(
             ["netbird", "status", "--json"], text=True, timeout=4,
             stderr=subprocess.DEVNULL))
-        address = str(status.get("netbirdIp", "")).strip()
-        hostname = str(status.get("fqdn", "")).rstrip(".")
-        if address:
-            ipaddress.ip_address(address)
-            return address, hostname or None
-    except (FileNotFoundError, ValueError, json.JSONDecodeError,
+        return netbird_address(status)
+    except (OSError, ValueError, json.JSONDecodeError,
             subprocess.CalledProcessError, subprocess.TimeoutExpired):
         pass
     return None, None
+
+
+def wireguard_defaults() -> tuple[str | None, str | None]:
+    addresses = wireguard_addresses()
+    # Choosing the wrong interface would silently select a different network.
+    return (addresses[0], None) if len(addresses) == 1 else (None, None)
 
 
 def next_route_port(data: dict) -> int:
@@ -1420,7 +1405,13 @@ def prompt_value(label: str, default: str = "", required: bool = True) -> str:
         print("  A value is required.")
 
 
-def write_frontend_template(route: dict, state: Path) -> Path | None:
+def valid_dns_name(host: str) -> bool:
+    return len(host) <= 253 and all(
+        re.fullmatch(r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?", part)
+        for part in host.split("."))
+
+
+def write_frontend_template(route: dict, state: Path, *, tunnel_host: str | None = None) -> Path | None:
     if route["provider"] not in ("cloudflare", "ssh-reverse", "ssh-local"):
         return None
     directory = state / "frontends" / route["id"]
@@ -1430,13 +1421,25 @@ def write_frontend_template(route: dict, state: Path) -> Path | None:
     public_hostname = urlsplit(route["url"]).hostname
     origin_name = route.get("origin_tls_name", public_hostname)
     if route["provider"] == "cloudflare":
+        if tunnel_host is not None:
+            if not valid_dns_name(tunnel_host) or tunnel_host.lower() == public_hostname:
+                raise ValueError("Enter a separate Tunnel DNS hostname without a scheme or path")
+            # Regenerating must preserve any reviewed local secrets or edits.
+            directory = Path(tempfile.mkdtemp(prefix="worker-", dir=directory))
+            source = ROOT / "deploy/cloudflare-worker"
+            config = json.loads((source / "wrangler.jsonc").read_text(encoding="utf-8"))
+            config["vars"].update(ZEDLINK_PUBLIC_ORIGIN=route["url"], ZEDLINK_ORIGIN=f"https://{tunnel_host}")
+            for filename in ("worker.mjs", "README.md"):
+                write_private_text(directory / filename, (source / filename).read_text(encoding="utf-8"))
+            write_private_text(directory / "wrangler.jsonc", json.dumps(config, indent=2) + "\n")
         content = f"""# Replace the two placeholders after creating a named Cloudflare Tunnel.
 # Protect {route['url']} with a Cloudflare Access self-hosted application.
+{f'# Restrict {tunnel_host} to the Worker service token. Review README.md.' if tunnel_host else '# Direct browser route without a Worker.'}
 tunnel: REPLACE_WITH_TUNNEL_UUID
 credentials-file: /private/path/REPLACE_WITH_TUNNEL_UUID.json
 ingress:
-  - hostname: {public_hostname}
-    service: https://{address}:{port}
+  - hostname: {tunnel_host or public_hostname}
+    service: https://{format_host(str(address))}:{port}
     originRequest:
       originServerName: {origin_name}
       connectTimeout: 10s
@@ -1444,8 +1447,9 @@ ingress:
 """
         path = directory / "cloudflared.yml"
     elif route["provider"] == "ssh-reverse":
+        public_port = urlsplit(route["url"]).port or 443
         content = f"""# VPS Caddyfile. The reverse SSH port stays on VPS loopback.
-{public_hostname} {{
+https://{public_hostname}:{public_port} {{
     reverse_proxy https://127.0.0.1:{port} {{
         transport http {{
             tls_server_name {origin_name}
@@ -1455,83 +1459,93 @@ ingress:
 
 # Workstation command template. Replace USER and VPS_HOST.
 # ssh -N -T -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 \\
-#   -o ServerAliveCountMax=3 -R 127.0.0.1:{port}:127.0.0.1:{port} USER@VPS_HOST
+#   -o ServerAliveCountMax=3 -o StrictHostKeyChecking=yes -R 127.0.0.1:{port}:{format_host(str(address))}:{port} USER@VPS_HOST
 """
         path = directory / "Caddyfile"
     else:
         content = f"""Open an SSH local forward from the client computer:
 
 ssh -N -T -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 \\
-  -o ServerAliveCountMax=3 -L {port}:127.0.0.1:{port} USER@ZED_WORKSTATION
+  -o ServerAliveCountMax=3 -o StrictHostKeyChecking=yes -L 127.0.0.1:{port}:{format_host(str(address))}:{port} USER@ZED_WORKSTATION
 
 Map {public_hostname} to 127.0.0.1 on that client, then open {route['url']}.
 The hostname must match the configured TLS certificate. Keep strict host-key checking enabled.
 """
         path = directory / "README.txt"
-    path.write_text(content, encoding="utf-8")
-    os.chmod(path, 0o600)
+    if path.exists():
+        path = Path(tempfile.mkdtemp(prefix="frontend-", dir=directory)) / path.name
+    write_private_text(path, content)
     return path
 
 
-def add_route(data: dict) -> dict:
+def choose_provider() -> str:
     print("\nConnection providers")
     keys = list(PROVIDERS)
     for index, key in enumerate(keys, 1):
         print(f"{index}. {PROVIDERS[key]}")
-    choice = prompt_value("Provider number")
+    choice = prompt_value("Provider number", "1")
     if not choice.isdigit() or not 1 <= int(choice) <= len(keys):
         raise ValueError("invalid provider number")
-    provider = keys[int(choice) - 1]
-    existing = {route["id"] for route in data["routes"]}
-    identifier = provider
-    counter = 2
-    while identifier in existing:
-        identifier = f"{provider}-{counter}"
-        counter += 1
-    identifier = prompt_value("Route ID", identifier)
-    label = prompt_value("Display name", PROVIDERS[provider])
-    port = next_route_port(data)
-    address = None
-    hostname = None
-    if provider in ("tailscale", "headscale"):
-        address, hostname = tailscale_defaults()
-    elif provider == "netbird":
-        address, hostname = netbird_defaults()
-    if provider in PROXY_PROVIDERS or provider == "ssh-local":
-        address = "127.0.0.1"
-    bind = prompt_value("Private or loopback listener IP:port",
-                        f"{address}:{port}" if address else "")
-    if provider in PROXY_PROVIDERS:
-        url = prompt_value("Public trusted HTTPS origin")
+    return keys[int(choice) - 1]
+
+
+def prompt_route(data: dict, provider: str, *, current=None, primary=False) -> dict:
+    current = current or {}
+    print(f"Setting up {PROVIDERS[provider]}")
+    identifier = current.get("id", provider)
+    label = current.get("label", PROVIDERS[provider])
+    if not primary:
+        existing = {route["id"] for route in data["routes"]}
+        counter = 2
+        while identifier in existing:
+            identifier = f"{provider}-{counter}"
+            counter += 1
+        identifier = prompt_value("Route ID", identifier)
+        label = prompt_value("Display name", label)
+    port = split_bind(current["bind"])[1] if current else next_route_port(data)
+    address, hostname = provider_defaults(provider)
+    kind = current.get("kind", "proxy_tls" if provider in PROXY_PROVIDERS else "direct_tls")
+    print(PROVIDER_HELP[provider])
+    if provider == "cloudflare":
+        print("For a Worker, enter its public URL here. The Tunnel uses a separate hostname.")
+    if provider in ("netbird", "wireguard", "zerotier", "headscale", "tailscale") and not address:
+        print("No unique private address detected. Enter the intended VPN listener manually.")
+    default_bind = f"{format_host(address)}:{port}" if address else ""
+    bind = prompt_value("Private or loopback listener IP:port", current.get("bind", default_bind))
+    _, port = split_bind(bind)
+    suggested_url = f"https://{hostname}:{port}" if hostname else ""
+    url = prompt_value("Public trusted HTTPS origin" if kind == "proxy_tls" else "Trusted HTTPS origin",
+                       current.get("url", suggested_url))
+    client_host, _ = validate_origin(url)
+    origin_name = None
+    if kind == "proxy_tls":
+        origin_name = prompt_value("Hostname covered by the local origin certificate",
+                                   current.get("origin_tls_name", ""))
+    if provider == "tailscale" and hostname and client_host == hostname:
+        tls = config_path().parent / "tls"
+        cert = current.get("cert", str(tls / f"{hostname}.crt"))
+        key = current.get("key", str(tls / f"{hostname}.key"))
+        ensure_tailscale_certificate(Path(cert), Path(key), hostname)
     else:
-        suggested_url = f"https://{hostname}:{port}" if hostname else ""
-        url = prompt_value("Trusted HTTPS origin", suggested_url)
-    primary = primary_route(data)
-    cert = prompt_value("TLS certificate PEM path", primary["cert"])
-    key = prompt_value("TLS private key PEM path", primary["key"])
-    route = {
-        "id": identifier,
-        "label": label,
-        "provider": provider,
-        "kind": "proxy_tls" if provider in PROXY_PROVIDERS else "direct_tls",
-        "bind": bind,
-        "url": url,
-        "cert": cert,
-        "key": key,
-        "enabled": True,
-    }
-    if provider in PROXY_PROVIDERS:
-        route["origin_tls_name"] = prompt_value(
-            "Hostname covered by the local origin certificate",
-            urlsplit(primary["url"]).hostname or "")
+        print(f"The certificate must cover {origin_name or client_host}. Check trust on the connecting device.")
+        cert = prompt_value("TLS certificate PEM path", current.get("cert", ""))
+        key = prompt_value("TLS private key PEM path", current.get("key", ""))
+    enabled = primary or prompt_value("Enable this listener on gateway restart? (y/N)", "n").lower() == "y"
+    route = validate_route(dict(id=identifier, label=label, provider=provider, kind=kind, bind=bind,
+                                url=url, cert=cert, key=key, enabled=enabled,
+                                origin_tls_name=origin_name or ""))
+    check_route_certificate(route)
+    return route
+
+
+def add_route(data: dict) -> dict:
+    route = prompt_route(data, choose_provider())
     updated = dict(data)
     updated["routes"] = data["routes"] + [route]
     updated = validate(updated)
-    template = write_frontend_template(
-        next(item for item in updated["routes"] if item["id"] == identifier),
-        Path(updated["state_dir"]))
+    template = write_frontend_template(route, Path(updated["state_dir"]))
     save_config(updated)
-    print(f"Added enabled listener definition: {label}")
+    print(f"Added {'enabled' if route['enabled'] else 'disabled'} listener definition: {route['label']}")
     print("The provider route remains unavailable until its VPN, connector, tunnel, or SSH path is configured.")
     if template:
         print(f"Frontend template: {template}")
@@ -1547,14 +1561,14 @@ def manage_routes(data: dict) -> None:
             flags.append("primary")
         flags.append("enabled" if route["enabled"] else "disabled")
         print(f"{index}. {route['label']} [{route['provider']}] {route['url']} -> {route['bind']} ({', '.join(flags)})")
-    print("\na. Add route\nt. Toggle enabled\np. Make primary\nr. Remove route\ng. Generate frontend template\nEnter. Exit")
+    print("\na. Add route\nt. Toggle enabled\np. Make primary\nr. Remove route\ng. Generate frontend template\nw. Generate Cloudflare Worker and Tunnel templates\nEnter. Exit")
     action = input("Action: ").strip().lower()
     if not action:
         return
     if action == "a":
         add_route(data)
         return
-    if action not in ("t", "p", "r", "g"):
+    if action not in ("t", "p", "r", "g", "w"):
         raise ValueError("invalid route action")
     choice = prompt_value("Route number")
     if not choice.isdigit() or not 1 <= int(choice) <= len(data["routes"]):
@@ -1565,24 +1579,28 @@ def manage_routes(data: dict) -> None:
     updated["routes"] = [dict(item) for item in data["routes"]]
     if action == "t":
         updated["routes"][index]["enabled"] = not route["enabled"]
+        check_route_certificate(updated["routes"][index])
     elif action == "p":
         if not route["enabled"]:
             raise ValueError("enable the route before making it primary")
+        check_route_certificate(route)
         updated["primary_route_id"] = route["id"]
     elif action == "r":
         if len(updated["routes"]) == 1:
             raise ValueError("cannot remove the only route")
+        if updated["primary_route_id"] == route["id"]:
+            raise ValueError("Choose another enabled primary route before removing this one")
         if input(f"Type REMOVE to delete {route['label']}: ").strip() != "REMOVE":
             return
         updated["routes"].pop(index)
-        if updated["primary_route_id"] == route["id"]:
-            enabled = next((item for item in updated["routes"] if item["enabled"]), None)
-            if enabled is None:
-                updated["routes"][0]["enabled"] = True
-                enabled = updated["routes"][0]
-            updated["primary_route_id"] = enabled["id"]
     else:
-        template = write_frontend_template(route, Path(data["state_dir"]))
+        tunnel_host = None
+        if action == "w":
+            if route["provider"] != "cloudflare":
+                raise ValueError("Choose a Cloudflare Tunnel + Access profile")
+            print(f"Public Worker origin is {route['url']}. Cloudflare terminates TLS.")
+            tunnel_host = prompt_value("Separate Access-protected Tunnel hostname")
+        template = write_frontend_template(route, Path(data["state_dir"]), tunnel_host=tunnel_host)
         if template is None:
             raise ValueError("this route does not use a generated frontend template")
         print(f"Frontend template: {template}")
@@ -1822,28 +1840,88 @@ def choose_route(data: dict) -> dict:
     return enabled[int(answer) - 1]
 
 
-def check_routes(data: dict) -> None:
+def pairing_command(route: dict, state: Path, mode: str | None) -> list[str]:
+    command = [sys.executable, str(ROOT / "tools/pair_phone.py"), route["url"], str(state / "gateway")]
+    if mode:
+        command += ["--mode", mode]
+    if route["provider"] == "cloudflare":
+        # Access can redirect before ZedLink can remove the URL fragment.
+        command.append("--manual-code")
+    return command
+
+
+def listener_problem(route: dict, listeners: list | None) -> str | None:
+    if listeners is None:
+        return None  # Older gateways only report identity and device count.
+    for listener in listeners:
+        if (listener["id"] == route["id"] and listener["url"] == route["url"]
+                and split_bind(listener["bind"]) == split_bind(route["bind"])):
+            if listener["bound"] is True:
+                return None
+            return "Waiting for the configured address. Check the interface and port. The gateway will retry."
+    return "The running gateway has different listener settings. Restart it to apply this profile."
+
+
+def check_route(route: dict, expected: str | None, listeners=None) -> dict:
+    problem = listener_problem(route, listeners)
+    if problem:
+        return {"host_ready": False, "phone_verified": False, "checks": [
+            {"check": "listener", "status": "fail", "detail": problem}]}
+    if route.get("provider") == "ssh-local":
+        result = endpoint_check(route, expected, local_origin=True)
+        result["origin_ready"] = result["host_ready"]
+        result["checks"].append({"check": "client_forward", "status": "unknown",
+                                 "detail": "Test the SSH forward and HTTPS name on the client."})
+        return result
+    result = endpoint_check(route, expected)
+    if route["kind"] == "proxy_tls":
+        local = endpoint_check(route, expected, local_origin=True)
+        result["origin_ready"] = local["host_ready"]
+        result["origin_elapsed_ms"] = local.get("elapsed_ms")
+        result["origin_certificate_expires_at"] = local.get("certificate_expires_at")
+        for row in local["checks"]:
+            if row["check"] == "expiry":
+                result["checks"].insert(0, {**row, "check": "origin_expiry"})
+        result["checks"].insert(0, {
+            "check": "loopback_origin", "status": local["checks"][-1]["status"],
+            "detail": "Verified local gateway over TLS" if local["host_ready"] else local["checks"][-1]["detail"],
+        })
+        result["host_ready"] = result["host_ready"] and result["origin_ready"]
+    return result
+
+
+def route_checks(data: dict) -> list[dict]:
     expected = None
+    listeners = None
     try:
-        expected = admin(Path(data["state_dir"]), "devices")["gateway_id"]
+        local = admin(Path(data["state_dir"]), "devices")
+        expected = local["gateway_id"]
+        listeners = local.get("listeners")
     except (OSError, subprocess.CalledProcessError, ValueError, KeyError):
         pass
+    results = []
     for route in data["routes"]:
         if not route["enabled"]:
-            print(f"SKIP {route['label']}: disabled")
-            continue
-        try:
-            result = subprocess.run(
-                ["curl", "--silent", "--show-error", "--fail", "--max-time", "8",
-                 f"{route['url']}/v1/gateway"], check=True, capture_output=True, text=True)
-            identity = json.loads(result.stdout)["gateway_id"]
-            if expected and identity != expected:
-                print(f"FAIL {route['label']}: gateway identity mismatch")
-            else:
-                print(f"PASS {route['label']}: TLS, HTTPS, and gateway identity")
-        except (FileNotFoundError, subprocess.CalledProcessError, json.JSONDecodeError, KeyError) as error:
-            detail = error.stderr.strip() if isinstance(error, subprocess.CalledProcessError) else str(error)
-            print(f"FAIL {route['label']}: {detail}")
+            result = {"host_ready": False, "phone_verified": False, "checks": [
+                {"check": "route", "status": "skip", "detail": "Disabled"}]}
+        else:
+            result = check_route(route, expected, listeners)
+        provider = route.get("provider", "custom")
+        if route["enabled"] and not result["host_ready"]:
+            result["checks"].append({"check": "provider", "status": "hint", "detail": PROVIDER_HELP[provider]})
+        results.append({"id": route["id"], "label": route["label"], "provider": provider,
+                        "enabled": route["enabled"], "primary": route["id"] == data.get("primary_route_id"),
+                        **result})
+    return results
+
+
+def check_routes(data: dict) -> None:
+    for result in route_checks(data):
+        timing = f" · {result['elapsed_ms']} ms" if "elapsed_ms" in result else ""
+        print(f"{result['label']} [{result['provider']}]{timing}")
+        for row in result["checks"]:
+            print(f"  {row['status'].upper()} {row['check']}: {row['detail']}")
+    print("Workstation checks only. Device pairing, WSS, and a physical-phone round trip need separate tests.")
 
 
 def check_selected_connection(data: dict, settings: dict) -> str:
@@ -1858,26 +1936,19 @@ def check_selected_connection(data: dict, settings: dict) -> str:
         raise ValueError("enable and save this connection before checking it")
 
     try:
-        expected_gateway_id = admin(Path(data["state_dir"]), "devices")["gateway_id"]
+        local = admin(Path(data["state_dir"]), "devices")
+        expected_gateway_id = local["gateway_id"]
     except (OSError, subprocess.CalledProcessError, ValueError, KeyError) as error:
         raise ValueError("the local ZedLink gateway is unavailable") from error
 
-    try:
-        result = subprocess.run(
-            ["curl", "--silent", "--show-error", "--fail", "--max-time", "5",
-             f"{route['url']}/v1/gateway"],
-            check=True, capture_output=True, text=True)
-        gateway_id = json.loads(result.stdout)["gateway_id"]
-    except FileNotFoundError as error:
-        raise ValueError("curl is required to check the connection") from error
-    except subprocess.CalledProcessError as error:
-        detail = error.stderr.strip() or "HTTPS request failed"
-        raise ValueError(detail) from error
-    except (json.JSONDecodeError, KeyError) as error:
-        raise ValueError("endpoint did not return a ZedLink gateway identity") from error
-    if gateway_id != expected_gateway_id:
-        raise ValueError("endpoint belongs to a different ZedLink gateway")
-    return f"{route['label']} passed trusted TLS, HTTPS, and gateway identity checks."
+    result = check_route(route, expected_gateway_id, local.get("listeners"))
+    if not result["host_ready"]:
+        raise ValueError(" ".join(row["detail"] for row in result["checks"]
+                                  if row["status"] != "pass" or row["check"] == "loopback_origin"))
+    if route["provider"] == "ssh-local":
+        return f"{route['label']} passed local TLS and identity checks. Test the SSH forward on the client."
+    return (f"{route['label']} passed trusted TLS, HTTPS, and gateway identity checks. "
+            "Device authorization and live updates still require a paired-client test.")
 
 
 def stop_gateway(state: Path) -> bool:
@@ -1897,7 +1968,8 @@ def stop_gateway(state: Path) -> bool:
     raise ValueError("gateway did not stop within five seconds")
 
 
-def admin(state: Path, action: str, identifier: str | None = None, access: str | None = None) -> dict:
+def admin(state: Path, action: str, identifier: str | None = None, access: str | None = None,
+          lifetime: str | None = None) -> dict:
     if not GATEWAY.is_file():
         raise ValueError("build the gateway first (ZedLink: Install / build)")
     command = [str(GATEWAY), "admin", str(state / "gateway"), action]
@@ -1905,10 +1977,26 @@ def admin(state: Path, action: str, identifier: str | None = None, access: str |
         command.append(identifier)
     if access:
         command.append(access)
+    if lifetime:
+        command.append(lifetime)
     try:
         return json.loads(subprocess.check_output(command, text=True, stderr=subprocess.DEVNULL, timeout=8))
     except subprocess.TimeoutExpired as error:
         raise ValueError("Gateway management request timed out. Refresh status before retrying.") from error
+
+
+def configure_device_policy(data: dict, identifier: str, projects: str, lifetime: str) -> dict:
+    identifier = str(uuid.UUID(identifier))
+    if projects not in ("all", "none"):
+        selected = projects.removeprefix("only:").split(",")
+        if not projects.startswith("only:") or not set(selected) <= {row["id"] for row in data["targets"]}:
+            raise ValueError("Choose all, none or only:ID,ID using registered target IDs")
+    if lifetime != "never" and (not lifetime.isdecimal() or not 1 <= int(lifetime) <= 31536000):
+        raise ValueError("Choose never or an authorization lifetime from 1 to 31536000 seconds")
+    result = admin(Path(data["state_dir"]), "device-policy", identifier, projects, lifetime)
+    if result.get("updated") is not True:
+        raise ValueError("Device policy was not saved. Check the paired device and running gateway version.")
+    return result
 
 
 def paired_devices(state: Path) -> dict:
@@ -2013,20 +2101,14 @@ def diagnose(data: dict) -> None:
             continue
         certificate = Path(route["cert"])
         key = Path(route["key"])
-        hostname = urlsplit(route["url"]).hostname or ""
+        hostname = route.get("origin_tls_name") or urlsplit(route["url"]).hostname or ""
         route_ok, route_detail = certificate_health(certificate, key, hostname, require_trust=route["provider"] == "tailscale")
         report(route_ok, f"TLS route {route['label']}", route_detail)
 
-    socket_path = state / "probe/zedlink.sock"
-    try:
-        subprocess.run(
-            [sys.executable, str(ROOT / "tools/zedlink_probe_client.py"),
-             "--socket", str(socket_path), "info"],
-            check=True, timeout=3, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        bridge_ok = True
-    except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
-        bridge_ok = False
-    report(bridge_ok, "Native bridge", "patched Zed is connected")
+    bridges = bridge_status(data["targets"])
+    for target, online in zip(data["targets"], bridges):
+        print(f"INFO  {target['label']} [{target['id']}]: {'connected' if online else 'offline'}")
+    report(any(bridges), "Native bridge", f"{sum(bridges)} of {len(bridges)} registered targets connected")
 
     try:
         devices = admin(state, "devices")["devices"]
@@ -2040,6 +2122,21 @@ def diagnose(data: dict) -> None:
     print("INFO  Model provider: owned and tested by the selected Agent thread inside Zed")
     if failures:
         raise ValueError(f"diagnostics found {failures} problem(s); run 'ZedLink: Repair setup'")
+
+
+def bridge_status(targets: list[dict]) -> list[bool]:
+    def connected(target: dict) -> bool:
+        try:
+            output = subprocess.check_output(
+                [sys.executable, str(ROOT / "tools/zedlink_probe_client.py"),
+                 "--socket", target["probe"], "info"], timeout=3, stderr=subprocess.DEVNULL)
+            info = json.loads(output)["result"]
+            return bool(info.get("instance_id") and info.get("epoch"))
+        except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError, AttributeError):
+            return False
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        return list(pool.map(connected, targets))
 
 
 def repair(data: dict) -> None:
@@ -2075,7 +2172,7 @@ def repair(data: dict) -> None:
     print("Restart patched Zed once if it was open so the updated bridge settings take effect.")
 
 
-def local_gateway_status(state: Path) -> tuple[str, str | None, int]:
+def local_gateway_status(state: Path, *, details: dict | None = None) -> tuple[str, str | None, int]:
     """Read the gateway's existing devices response without requiring a matching CLI build."""
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as stream:
@@ -2093,6 +2190,8 @@ def local_gateway_status(state: Path) -> tuple[str, str | None, int]:
             if not isinstance(payload, dict) or not isinstance(payload.get("devices"), list):
                 raise ValueError("Invalid status")
             identifier = str(uuid.UUID(str(payload.get("gateway_id"))))
+            if details is not None and isinstance(payload.get("listeners"), list):
+                details["listeners"] = payload["listeners"]
             return "online", identifier, len(payload["devices"])
     except (OSError, ValueError):
         # A timeout, permission error or malformed reply is not evidence of a stopped process.
@@ -2100,13 +2199,14 @@ def local_gateway_status(state: Path) -> tuple[str, str | None, int]:
 
 
 def primary_https_status(route: dict, expected: str | None) -> str:
-    if not route["enabled"]:
+    if not route["enabled"] or route.get("provider") == "ssh-local":
         return "unchecked"
     try:
         result = subprocess.run(
             ["curl", "-q", "--silent", "--fail", "--proto", "=https", "--max-time", "3",
-             "--max-filesize", "65536", f"{route['url']}/v1/gateway"],
-            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=4)
+             "--noproxy", "*", "--max-filesize", "16384", "--write-out", "\\n%{http_code}",
+             f"{route['url']}/v1/gateway"],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=4, text=True, errors="replace")
     except subprocess.TimeoutExpired:
         return "unreachable"
     except OSError:
@@ -2116,11 +2216,15 @@ def primary_https_status(route: dict, expected: str | None) -> str:
     if result.returncode:
         return "unreachable"
     try:
-        response = json.loads(result.stdout)
-        if not isinstance(response, dict):
+        body, _, status = result.stdout.rpartition("\n")
+        if status != "200":
+            return "invalid"
+        response = json.loads(body)
+        if (not isinstance(response, dict) or type(response.get("version")) is not int
+                or response["version"] != 1):
             return "invalid"
         identity = str(uuid.UUID(str(response.get("gateway_id"))))
-    except ValueError:
+    except (ValueError, RecursionError):
         return "invalid"
     if expected is None:
         return "unverified"
@@ -2225,11 +2329,14 @@ def gateway_status(data: dict) -> dict:
             "attention": attention,
         }
 
-    admin_state, gateway_id, paired_devices = local_gateway_status(state)
+    details = {}
+    admin_state, gateway_id, paired_devices = local_gateway_status(state, details=details)
+    listeners = details.get("listeners")
+    primary = primary_route(data)
     with ThreadPoolExecutor(max_workers=5) as pool:
-        route_check = pool.submit(primary_https_status, primary_route(data), gateway_id)
+        route_check = None if listener_problem(primary, listeners) else pool.submit(primary_https_status, primary, gateway_id)
         targets = list(pool.map(inspect_target, data["targets"]))
-        https_state = route_check.result()
+        https_state = route_check.result() if route_check else "unreachable"
     try:
         loaded = json.loads((state / "gateway/targets.json").read_text(encoding="utf-8"))
         projects_pending = loaded != {"version": 1, "targets": data["targets"]}
@@ -2246,6 +2353,7 @@ def gateway_status(data: dict) -> dict:
             "bind": route["bind"],
             "enabled": route["enabled"],
             "primary": route["id"] == data["primary_route_id"],
+            "bound": None if listeners is None else listener_problem(route, listeners) is None,
         })
 
     return {
@@ -2355,17 +2463,20 @@ def main() -> None:
                                            "install-renewal", "renewal-status",
                                            "renew-certificates", "remove-renewal",
                                            "manage-routes", "manage-targets", "workspace-access", "add-project", "remove-project", *AUTOMATION_ACTIONS,
-                                           "check-routes", "status", "status-json", "start-zed",
+                                           "check-routes", "check-routes-json", "status", "status-json", "start-zed",
                                            "start-gateway", "restart-gateway", "stop-gateway", "configure-apns", "check-apns",
                                            "start-gateway-detached", "restart-gateway-detached",
                                            "install-launcher", "remove-launcher",
                                            "install-cli", "remove-cli",
                                            "pair", "pair-browser", "pair-terminal", "pair-primary", "pair-primary-terminal",
                                            "devices", "devices-json", "view-device", "control-device", "revoke",
+                                           "device-policy", "access-history",
                                            "revoke-device", "diagnose", "memory", "repair",
                                            "save-connection", "select-connection",
                                            "detect-connection", "check-connection"))
     parser.add_argument("project_root", nargs="?")
+    parser.add_argument("--targets", help="Device scope: all, none or only:ID,ID")
+    parser.add_argument("--lifetime", help="Device authorization duration in seconds, or never")
     args = parser.parse_args()
     try:
         if args.action in {"install-login", "remove-login", "login-status"}:
@@ -2471,7 +2582,7 @@ def main() -> None:
             sync_zed_settings(updated)
             restart_gateway_detached()
             route = primary_route(updated)
-            print(f"Saved and activated {route['label']} ({route['provider']}).")
+            print(f"Saved {route['label']} ({route['provider']}). Restart requested. Use Check Connection to verify readiness.")
         elif args.action == "check-connection":
             print(check_selected_connection(data, read_zed_settings(data)))
         elif args.action == "select-connection":
@@ -2480,13 +2591,15 @@ def main() -> None:
             sync_zed_settings(updated)
             restart_gateway_detached()
             route = primary_route(updated)
-            print(f"Activated {route['label']} ({route['provider']}).")
+            print(f"Selected {route['label']} ({route['provider']}). Restart requested. Use Check Connection to verify readiness.")
         elif args.action == "diagnose":
             diagnose(data)
         elif args.action == "repair":
             repair(data)
         elif args.action == "check-routes":
             check_routes(data)
+        elif args.action == "check-routes-json":
+            print(json.dumps({"routes": route_checks(data)}))
         elif args.action == "status":
             print(f"Default project: {data['project_root']}")
             print("Zed targets:")
@@ -2501,8 +2614,10 @@ def main() -> None:
                 if "project_root" in target and not health["online"]:
                     print("    Open this project in patched Zed and select /remote-control in its Agent thread.")
             print("Gateway routes:")
-            for route in data["routes"]:
+            for route in status["routes"]:
                 state_label = "enabled" if route["enabled"] else "disabled"
+                if route["bound"] is not None:
+                    state_label += ", bound" if route["bound"] else ", unbound"
                 primary_label = ", primary" if route["id"] == data["primary_route_id"] else ""
                 print(f"  {route['label']}: {route['url']} -> {route['bind']} ({state_label}{primary_label})")
             print(f"Patched Zed: {'built' if ZED.is_file() else 'not built'}")
@@ -2583,28 +2698,39 @@ def main() -> None:
                 print("Local gateway control socket is unavailable. Check the primary HTTPS route.")
         elif args.action in ("pair", "pair-browser", "pair-terminal"):
             route = choose_route(data) if args.action == "pair-terminal" else primary_route(data)
-            command = [sys.executable, str(ROOT / "tools/pair_phone.py"), route["url"],
-                       str(state / "gateway")]
-            if args.action != "pair":
-                command += ["--mode", args.action.removeprefix("pair-")]
-            subprocess.run(command, check=True)
+            mode = None if args.action == "pair" else args.action.removeprefix("pair-")
+            subprocess.run(pairing_command(route, state, mode), check=True)
         elif args.action in ("pair-primary", "pair-primary-terminal"):
-            route = primary_route(data)
-            subprocess.run([sys.executable, str(ROOT / "tools/pair_phone.py"), route["url"],
-                            str(state / "gateway"), "--mode",
-                            "terminal" if args.action == "pair-primary-terminal" else "browser"], check=True)
+            mode = "terminal" if args.action == "pair-primary-terminal" else "browser"
+            subprocess.run(pairing_command(primary_route(data), state, mode), check=True)
         elif args.action in ("view-device", "control-device"):
             identifier = str(uuid.UUID(args.project_root or ""))
             level = args.action.split("-")[0]
             if not admin(state, "access", identifier, level).get("updated"):
                 raise ValueError("device is no longer paired")
             print(f"Device access updated to {level}. Refresh the paired app.")
+        elif args.action == "device-policy":
+            if not args.project_root or not args.targets or not args.lifetime:
+                raise ValueError("Use device-policy DEVICE_ID --targets only:ID,ID --lifetime SECONDS")
+            configure_device_policy(data, args.project_root, args.targets, args.lifetime)
+            print("Device policy saved. Refresh the client to update its project list.")
+        elif args.action == "access-history":
+            history = admin(state, "access-history")
+            if "changes" not in history:
+                raise ValueError("The running gateway does not provide device access history")
+            for change in history["changes"]:
+                at = datetime.fromtimestamp(change["at"], timezone.utc)
+                print(f"{at.isoformat()}  {change['device_id']}  {change['action']}")
         elif args.action == "devices":
             result = paired_devices(state)
             print(f"Gateway {result['gateway_id']}")
             for device in result["devices"]:
                 level = "view" if device.get("read_only") else "control"
-                print(f"{device['id']}  {device['name']}  [{level}]")
+                targets = device.get("allowed_targets")
+                scope = "all" if targets is None else ", ".join(sorted(targets)) or "none"
+                deadline = device.get("expires_at")
+                expiry = datetime.fromtimestamp(deadline, timezone.utc).isoformat() if deadline else "never"
+                print(f"{device['id']}  {device['name']}  [{level}]  projects {scope}  expiry {expiry}")
             if not result["devices"]:
                 print("No paired devices.")
         elif args.action == "devices-json":

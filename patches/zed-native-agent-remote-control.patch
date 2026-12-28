@@ -8155,6 +8155,78 @@ index 35096898de..5a28e274b5 100644
 
  #[cfg(any(test, feature = "test-support"))]
  pub mod tests;
+diff --git a/crates/project/src/debugger/session.rs b/crates/project/src/debugger/session.rs
+index 87e5ce2d5f..8225ab88e3 100644
+--- a/crates/project/src/debugger/session.rs
++++ b/crates/project/src/debugger/session.rs
+@@ -692,6 +692,7 @@ pub struct OutputToken(pub usize);
+ pub struct Session {
+     pub state: SessionState,
+     active_snapshot: SessionSnapshot,
++    snapshot_generation: u64,
+     snapshots: VecDeque<SessionSnapshot>,
+     selected_snapshot_index: Option<usize>,
+     id: SessionId,
+@@ -875,6 +876,7 @@ impl Session {
+                 snapshots: VecDeque::with_capacity(DEBUG_HISTORY_LIMIT),
+                 selected_snapshot_index: None,
+                 active_snapshot: Default::default(),
++                snapshot_generation: 0,
+                 id: session_id,
+                 child_session_ids: HashSet::default(),
+                 parent_session,
+@@ -1694,6 +1696,7 @@ impl Session {
+             return;
+         }
+
++        let generation = self.snapshot_generation;
+         let request_map = self
+             .requests
+             .entry(std::any::TypeId::of::<T>())
+@@ -1706,7 +1709,21 @@ impl Session {
+                 &self.capabilities,
+                 &self.state,
+                 command,
+-                |this, result, cx| {
++                move |this, result, cx| {
++                    // Adapters can reuse frame IDs after a step. A late reply belongs
++                    // to the old stop even if the new snapshot has that same ID.
++                    if this.is_session_terminated
++                        || (generation != this.snapshot_generation
++                            && [
++                                TypeId::of::<ThreadsCommand>(),
++                                TypeId::of::<StackTraceCommand>(),
++                                TypeId::of::<ScopesCommand>(),
++                                TypeId::of::<VariablesCommand>(),
++                            ]
++                            .contains(&TypeId::of::<T>()))
++                    {
++                        return None;
++                    }
+                     process_result(this, result, cx);
+                     None
+                 },
+@@ -1780,6 +1797,10 @@ impl Session {
+     }
+
+     fn invalidate_generic(&mut self) {
++        self.snapshot_generation = self.snapshot_generation.wrapping_add(1);
++        self.invalidate_command_type::<StackTraceCommand>();
++        self.invalidate_command_type::<ScopesCommand>();
++        self.invalidate_command_type::<VariablesCommand>();
+         self.invalidate_command_type::<ModulesCommand>();
+         self.invalidate_command_type::<LoadedSourcesCommand>();
+         self.invalidate_command_type::<ThreadsCommand>();
+@@ -2608,6 +2629,9 @@ impl Session {
+                         return
+                     };
+
++                    if !this.active_snapshot.stack_frames.contains_key(&stack_frame_id) {
++                        return;
++                    }
+                     for scope in scopes.iter().filter(|scope| !scope.expensive) {
+                             this.variables(scope.variables_reference, cx);
+                     }
 diff --git a/crates/project/src/task_inventory.rs b/crates/project/src/task_inventory.rs
 index 1dff2482ad..141c16c42f 100644
 --- a/crates/project/src/task_inventory.rs

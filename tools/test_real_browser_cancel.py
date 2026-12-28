@@ -25,6 +25,7 @@ def main():
     parser.add_argument("--state-dir", type=Path, required=True)
     parser.add_argument("--socket", required=True)
     parser.add_argument("--fixture-url", default="http://127.0.0.1:54259")
+    parser.add_argument("--disposable-localhost", action="store_true")
     parser.add_argument("--allow-shared-gateway", action="store_true",
                         help="Explicitly permit testing a non-loopback gateway with existing pairings")
     args = parser.parse_args()
@@ -54,6 +55,10 @@ def main():
     devices_before = {device["id"] for device in admin("devices")["devices"]}
     code = admin("pair-short-code")["code"]
     options = FirefoxOptions()
+    if args.disposable_localhost:
+        if urlparse(args.base_url).hostname != "localhost" or args.allow_shared_gateway:
+            parser.error("Disposable certificates are limited to the isolated localhost fixture")
+        options.accept_insecure_certs = True
     options.add_argument("-headless")
     options.set_preference("network.proxy.type", 0)
     browser = webdriver.Firefox(service=FirefoxService("/usr/bin/geckodriver"), options=options)
@@ -63,20 +68,23 @@ def main():
         wait.until(lambda driver: driver.find_element(By.ID, "gateway-id").text == args.gateway_id)
         browser.find_element(By.ID, "pair-code").send_keys(code)
         browser.find_element(By.ID, "pair-button").click()
+        wait.until(lambda driver: driver.find_element(By.ID, "home-chat").is_displayed())
+        browser.find_element(By.ID, "home-chat").click()
         wait.until(lambda driver: driver.find_elements(By.CSS_SELECTOR, ".thread-item"))
         browser.find_element(By.CSS_SELECTOR, ".thread-item").click()
-        wait.until(lambda driver: driver.find_element(By.ID, "thread-title").text)
+        wait.until(lambda driver: driver.find_element(By.ID, "prompt").is_enabled()
+                   and driver.find_element(By.ID, "send").is_enabled())
         marker = "ZEDLINK_FIXTURE_BROWSER_STOP " + uuid.uuid4().hex
         browser.find_element(By.ID, "prompt").send_keys(marker)
         browser.find_element(By.ID, "send").click()
         wait.until(lambda driver: "Browser stop fixture" in driver.find_element(By.ID, "messages").text)
-        wait.until(lambda driver: driver.find_element(By.ID, "stop-turn").is_displayed())
+        wait.until(lambda driver: driver.find_element(By.ID, "send").get_attribute("data-mode") == "stop")
         active = rpc(args.socket, "thread.snapshot", {"thread_id": thread_id})
         turn_id = active["current_turn_id"]
         if turn_id is None:
             raise RuntimeError("native turn finished before browser Stop")
-        browser.find_element(By.ID, "stop-turn").click()
-        wait.until(lambda driver: "Stop requested" in driver.find_element(By.ID, "notice").text)
+        browser.find_element(By.ID, "send").click()
+        wait.until(lambda driver: driver.find_element(By.ID, "send").get_attribute("data-mode") == "send")
         time.sleep(0.4)
         settled = rpc(args.socket, "thread.snapshot", {"thread_id": thread_id})
         time.sleep(1.5)

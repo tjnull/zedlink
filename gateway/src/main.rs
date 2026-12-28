@@ -110,7 +110,6 @@ struct Gateway(Arc<Inner>);
 struct Inner {
     directory: PathBuf,
     targets: std::sync::RwLock<Vec<ProbeTarget>>,
-    route_origins: Vec<String>,
     tls_identities: Vec<TlsIdentity>,
     persisted: Mutex<Persisted>,
     visible_notice_scopes: Mutex<HashMap<ThreadScope, String>>,
@@ -141,6 +140,9 @@ struct ApnsProvider {
 #[derive(Clone)]
 struct TlsIdentity {
     id: String,
+    url: Option<String>,
+    bind: SocketAddr,
+    bound: Arc<std::sync::atomic::AtomicBool>,
     cert: PathBuf,
     key: PathBuf,
     config: RustlsConfig,
@@ -149,6 +151,8 @@ struct TlsIdentity {
 struct Persisted {
     gateway_id: Uuid,
     devices: Vec<Device>,
+    #[serde(default)]
+    access_history: Vec<AccessChange>,
     #[serde(default)]
     vapid_private_key: String,
     #[serde(default)]
@@ -167,7 +171,49 @@ struct ApnsDevice {
     environment: String,
 }
 #[derive(Clone, Serialize, Deserialize)]
+struct AccessChange {
+    at: u64,
+    device_id: Uuid,
+    action: String,
+}
+
+impl Persisted {
+    fn record_access(&mut self, device_id: Uuid, action: &str) {
+        self.access_history.push(AccessChange {
+            at: unix_seconds(),
+            device_id,
+            action: action.to_owned(),
+        });
+        self.access_history
+            .drain(..self.access_history.len().saturating_sub(128));
+    }
+}
+
+#[derive(Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+struct DevicePolicy {
+    targets: Option<HashMap<String, PathBuf>>,
+    expires_at: Option<u64>,
+}
+
+impl DevicePolicy {
+    fn active(&self) -> bool {
+        self.expires_at
+            .is_none_or(|deadline| unix_seconds() < deadline)
+    }
+
+    fn allows(&self, target: &ProbeTarget) -> bool {
+        self.active()
+            && self
+                .targets
+                .as_ref()
+                .is_none_or(|allowed| allowed.get(&target.id) == Some(&target.probe))
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 struct Device {
+    #[serde(default)]
+    policy: DevicePolicy,
     #[serde(default)]
     preferences: notices::Preferences,
     #[serde(default)]
@@ -375,34 +421,40 @@ async fn run_gateway(
         bail!("another ZedLink gateway already owns this state directory");
     }
     let mut addresses = HashSet::new();
+    let mut ids = HashSet::new();
     for listener in &listeners {
         validate_listener(listener)?;
+        if !ids.insert(listener.id.clone()) {
+            bail!("duplicate listener id");
+        }
         if !addresses.insert(listener.bind) {
             bail!("duplicate listener address: {}", listener.bind);
         }
     }
 
-    let mut route_origins = listeners
-        .iter()
-        .filter_map(|listener| listener.url.clone())
-        .collect::<Vec<_>>();
-    route_origins.sort();
-    route_origins.dedup();
     let mut servers_to_start = Vec::with_capacity(listeners.len());
     let mut tls_identities = Vec::with_capacity(listeners.len());
     for listener in listeners {
         let tls = RustlsConfig::from_pem_file(&listener.cert, &listener.key)
             .await
             .with_context(|| format!("load TLS identity for listener {}", listener.id))?;
-        tls_identities.push(TlsIdentity {
-            id: listener.id.clone(),
-            cert: listener.cert.clone(),
-            key: listener.key.clone(),
-            config: tls.clone(),
-        });
-        servers_to_start.push((listener, tls));
+        let socket = bind_route(listener.bind).await?;
+        let identity = TlsIdentity {
+            id: listener.id,
+            url: listener.url,
+            bind: listener.bind,
+            bound: Arc::new(std::sync::atomic::AtomicBool::new(socket.is_some())),
+            cert: listener.cert,
+            key: listener.key,
+            config: tls,
+        };
+        tls_identities.push(identity.clone());
+        servers_to_start.push((identity, socket));
     }
-    let state = Gateway::load(directory, targets, route_origins, tls_identities)?;
+    if servers_to_start.iter().all(|(_, socket)| socket.is_none()) {
+        bail!("no configured TLS address is available. Check VPN interfaces and occupied ports");
+    }
+    let state = Gateway::load(directory, targets, tls_identities)?;
     let admin = state.clone();
     tokio::spawn(async move {
         if let Err(error) = admin.admin_server().await {
@@ -413,14 +465,35 @@ async fn run_gateway(
     tokio::spawn(async move { notifications.notification_monitor().await });
 
     let mut servers = JoinSet::new();
-    for (listener, tls) in servers_to_start {
+    for (listener, socket) in servers_to_start {
         let app = application(state.clone());
-        eprintln!(
-            "ZedLink route {} listening on https://{}",
-            listener.id, listener.bind
-        );
         servers.spawn(async move {
-            axum_server::bind_rustls(listener.bind, tls)
+            let socket = match socket {
+                Some(socket) => socket,
+                None => {
+                    eprintln!(
+                        "ZedLink route {} waiting for configured address",
+                        listener.id
+                    );
+                    let mut delay = 1;
+                    loop {
+                        tokio::time::sleep(Duration::from_secs(delay)).await;
+                        if let Some(socket) = bind_route(listener.bind).await? {
+                            break socket;
+                        }
+                        delay = (delay * 2).min(30);
+                    }
+                }
+            };
+            let server = axum_server::from_tcp_rustls(socket, listener.config)?;
+            listener
+                .bound
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            eprintln!(
+                "ZedLink route {} listening on https://{}",
+                listener.id, listener.bind
+            );
+            server
                 .serve(app.into_make_service())
                 .await
                 .with_context(|| format!("listener {} stopped", listener.id))
@@ -436,10 +509,28 @@ async fn run_gateway(
     bail!("gateway listener stopped unexpectedly")
 }
 
+// A VPN can come up after the gateway. Only retry the original private
+// address. Invalid configuration, TLS failures and permission errors are fatal.
+async fn bind_route(address: SocketAddr) -> std::io::Result<Option<std::net::TcpListener>> {
+    use std::io::ErrorKind::{AddrInUse, AddrNotAvailable};
+    match tokio::net::TcpListener::bind(address).await {
+        Ok(socket) => socket.into_std().map(Some),
+        Err(error) if matches!(error.kind(), AddrInUse | AddrNotAvailable) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
     match args.first().map(String::as_str) {
+        Some("check-fcm") if args.len() == 2 => {
+            fcm::Provider::configured(Path::new(&args[1]))?
+                .context("Firebase is not configured")?
+                .assertion()?;
+            println!("Local Firebase signing passed. No message was sent.");
+            Ok(())
+        }
         Some("check-apns") if args.len() == 1 => {
             let provider = ApnsProvider::from_environment()?.context("APNs is not configured")?;
             provider.provider_token()?;
@@ -523,13 +614,17 @@ async fn main() -> Result<()> {
                 "access" if args.len() == 5 && matches!(args[4].as_str(), "view" | "control") => {
                     json!({"method":"access","device_id":args[3],"read_only":args[4]=="view"})
                 }
+                "access-history" if args.len() == 3 => json!({"method":"access-history"}),
+                "device-policy" if args.len() == 6 => {
+                    json!({"method":"device-policy","device_id":args[3],"targets":args[4],"lifetime":args[5]})
+                }
                 "devices" if args.len() == 3 => json!({"method":"devices"}),
                 "reload-targets" if args.len() == 3 => json!({"method":"reload-targets"}),
                 "reload-tls" if args.len() == 3 => json!({"method":"reload-tls"}),
                 "shutdown" if args.len() == 3 => json!({"method":"shutdown"}),
                 "revoke" if args.len() == 4 => json!({"method":"revoke","device_id":args[3]}),
                 _ => bail!(
-                    "admin STATE_DIR pair-code|pair-short-code|devices|reload-targets|reload-tls|shutdown|revoke DEVICE_ID|access DEVICE_ID view|control"
+                    "admin STATE_DIR pair-code|pair-short-code|devices|access-history|device-policy DEVICE_ID all|none|only:ID,ID never|SECONDS|reload-targets|reload-tls|shutdown|revoke DEVICE_ID|access DEVICE_ID view|control"
                 ),
             };
             let mut stream = connect_local(Path::new(&args[1]).join("admin.sock")).await?;
@@ -543,7 +638,7 @@ async fn main() -> Result<()> {
             Ok(())
         }
         _ => bail!(
-            "serve PRIVATE_IP:PORT CERT_PEM KEY_PEM PROBE_SOCKET STATE_DIR | serve-routes LISTENERS_JSON PROBE_SOCKET STATE_DIR | serve-targets LISTENERS_JSON TARGETS_JSON STATE_DIR | admin STATE_DIR pair-code|pair-short-code|devices|reload-targets|reload-tls|shutdown|revoke DEVICE_ID|access DEVICE_ID view|control"
+            "serve PRIVATE_IP:PORT CERT_PEM KEY_PEM PROBE_SOCKET STATE_DIR | serve-routes LISTENERS_JSON PROBE_SOCKET STATE_DIR | serve-targets LISTENERS_JSON TARGETS_JSON STATE_DIR | admin STATE_DIR pair-code|pair-short-code|devices|access-history|device-policy DEVICE_ID all|none|only:ID,ID never|SECONDS|reload-targets|reload-tls|shutdown|revoke DEVICE_ID|access DEVICE_ID view|control"
         ),
     }
 }
@@ -810,11 +905,25 @@ impl ApnsProvider {
         match tokio::time::timeout(PUSH_TIMEOUT, self.client.send_async(request)).await {
             Ok(Ok(response)) if response.status().is_success() => PushOutcome::Sent,
             Ok(Ok(response)) if response.status().as_u16() == 410 => PushOutcome::Stale,
-            Ok(Ok(response)) if response.status().as_u16() == 503 => {
-                PushOutcome::Retry(Duration::from_secs(10))
-            }
+            Ok(Ok(response)) if response.status().as_u16() == 503 => provider_retry(
+                response
+                    .headers()
+                    .get("retry-after")
+                    .and_then(|v| v.to_str().ok()),
+            ),
             _ => PushOutcome::Failed,
         }
+    }
+}
+
+fn provider_retry(header: Option<&str>) -> PushOutcome {
+    // Never shorten a provider's requested delay or retry an unknown transport outcome.
+    match header {
+        None => PushOutcome::Retry(Duration::from_secs(10)),
+        Some(value) => match value.parse::<u64>() {
+            Ok(seconds @ 1..=30) => PushOutcome::Retry(Duration::from_secs(seconds)),
+            _ => PushOutcome::Failed,
+        },
     }
 }
 
@@ -1036,7 +1145,6 @@ impl Gateway {
     fn load(
         directory: PathBuf,
         targets: Vec<ProbeTarget>,
-        route_origins: Vec<String>,
         tls_identities: Vec<TlsIdentity>,
     ) -> Result<Self> {
         Self::validate_targets(&targets)?;
@@ -1061,6 +1169,7 @@ impl Gateway {
             let initial = Persisted {
                 gateway_id: Uuid::new_v4(),
                 devices: vec![],
+                access_history: vec![],
                 vapid_private_key: new_vapid_private_key(),
                 push_subscriptions: vec![],
                 apns_devices: vec![],
@@ -1077,10 +1186,10 @@ impl Gateway {
         VapidSignatureBuilder::from_base64_no_sub(&persisted.vapid_private_key)
             .context("invalid saved Web Push key")?;
         let (pairing_updates, _) = broadcast::channel(16);
+        let fcm = fcm::Provider::configured(&directory)?;
         Ok(Self(Arc::new(Inner {
             directory,
             targets: std::sync::RwLock::new(targets),
-            route_origins,
             tls_identities,
             persisted: Mutex::new(persisted),
             visible_notice_scopes: Mutex::new(HashMap::new()),
@@ -1098,7 +1207,7 @@ impl Gateway {
             shutdown: Arc::new(Notify::new()),
             push_client: IsahcWebPushClient::new().context("Web Push client unavailable")?,
             apns: ApnsProvider::from_environment()?,
-            fcm: fcm::Provider::from_environment()?,
+            fcm,
         })))
     }
     async fn authorize(&self, headers: &HeaderMap) -> Option<Uuid> {
@@ -1123,9 +1232,40 @@ impl Gateway {
             .iter()
             .find_map(|device| {
                 let stored = hex::decode(&device.digest).ok()?;
-                (stored.len() == 32 && bool::from(stored.ct_eq(&hash))).then_some(device.id)
+                (stored.len() == 32 && bool::from(stored.ct_eq(&hash)) && device.policy.active())
+                    .then_some(device.id)
             })
     }
+    async fn access(&self, id: Uuid) -> Option<(bool, DevicePolicy)> {
+        self.0
+            .persisted
+            .lock()
+            .await
+            .devices
+            .iter()
+            .find(|device| device.id == id && device.policy.active())
+            .map(|device| (device.read_only, device.policy.clone()))
+    }
+
+    async fn permits_target(&self, device_id: Uuid, target_id: Option<&str>) -> bool {
+        let Ok(target) = self.target(target_id) else {
+            return false;
+        };
+        self.0
+            .persisted
+            .lock()
+            .await
+            .devices
+            .iter()
+            .any(|device| device.id == device_id && device.policy.allows(&target))
+    }
+
+    fn visible_to(&self, policy: &DevicePolicy, target_id: &str) -> bool {
+        self.targets()
+            .iter()
+            .any(|target| target.id == target_id && policy.allows(target))
+    }
+
     fn target(&self, target_id: Option<&str>) -> Result<ProbeTarget> {
         let targets = self.targets();
         match target_id {
@@ -1150,10 +1290,33 @@ impl Gateway {
             bail!("oversized probe request");
         }
         let probe = self.target(target_id)?.probe;
-        validate_probe_socket(&probe)?;
+        self.exchange(&probe, &encoded, request).await
+    }
+
+    async fn desktop_request(
+        &self,
+        method: &str,
+        params: Value,
+        device_id: Uuid,
+        id: &str,
+    ) -> Result<Value> {
+        let path = self.0.directory.join("desktop.sock");
+        let request =
+            json!({"version":1,"request_id":id,"method":method,"device":device_id,"params":params});
+        let encoded = serde_json::to_vec(&request)?;
+        let _permit = self.0.probe_limit.clone().try_acquire_owned()?;
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            self.exchange(&path, &encoded, &request),
+        )
+        .await?
+    }
+
+    async fn exchange(&self, probe: &Path, encoded: &[u8], request: &Value) -> Result<Value> {
+        validate_probe_socket(probe)?;
         let mut stream =
             tokio::time::timeout(Duration::from_secs(3), connect_local(probe)).await??;
-        stream.write_all(&encoded).await?;
+        stream.write_all(encoded).await?;
         stream.write_all(b"\n").await?;
         let mut response = Vec::new();
         tokio::time::timeout(Duration::from_secs(6), async {
@@ -1259,8 +1422,13 @@ impl Gateway {
         item
     }
 
-    async fn instance_list(&self, include_sessions: bool) -> Value {
-        let snapshot = self.targets().clone();
+    async fn instance_list(&self, include_sessions: bool, policy: &DevicePolicy) -> Value {
+        let snapshot = self
+            .targets()
+            .iter()
+            .filter(|target| policy.allows(target))
+            .cloned()
+            .collect::<Vec<_>>();
         let targets = stream::iter(
             snapshot
                 .iter()
@@ -1310,10 +1478,10 @@ impl Gateway {
         let mut reader = BufReader::new(stream);
         let mut request = Vec::new();
         (&mut reader)
-            .take(1025)
+            .take(2049)
             .read_until(b'\n', &mut request)
             .await?;
-        if request.len() > 1024 || !request.ends_with(b"\n") {
+        if request.len() > 2048 || !request.ends_with(b"\n") {
             bail!("invalid admin request");
         }
         let request: Value = serde_json::from_slice(&request)?;
@@ -1365,6 +1533,49 @@ impl Gateway {
                 json!({"code":code,"pairing_id":id,
                     "watch_token":hex::encode(watch_token),"expires_seconds":PAIR_TTL.as_secs()})
             }
+            Some("access-history") => {
+                json!({"changes":self.0.persisted.lock().await.access_history})
+            }
+            Some("device-policy") => {
+                let id = Uuid::parse_str(request["device_id"].as_str().context("missing device")?)?;
+                let targets = match request["targets"].as_str().context("missing targets")? {
+                    "all" => None,
+                    "none" => Some(HashMap::new()),
+                    ids => {
+                        let ids = ids.strip_prefix("only:").context("expected only:ID,ID")?;
+                        let mut grants = HashMap::new();
+                        for target_id in ids.split(',') {
+                            let target = self.target(Some(target_id))?;
+                            grants.insert(target.id, target.probe);
+                        }
+                        Some(grants)
+                    }
+                };
+                let expires_at = match request["lifetime"].as_str().context("missing lifetime")? {
+                    "never" => None,
+                    value => {
+                        let seconds = value.parse::<u64>()?;
+                        if !(1..=31_536_000).contains(&seconds) {
+                            bail!("invalid lifetime");
+                        }
+                        Some(unix_seconds() + seconds)
+                    }
+                };
+                let mut persisted = self.0.persisted.lock().await;
+                let mut next = persisted.clone();
+                if let Some(device) = next.devices.iter_mut().find(|device| device.id == id) {
+                    device.policy = DevicePolicy {
+                        targets,
+                        expires_at,
+                    };
+                    next.record_access(id, "policy");
+                    save(&self.0.directory, &next)?;
+                    *persisted = next;
+                    json!({"updated":true,"expires_at":expires_at})
+                } else {
+                    json!({"updated":false})
+                }
+            }
             Some("access") => {
                 let id = Uuid::parse_str(request["device_id"].as_str().context("missing device")?)?;
                 let read_only = request["read_only"]
@@ -1374,6 +1585,7 @@ impl Gateway {
                 let mut next = persisted.clone();
                 if let Some(device) = next.devices.iter_mut().find(|device| device.id == id) {
                     device.read_only = read_only;
+                    next.record_access(id, if read_only { "view" } else { "control" });
                     save(&self.0.directory, &next)?;
                     *persisted = next;
                     json!({"updated":true, "read_only":read_only})
@@ -1384,9 +1596,15 @@ impl Gateway {
             Some("devices") => {
                 let persisted = self.0.persisted.lock().await;
                 json!({"gateway_id":persisted.gateway_id,
+                    "listeners":self.0.tls_identities.iter().map(|listener| json!({
+                        "id": listener.id, "bind": listener.bind, "url": listener.url,
+                        "bound": listener.bound.load(std::sync::atomic::Ordering::Relaxed)
+                    })).collect::<Vec<_>>(),
                     "devices":persisted.devices.iter().map(|device| json!({
                         "id":device.id,
                         "name":device.name, "read_only":device.read_only,
+                        "allowed_targets":device.policy.targets.as_ref().map(|allowed| allowed.keys().collect::<Vec<_>>()),
+                        "expires_at":device.policy.expires_at, "active":device.policy.active(),
                         "notifications":persisted.push_subscriptions.iter().any(|subscription| subscription.device_id == device.id)
                             || persisted.fcm_devices.iter().any(|row|row.device_id==device.id)
                             || persisted.apns_devices.iter().any(|registration| registration.device_id == device.id)
@@ -1432,6 +1650,7 @@ impl Gateway {
                 next.apns_devices
                     .retain(|registration| registration.device_id != id);
                 if next.devices.len() != before {
+                    next.record_access(id, "revoke");
                     save(&self.0.directory, &next)?;
                     *persisted = next;
                 }
@@ -1516,7 +1735,7 @@ impl Gateway {
         }
     }
 
-    async fn update_inbox(&self, device_id: Uuid, update: notices::Update) -> Result<()> {
+    async fn update_inbox(&self, device_id: Uuid, update: notices::Update) -> Result<bool> {
         let visible = self.0.visible_notice_scopes.lock().await;
         let mut persisted = self.0.persisted.lock().await;
         let mut next = persisted.clone();
@@ -1525,12 +1744,31 @@ impl Gateway {
             .iter_mut()
             .find(|device| device.id == device_id)
             .context("device removed")?;
-        if let Some(preferences) = update.preferences {
+        if let Some(mut preferences) = update.preferences {
+            if device.policy.targets.is_some() {
+                // Editing the visible inbox must preserve hidden projects' mute rules.
+                let visible_rule = |rule: &[String; 3]| self.visible_to(&device.policy, &rule[0]);
+                if !preferences.muted.iter().all(visible_rule) {
+                    return Ok(false);
+                }
+                preferences.muted.extend(
+                    device
+                        .preferences
+                        .muted
+                        .iter()
+                        .filter(|rule| !visible_rule(rule))
+                        .cloned(),
+                );
+                if !preferences.valid() {
+                    return Ok(false);
+                }
+            }
             device.preferences = preferences;
         }
         let now = unix_seconds();
         for event in &next.notice_history {
             if visible.contains_key(&event.scope)
+                && self.visible_to(&device.policy, &event.scope.target)
                 && !event.expired(now)
                 && update.read.contains(&event.id)
             {
@@ -1539,7 +1777,7 @@ impl Gateway {
         }
         save(&self.0.directory, &next)?;
         *persisted = next;
-        Ok(())
+        Ok(true)
     }
 
     async fn notice_inbox(&self, device_id: Uuid) -> Value {
@@ -1564,12 +1802,9 @@ impl Gateway {
         let mut read = vec![];
         let mut silenced = vec![];
         let mut events = vec![];
-        for event in persisted
-            .notice_history
-            .iter()
-            .rev()
-            .filter(|event| !event.expired(now))
-        {
+        for event in persisted.notice_history.iter().rev().filter(|event| {
+            !event.expired(now) && self.visible_to(&device.policy, &event.scope.target)
+        }) {
             let Some(agent) = visible.get(&event.scope) else {
                 continue;
             };
@@ -1583,10 +1818,14 @@ impl Gateway {
             }
             events.push(event);
         }
+        let mut preferences = device.preferences.clone();
+        preferences
+            .muted
+            .retain(|[target, _, _]| self.visible_to(&device.policy, target));
         json!({
             "gateway_id": persisted.gateway_id,
             "push_enabled": self.0.apns.is_some() && persisted.apns_devices.iter().any(|row| row.device_id == device_id),
-            "preferences": device.preferences, "read":read, "silenced":silenced, "push_failures":failures,
+            "preferences": preferences, "read":read, "silenced":silenced, "push_failures":failures,
             "events": events,
         })
     }
@@ -1890,10 +2129,19 @@ fn validate_probe_socket(probe: &Path) -> Result<()> {
     Ok(())
 }
 async fn info(State(state): State<Gateway>) -> Json<Value> {
+    let mut origins = state
+        .0
+        .tls_identities
+        .iter()
+        .filter(|listener| listener.bound.load(std::sync::atomic::Ordering::Relaxed))
+        .filter_map(|listener| listener.url.as_deref())
+        .collect::<Vec<_>>();
+    origins.sort_unstable();
+    origins.dedup();
     Json(json!({
         "version": 1,
         "gateway_id": state.0.persisted.lock().await.gateway_id,
-        "route_origins": state.0.route_origins,
+        "route_origins": origins,
         "gateway_capabilities": ["notifications.inbox", "notifications.update"],
     }))
 }
@@ -1957,6 +2205,7 @@ async fn pair(State(state): State<Gateway>, Json(request): Json<PairRequest>) ->
     let id = Uuid::new_v4();
     let mut next = persisted.clone();
     next.devices.push(Device {
+        policy: DevicePolicy::default(),
         preferences: Default::default(),
         read: HashSet::new(),
         read_only: false,
@@ -1964,6 +2213,7 @@ async fn pair(State(state): State<Gateway>, Json(request): Json<PairRequest>) ->
         name: request.device_name,
         digest: hex::encode(digest(&token)),
     });
+    next.record_access(id, "pair");
     if save(&state.0.directory, &next).is_err() {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -2615,6 +2865,7 @@ fn viewer_method(method: &str) -> bool {
             | "thread.snapshot"
             | "thread.events"
             | "thread.history"
+            | "thread.tool_output"
             | "thread.image"
             | "thread.commands"
             | "thread.settings"
@@ -2682,6 +2933,30 @@ async fn rpc(State(state): State<Gateway>, headers: HeaderMap, body: Bytes) -> i
             Json(json!({"error":"UNAUTHENTICATED"})),
         );
     };
+    let Some((read_only, policy)) = state.access(device_id).await else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"error":"UNAUTHENTICATED"})),
+        );
+    };
+    let response = scoped_rpc(&state, body, device_id, read_only, &policy).await;
+    // A slow probe can complete after the administrator changes the device's scope.
+    if state.access(device_id).await != Some((read_only, policy)) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({"error":"DEVICE_ACCESS_CHANGED"})),
+        );
+    }
+    response
+}
+
+async fn scoped_rpc(
+    state: &Gateway,
+    body: Bytes,
+    device_id: Uuid,
+    read_only: bool,
+    policy: &DevicePolicy,
+) -> (StatusCode, Json<Value>) {
     if body.len() > MAX_RPC {
         return (
             StatusCode::PAYLOAD_TOO_LARGE,
@@ -2707,6 +2982,7 @@ async fn rpc(State(state): State<Gateway>, headers: HeaderMap, body: Bytes) -> i
         method.as_str(),
         "instance.list"
             | "machine.wake"
+            | "desktop.open"
             | "notifications.inbox"
             | "notifications.update"
             | "session.resume"
@@ -2720,6 +2996,7 @@ async fn rpc(State(state): State<Gateway>, headers: HeaderMap, body: Bytes) -> i
             | "thread.unexpose"
             | "thread.snapshot"
             | "thread.history"
+            | "thread.tool_output"
             | "thread.image"
             | "thread.events"
             | "thread.commands"
@@ -2774,15 +3051,6 @@ async fn rpc(State(state): State<Gateway>, headers: HeaderMap, body: Bytes) -> i
             Json(json!({"error":"UNSUPPORTED_CAPABILITY"})),
         );
     }
-    let read_only = state
-        .0
-        .persisted
-        .lock()
-        .await
-        .devices
-        .iter()
-        .find(|device| device.id == device_id)
-        .is_none_or(|device| device.read_only);
     if read_only && !viewer_method(&method) {
         return (
             StatusCode::FORBIDDEN,
@@ -2815,9 +3083,26 @@ async fn rpc(State(state): State<Gateway>, headers: HeaderMap, body: Bytes) -> i
     if let Some(object) = request.as_object_mut() {
         object.remove("target_id");
     }
+    if policy.targets.is_some()
+        && !matches!(
+            method.as_str(),
+            "instance.list" | "notifications.inbox" | "notifications.update"
+        )
+    {
+        if matches!(method.as_str(), "desktop.open" | "machine.wake")
+            || !state
+                .target(target_id.as_deref())
+                .is_ok_and(|target| policy.allows(&target))
+        {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({"error":"DEVICE_TARGET_DENIED"})),
+            );
+        }
+    }
     if method == "page.preview" {
         return page_preview::render(
-            &state,
+            state,
             target_id.as_deref(),
             &request["params"],
             device_id,
@@ -2882,12 +3167,60 @@ async fn rpc(State(state): State<Gateway>, headers: HeaderMap, body: Bytes) -> i
         }
         return (StatusCode::OK, Json(response));
     }
+    if method == "desktop.open" {
+        let params = &request["params"];
+        if params.as_object().is_none_or(|obj| obj.len() != 1)
+            || params["id"]
+                .as_str()
+                .is_none_or(|id| Uuid::parse_str(id).is_err())
+        {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error":"INVALID_REQUEST"})),
+            );
+        }
+        return match state
+            .desktop_request(&method, params.clone(), device_id, &original_request_id)
+            .await
+        {
+            Ok(response) => (StatusCode::OK, Json(response)),
+            Err(_) => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({"error":"DESKTOP_UNAVAILABLE"})),
+            ),
+        };
+    }
     if method == "instance.list" {
         let mut result = state
-            .instance_list(request["params"]["include_sessions"] == true)
+            .instance_list(request["params"]["include_sessions"] == true, policy)
             .await;
         result["read_only"] = json!(read_only);
-        if let Some(policy) = host::policy(&state.0.directory) {
+        let devices = state.0.persisted.lock().await;
+        result["push_registered"] = json!({
+            "apple":state.0.apns.is_some() && devices.apns_devices.iter().any(|d|d.device_id==device_id),
+            "firebase":state.0.fcm.is_some() && devices.fcm_devices.iter().any(|d|d.device_id==device_id),
+        });
+        drop(devices);
+        result["push_providers"] =
+            json!({"apple":state.0.apns.is_some(), "firebase":state.0.fcm.is_some()});
+        if !read_only
+            && policy.targets.is_none()
+            && state.0.directory.join("desktop.sock").exists()
+            && let Ok(response) = state
+                .desktop_request(
+                    "desktop.catalog",
+                    json!({}),
+                    device_id,
+                    &original_request_id,
+                )
+                .await
+            && let Some(projects) = response["result"]["projects"].as_array()
+        {
+            result["desktop_projects"] = json!(projects);
+        }
+        if policy.targets.is_none()
+            && let Some(policy) = host::policy(&state.0.directory)
+        {
             result["host"] = policy.summary(read_only);
         }
         if let Some(targets) = result["targets"].as_array_mut() {
@@ -2913,11 +3246,20 @@ async fn rpc(State(state): State<Gateway>, headers: HeaderMap, body: Bytes) -> i
                 Json(json!({"error":"INVALID_REQUEST"})),
             );
         }
-        if state.update_inbox(device_id, update).await.is_err() {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({"error":"UPDATE_FAILED"})),
-            );
+        match state.update_inbox(device_id, update).await {
+            Ok(true) => (),
+            Ok(false) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"error":"INVALID_REQUEST"})),
+                );
+            }
+            Err(_) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({"error":"UPDATE_FAILED"})),
+                );
+            }
         }
         return (
             StatusCode::OK,
@@ -3022,15 +3364,18 @@ async fn rpc(State(state): State<Gateway>, headers: HeaderMap, body: Bytes) -> i
             } else {
                 64
             };
+            let mut snapshot_params = json!({"thread_id":thread_id, "tail_entry_count":tail_count});
+            if params["compact_tools"] == true
+                && info["capabilities"]
+                    .as_array()
+                    .is_some_and(|caps| caps.iter().any(|cap| cap == "thread.tool_output"))
+            {
+                snapshot_params["compact_tools"] = json!(true);
+            }
             let response = state
                 .probe(
                     Some(target_id),
-                    &native_request(
-                        "thread.snapshot",
-                        json!({
-                            "thread_id": thread_id, "tail_entry_count": tail_count,
-                        }),
-                    ),
+                    &native_request("thread.snapshot", snapshot_params),
                 )
                 .await;
             let Ok(response) = response else {
@@ -3236,6 +3581,12 @@ async fn events(
     if state.target(query.target_id.as_deref()).is_err() {
         return StatusCode::NOT_FOUND.into_response();
     }
+    if !state
+        .permits_target(device_id, query.target_id.as_deref())
+        .await
+    {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     let Ok(permit) = state.0.websocket_limit.clone().try_acquire_owned() else {
         return StatusCode::TOO_MANY_REQUESTS.into_response();
     };
@@ -3272,13 +3623,8 @@ async fn event_stream(
             _ = interval.tick() => {}
         }
         if !state
-            .0
-            .persisted
-            .lock()
+            .permits_target(device_id, query.target_id.as_deref())
             .await
-            .devices
-            .iter()
-            .any(|device| device.id == device_id)
         {
             break;
         }
@@ -3309,13 +3655,8 @@ async fn event_stream(
         };
         // A device may be revoked while the native poll is in flight.
         if !state
-            .0
-            .persisted
-            .lock()
+            .permits_target(device_id, query.target_id.as_deref())
             .await
-            .devices
-            .iter()
-            .any(|device| device.id == device_id)
         {
             break;
         }
