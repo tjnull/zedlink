@@ -39,7 +39,7 @@ index b7fbdc6303..95c93c9cd2 100644
 + "worktree",
   "zed_actions",
  ]
- 
+
 @@ -17043,7 +17050,9 @@ dependencies = [
   "serde_json",
   "settings",
@@ -59,7 +59,7 @@ index 9f641fb384..24840eec03 100644
 +> Remove this line to confirm you've reviewed this PR before submitting.
 +
  # Zed
- 
+
  [![Zed](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/zed-industries/zed/main/assets/badge/v0.json)](https://zed.dev)
 diff --git a/assets/settings/default.json b/assets/settings/default.json
 index 6395cf26ce..0b397f649e 100644
@@ -130,7 +130,7 @@ index 6ea2d735eb..08413ab6ca 100644
 @@ -119,11 +119,9 @@ pub enum SandboxStatusRefresh {
      Pending(Task<VerifiedSandboxStatus>),
  }
- 
+
 -/// Auto-compaction is only available for models whose context window is at least
 -/// this large. For smaller models there isn't enough headroom for a compaction
 -/// pass to be worthwhile, so we leave the thread uncompacted and let the UI warn
@@ -139,13 +139,13 @@ index 6ea2d735eb..08413ab6ca 100644
 +// A 64K shared window with 8K reserved for replies leaves 56K for input.
 +// This is an eligibility check, separate from the configured usage threshold.
 +const MIN_COMPACTION_CONTEXT_WINDOW: u64 = 56 * 1024;
- 
+
  // Using the heuristic that 1 token is about 4 bytes, keep the last 80K bytes of user-message content (~20k tokens).
  const COMPACTION_RETAINED_USER_MESSAGES_BYTE_BUDGET: usize = 80_000;
 @@ -620,6 +618,32 @@ fn codeblock_tag(full_path: &Path, line_range: Option<&RangeInclusive<u32>>) ->
      result
  }
- 
+
 +const GREP_REQUEST_BYTE_LIMIT: usize = 32 * 1024;
 +
 +fn bounded_grep_text(text: &str) -> String {
@@ -176,7 +176,7 @@ index 6ea2d735eb..08413ab6ca 100644
      pub fn to_markdown(&self) -> String {
          let mut markdown = String::new();
 @@ -733,6 +757,16 @@ impl AgentMessage {
- 
+
          for tool_result in self.tool_results.values() {
              let mut tool_result = tool_result.clone();
 +            // Bound the request copy so retries and compaction of saved threads are safe
@@ -195,7 +195,7 @@ index 6ea2d735eb..08413ab6ca 100644
 @@ -4737,13 +4771,11 @@ impl Thread {
          self.running_turn.is_none()
      }
- 
+
 -    pub(crate) fn auto_compaction_enabled(&self, cx: &App) -> bool {
 +    pub fn auto_compaction_enabled(&self, cx: &App) -> bool {
          AgentSettings::get_global(cx).auto_compact.enabled
@@ -208,12 +208,12 @@ index 6ea2d735eb..08413ab6ca 100644
 +                .input_token_capacity()
 +                .is_some_and(|capacity| capacity >= MIN_COMPACTION_CONTEXT_WINDOW)
      }
- 
+
      pub(crate) fn subagent_partial_output(&self) -> String {
 @@ -7812,6 +7844,42 @@ mod tests {
          });
      }
- 
+
 +    #[test]
 +    fn grep_request_preserves_later_matches_and_original_history() {
 +        let text = format!("first\n{}\nlast\n", "界".repeat(1_000_000));
@@ -256,7 +256,7 @@ index 6ea2d735eb..08413ab6ca 100644
 @@ -8346,6 +8414,45 @@ mod tests {
          });
      }
- 
+
 +    #[gpui::test]
 +    async fn test_auto_compaction_on_64k_model(cx: &mut TestAppContext) {
 +        let (thread, _event_stream, fake) = setup_thread_for_test(cx).await;
@@ -376,7 +376,7 @@ index cef5324e85..0dbe728e51 100644
 +    #[cfg(unix)]
 +    RemoteControl,
  }
- 
+
  impl PromptLocalCommand {
 @@ -206,6 +208,8 @@ impl PromptLocalCommand {
          match self {
@@ -386,7 +386,7 @@ index cef5324e85..0dbe728e51 100644
 +            Self::RemoteControl => "remote-control",
          }
      }
- 
+
 @@ -213,6 +217,8 @@ impl PromptLocalCommand {
          match self {
              Self::ThumbsUp => "Positive Feedback",
@@ -395,7 +395,7 @@ index cef5324e85..0dbe728e51 100644
 +            Self::RemoteControl => "Remote Control",
          }
      }
- 
+
 @@ -224,6 +230,10 @@ impl PromptLocalCommand {
              Self::ThumbsDown => {
                  "Rate this response as not helpful. Sends the current conversation to the Zed team."
@@ -406,7 +406,7 @@ index cef5324e85..0dbe728e51 100644
 +            }
          }
      }
- 
+
 @@ -231,6 +241,8 @@ impl PromptLocalCommand {
          match self {
              Self::ThumbsUp => IconName::ThumbsUp,
@@ -467,7 +467,7 @@ index acbcc7df45..a768c5a2de 100644
 @@ -1540,6 +1540,10 @@ impl ConversationView {
                              conversation
                          });
- 
+
 +                        #[cfg(unix)]
 +                        if resume_session_id.is_none() && !recovering {
 +                            crate::zedlink_probe::watch_new_thread(&thread, cx);
@@ -681,7 +681,7 @@ index 9a3703cf68..9836b0fa97 100644
 @@ -2318,6 +2423,32 @@ impl ThreadView {
          false
      }
- 
+
 +    fn run_local_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
 +        let draft = self.message_editor.read(cx).text(cx);
 +        #[cfg(unix)]
@@ -714,7 +714,7 @@ index 9a3703cf68..9836b0fa97 100644
 @@ -2332,10 +2463,9 @@ impl ThreadView {
              return;
          }
- 
+
 -        if !self.can_send_external_source_prompt(cx) {
 +        if !self.can_send_external_source_prompt(cx) || self.run_local_draft(window, cx) {
              return;
@@ -722,7 +722,7 @@ index 9a3703cf68..9836b0fa97 100644
 -
          let thread = &self.thread;
          let message_editor = self.message_editor.clone();
- 
+
 @@ -2415,6 +2545,10 @@ impl ThreadView {
          self.send_impl(message_editor, window, cx)
      }
@@ -795,7 +795,7 @@ index 9a3703cf68..9836b0fa97 100644
          let parent_session_id = self.thread.read(cx).parent_session_id().cloned();
 @@ -2614,7 +2800,8 @@ impl ThreadView {
              }
- 
+
              let turn_start_time = Instant::now();
 -            let send = thread.update(cx, |thread, cx| {
 +            let (send, entry_start_index) = thread.update(cx, |thread, cx| {
@@ -817,7 +817,7 @@ index 9a3703cf68..9836b0fa97 100644
 +                (send, entry_start_index)
              })?;
              let submission_id = send.id;
- 
+
              let _ = this.update(cx, |this, cx| {
                  this.current_submission = Some(submission_id);
 +                this.remote_submission = remote_request_id.map(|request_id| {
@@ -840,7 +840,7 @@ index 9a3703cf68..9836b0fa97 100644
 +        if !self.can_send_external_source_prompt(cx) || self.run_local_draft(window, cx) {
              return;
          }
- 
+
 @@ -2765,6 +2960,137 @@ impl ThreadView {
          cx.notify();
      }
@@ -1022,7 +1022,7 @@ index 9a3703cf68..9836b0fa97 100644
          cx.notify();
 +        id
      }
- 
+
      fn handle_queue_editor_event(
 @@ -3172,6 +3523,7 @@ impl ThreadView {
                      }
@@ -1053,7 +1053,7 @@ index 9a3703cf68..9836b0fa97 100644
 +            cx,
 +        );
      }
- 
+
      pub fn move_queued_message_to_main_editor(
 @@ -8680,6 +9039,11 @@ impl ThreadView {
              commands.push(PromptLocalCommand::ThumbsDown);
@@ -1066,10 +1066,10 @@ index 9a3703cf68..9836b0fa97 100644
 +
          commands
      }
- 
+
 @@ -14035,21 +14399,16 @@ impl ThreadView {
      }
- 
+
      fn render_token_limit_callout(&self, cx: &mut Context<Self>) -> Option<Callout> {
 -        if self.token_limit_callout_dismissed || self.as_native_thread(cx).is_none() {
 +        if self.token_limit_callout_dismissed
@@ -1080,7 +1080,7 @@ index 9a3703cf68..9836b0fa97 100644
 +        {
              return None;
          }
- 
+
          let token_usage = self.thread.read(cx).token_usage()?;
 -
 -        // When auto-compaction is available (the model's context window is large
@@ -1093,12 +1093,12 @@ index 9a3703cf68..9836b0fa97 100644
 -        }
 -
          let ratio = token_usage.ratio();
- 
+
          let (severity, icon, title) = match ratio {
 @@ -14419,7 +14778,31 @@ impl Render for ThreadView {
                  }
              });
- 
+
 -        v_flex()
 +        let container = v_flex();
 +        #[cfg(unix)]
@@ -1150,7 +1150,7 @@ index 1f0d595f31..e0b1afcfa6 100644
 +    pub(crate) fn mention_set(&self) -> &Entity<MentionSet> {
          &self.mention_set
      }
- 
+
 @@ -2219,7 +2227,7 @@ fn image_preview_task_for_mention(
      )
  }
@@ -1198,7 +1198,7 @@ index 1f0d595f31..e0b1afcfa6 100644
 +            );
 +        }
      }
- 
+
      /// Opening slash-command autocomplete must emit
 diff --git a/crates/agent_ui/src/zedlink_probe.rs b/crates/agent_ui/src/zedlink_probe.rs
 new file mode 100644
@@ -7778,7 +7778,7 @@ index cdad7d0a49..812645ae16 100644
 +    pub fn sessions(&self) -> impl Iterator<Item = Entity<DebugSession>> {
          self.sessions_with_children.keys().cloned()
      }
- 
+
 diff --git a/crates/debugger_ui/src/debugger_ui.rs b/crates/debugger_ui/src/debugger_ui.rs
 index 35096898de..5a28e274b5 100644
 --- a/crates/debugger_ui/src/debugger_ui.rs
@@ -7839,7 +7839,7 @@ index 04757dd398..f96a42c17c 100644
 +            zedlink: None,
          }
      }
- 
+
 diff --git a/crates/settings_content/src/settings_content.rs b/crates/settings_content/src/settings_content.rs
 index 68e607f7af..c5f2c71c08 100644
 --- a/crates/settings_content/src/settings_content.rs
@@ -8042,7 +8042,7 @@ index 68e607f7af..c5f2c71c08 100644
 +    #[strum(serialize = "Custom Private HTTPS")]
 +    Custom,
  }
- 
+
  /// Configuration for developer-oriented instrumentation tools that collect
 @@ -581,7 +774,7 @@ fallible_options::flattened_deserialize!(SettingsContent {
          journal, log, line_indicator_format, language_models, copilot, outline_panel, project_panel,
@@ -10111,7 +10111,7 @@ index f5af877fca..8195e00919 100644
 +
  fn developer_page(cx: &App) -> SettingsPage {
      use feature_flags::FeatureFlagAppExt as _;
- 
+
 diff --git a/crates/settings_ui/src/settings_ui.rs b/crates/settings_ui/src/settings_ui.rs
 index 86aab95045..7197a7db2f 100644
 --- a/crates/settings_ui/src/settings_ui.rs
