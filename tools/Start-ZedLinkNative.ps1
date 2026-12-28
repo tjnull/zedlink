@@ -30,6 +30,15 @@ function Assert-ZedLinkPrivateDirectory([string]$Path) {
         if ($Entry.IdentityReference -ne $Identity) { throw 'Directory grants access to another user.' }
     }
 }
+# An elevated process can default to the Administrators group as owner even
+# when only the current user has access. Normalize newly created items only.
+function Set-ZedLinkNewItemOwner([string]$Path) {
+    $Item = Get-Item -LiteralPath $Path -Force
+    if ($Item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Unexpected reparse point.' }
+    $Acl = [IO.FileSystemAclExtensions]::GetAccessControl($Item)
+    $Acl.SetOwner($Identity)
+    [IO.FileSystemAclExtensions]::SetAccessControl($Item, $Acl)
+}
 if ($Action -eq 'Initialize') {
     if (Test-Path -LiteralPath $State) { throw 'Choose a new state directory. Existing profiles are preserved.' }
     if (-not $Project -or -not $Bind -or -not $Certificate -or -not $PrivateKey) {
@@ -44,14 +53,19 @@ if ($Action -eq 'Initialize') {
     $Acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
         $Identity,'FullControl','ContainerInherit,ObjectInherit','None','Allow'))
     [IO.FileSystemAclExtensions]::Create([IO.DirectoryInfo]::new($State),$Acl)
+    Set-ZedLinkNewItemOwner $State
     Assert-ZedLinkPrivateDirectory $State
     foreach ($Folder in @($Probe,$GatewayState,(Join-Path $State 'profile'))) {
-        New-Item -ItemType Directory -Path $Folder | Out-Null
+        [IO.FileSystemAclExtensions]::Create([IO.DirectoryInfo]::new($Folder),$Acl)
+        Set-ZedLinkNewItemOwner $Folder
         Assert-ZedLinkPrivateDirectory $Folder
     }
     [IO.File]::WriteAllBytes((Join-Path $State 'tls.crt'),[IO.File]::ReadAllBytes((Resolve-Path -LiteralPath $Certificate).ProviderPath))
     [IO.File]::WriteAllBytes((Join-Path $State 'tls.key'),[IO.File]::ReadAllBytes((Resolve-Path -LiteralPath $PrivateKey).ProviderPath))
     @{project=$Project;bind=$Bind} | ConvertTo-Json | Set-Content -LiteralPath $Config -Encoding utf8NoBOM
+    foreach ($File in @((Join-Path $State 'tls.crt'),(Join-Path $State 'tls.key'),$Config)) {
+        Set-ZedLinkNewItemOwner $File
+    }
     return
 }
 Assert-ZedLinkPrivateDirectory $State

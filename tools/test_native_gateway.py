@@ -110,7 +110,7 @@ def exercise(root):
                 [BINARY, "admin", state / "gateway", *args],
                 env=env,
                 timeout=8,
-                stderr=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
             )
         )
 
@@ -130,15 +130,21 @@ def exercise(root):
         )
         try:
             deadline = time.monotonic() + 30
+            last_error = None
             while True:
                 if process.poll() is not None or time.monotonic() >= deadline:
-                    raise RuntimeError("Native gateway failed to become ready")
+                    raise RuntimeError("Native gateway failed to become ready") from last_error
                 try:
                     admin("devices")
                     status, info = api("gateway")
                     assert status == 200 and info["version"] == 1
                     break
-                except (subprocess.CalledProcessError, urllib.error.URLError):
+                except subprocess.CalledProcessError as exc:
+                    # Only the readiness check runs here. Never log admin responses.
+                    last_error = RuntimeError(exc.stderr.decode(errors="replace")[:300])
+                    time.sleep(0.2)
+                except urllib.error.URLError as exc:
+                    last_error = exc
                     time.sleep(0.2)
             yield info["gateway_id"]
             assert admin("shutdown")["stopping"]

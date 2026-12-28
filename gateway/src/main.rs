@@ -878,8 +878,68 @@ fn valid_subscription(subscription: &SubscriptionInfo) -> bool {
         && matches!(public_key.as_deref(), Ok([4, ..]) if public_key.as_ref().is_ok_and(|key| key.len() == 65))
         && auth.as_ref().is_ok_and(|secret| secret.len() == 16)
 }
+
+#[cfg(windows)]
+fn create_state_file(directory: &Path, temporary: &Path) -> Result<fs::File> {
+    use std::os::windows::{ffi::OsStrExt, fs::OpenOptionsExt, io::AsRawHandle};
+    use windows_sys::Win32::{
+        Foundation::{GENERIC_WRITE, LocalFree},
+        Security::{
+            Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT, SetSecurityInfo},
+            OWNER_SECURITY_INFORMATION,
+        },
+        Storage::FileSystem::WRITE_OWNER,
+    };
+
+    // Elevated Windows processes can create files owned by Administrators.
+    // Copy the verified directory owner onto the new handle before writing.
+    // The inherited ACL and owner are both checked again by save().
+    let file = OpenOptions::new()
+        .write(true)
+        .access_mode(GENERIC_WRITE | WRITE_OWNER)
+        .create_new(true)
+        .open(temporary)?;
+    let name: Vec<_> = directory.as_os_str().encode_wide().chain([0]).collect();
+    let mut descriptor = std::ptr::null_mut();
+    let mut owner = std::ptr::null_mut();
+    // SAFETY: name is NUL-terminated. The returned descriptor owns the SID
+    // until LocalFree, and the new file stays open throughout SetSecurityInfo.
+    unsafe {
+        let status = GetNamedSecurityInfoW(
+            name.as_ptr(),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            &mut owner,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut descriptor,
+        );
+        if status != 0 {
+            return Err(std::io::Error::from_raw_os_error(status as i32).into());
+        }
+        let status = SetSecurityInfo(
+            file.as_raw_handle(),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            owner,
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            std::ptr::null(),
+        );
+        LocalFree(descriptor);
+        if status != 0 {
+            return Err(std::io::Error::from_raw_os_error(status as i32).into());
+        }
+    }
+    Ok(file)
+}
+
 fn save(directory: &Path, state: &Persisted) -> Result<()> {
     let temporary = directory.join(format!("state-{}.tmp", Uuid::new_v4()));
+    #[cfg(windows)]
+    let mut file = create_state_file(directory, &temporary)?;
+    #[cfg(unix)]
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
