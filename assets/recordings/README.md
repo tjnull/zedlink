@@ -17,6 +17,8 @@ The [handoff video](handoff.mp4) combines the two browser recordings in sequence
 
 To reproduce the composite after recording both clips, run `bash tools/compose_readme_demo.sh` from the project root. It requires FFmpeg with libx264 and drawtext. Override `FFMPEG` and `ZEDLINK_DEMO_FONT` to select another binary or bold TrueType font.
 
+The same script converts the full recording into a [looping walkthrough](walkthrough.gif) at five frames per second with the original timing. The README uses the poster for readers who prefer reduced motion. Choose the MP4 for playback controls.
+
 ## Full walkthrough chapters
 
 | Time | Action |

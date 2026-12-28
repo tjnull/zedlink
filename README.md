@@ -16,15 +16,15 @@
 </p>
 
 <p align="center">
-  <a href="assets/recordings/handoff.mp4">
+  <a href="https://raw.githubusercontent.com/tjnull/zedlink/main/assets/recordings/handoff.mp4">
     <picture>
       <source media="(prefers-reduced-motion: reduce)" srcset="assets/recordings/handoff.png">
       <img src="assets/recordings/handoff.gif" width="100%" alt="A desktop browser asks how Orbit Notes handles retries. A paired phone opens the same conversation, approves the test command, and sees all three tests pass.">
     </picture>
   </a>
   <br>
-  <a href="assets/recordings/handoff.mp4"><strong>▶ Desktop to phone · 0:29</strong></a> &nbsp;·&nbsp;
-  <a href="assets/recordings/zedlink-in-action.mp4">Full walkthrough · 1:24</a>
+  <a href="https://raw.githubusercontent.com/tjnull/zedlink/main/assets/recordings/handoff.mp4"><strong>Download the demo · 0:29</strong></a> &nbsp;·&nbsp;
+  <a href="#demos">Watch the full walkthrough · 1:24</a>
 </p>
 
 > **Development preview** · Start with a Linux desktop and a browser. ZedLink requires [patched Zed 1.33.0](wiki/Installation.md). Stock Zed cannot share an existing thread through ZedLink. The demo uses a scripted local model and a phone-sized browser.
@@ -72,12 +72,26 @@ Keep Zed and the gateway open. If your phone disconnects, the agent keeps workin
 
 ## Demos
 
-These recordings follow a retry policy review in **Orbit Notes**, a disposable Python project. Zed handles the native thread, permission request, terminal, and child-agent history. The short clips show the two sides of one conversation.
+Follow a retry policy review in **Orbit Notes**, a disposable Python project. Zed handles the native thread, permission request, terminal, and child-agent history.
 
-- [**Desktop to phone**](assets/recordings/handoff.mp4) · **0:29** &nbsp; Follow the conversation across both screens.
-- [**Desktop review**](assets/recordings/desktop-browser.mp4) · **0:28** &nbsp; Switch themes and inspect the retry function in `src/reconnect.py`.
-- [**Mobile approval**](assets/recordings/mobile-browser.mp4) · **0:20** &nbsp; Review the exact command, allow it once, and read the test results.
-- [**Full walkthrough**](assets/recordings/zedlink-in-action.mp4) · **1:24** &nbsp; Skip to 0:34 for approvals or 0:50 for delegation and Agent history.
+<details>
+<summary><strong>▶ Full walkthrough on GitHub · 1 min 24 sec</strong></summary>
+
+<picture>
+  <source media="(prefers-reduced-motion: reduce)" srcset="assets/recordings/walkthrough-poster.png">
+  <img src="assets/recordings/walkthrough.gif" width="100%" alt="A ZedLink user opens a shared thread, inspects the retry function, approves a test run, and reopens a child agent’s review">
+</picture>
+
+The preview loops. For playback controls or reduced motion, use the MP4 downloads below.
+
+</details>
+
+**Download the videos** · MP4
+
+- [**Desktop to phone**](https://raw.githubusercontent.com/tjnull/zedlink/main/assets/recordings/handoff.mp4) · **0:29** &nbsp; Follow the conversation across both screens.
+- [**Desktop review**](https://raw.githubusercontent.com/tjnull/zedlink/main/assets/recordings/desktop-browser.mp4) · **0:28** &nbsp; Switch themes and inspect the retry function in `src/reconnect.py`.
+- [**Mobile approval**](https://raw.githubusercontent.com/tjnull/zedlink/main/assets/recordings/mobile-browser.mp4) · **0:20** &nbsp; Review the exact command, allow it once, and read the test results.
+- [**Full walkthrough**](https://raw.githubusercontent.com/tjnull/zedlink/main/assets/recordings/zedlink-in-action.mp4) · **1:24** &nbsp; Skip to 0:34 for approvals or 0:50 for delegation and Agent history.
 
 [Chapters and recording instructions](assets/recordings/README.md) · [Screenshots and capture notes](assets/screenshots/README.md)
 

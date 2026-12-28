@@ -29,3 +29,12 @@ test -s desktop-browser.mp4 && test -s mobile-browser.mp4
   -loop 0 handoff.gif
 "$ffmpeg" -nostdin -loglevel error -y -threads 2 -ss 28 -i handoff.mp4 \
   -vf 'scale=1080:-2:flags=lanczos' -frames:v 1 -update 1 handoff.png
+
+# Two passes avoid buffering the entire walkthrough while computing the palette.
+palette="$(mktemp --suffix=.png)"
+trap 'rm -f -- "$palette"' EXIT
+"$ffmpeg" -nostdin -loglevel error -y -threads 2 -i zedlink-in-action.mp4 -filter_threads 2 \
+  -vf 'fps=5,scale=960:-2:flags=lanczos,palettegen=max_colors=192:stats_mode=diff' -frames:v 1 -update 1 "$palette"
+"$ffmpeg" -nostdin -loglevel error -y -threads 2 -i zedlink-in-action.mp4 -i "$palette" -filter_complex_threads 2 \
+  -filter_complex '[0:v]fps=5,scale=960:-2:flags=lanczos[clip];[clip][1:v]paletteuse=dither=none:diff_mode=rectangle' \
+  -an -loop 0 walkthrough.gif
