@@ -796,6 +796,20 @@ struct SessionsView: View {
     }
 }
 
+private struct ProjectSelectionButton<Label: View>: View {
+    @Environment(\.dismissSearch) private var dismissSearch
+    let action: () -> Void
+    @ViewBuilder let label: () -> Label
+
+    var body: some View {
+        Button {
+            // Read dismissSearch inside the searchable list's environment.
+            dismissSearch()
+            action()
+        } label: { label() }
+    }
+}
+
 private struct SessionProjectPicker: View {
     @EnvironmentObject private var library: SessionLibrary
     private var gateway: String { session.profile?.gatewayID ?? "" }
@@ -820,7 +834,7 @@ private struct SessionProjectPicker: View {
                 let favorite = library.favoriteProjects[gateway]?.contains(project.id) == true
                 let recent = library.recentProjects[gateway]?.contains(project.id) == true
                 HStack {
-                    Button { choose(project.id) } label: {
+                    ProjectSelectionButton { choose(project.id) } label: {
                         HStack(spacing: 12) {
                             ZLGlyph(symbol: !available ? "wifi.slash" : recent ? "clock" : "folder",
                                     tint: available ? ZLTheme.focus : ZLTheme.muted)

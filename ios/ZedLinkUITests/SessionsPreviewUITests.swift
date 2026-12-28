@@ -20,7 +20,11 @@ final class SessionsPreviewUITests: XCTestCase {
         search.typeText("Hermes")
         XCTAssertTrue(app.staticTexts["Orbit Notes · Claude Code"].firstMatch.waitForNonExistence(timeout: 5))
         XCTAssertTrue(app.staticTexts["Orbit API · Hermes Agent"].firstMatch.exists)
-        app.buttons["Cancel"].firstMatch.tap()
+        let dismissSearch = app.navigationBars["Activity"].buttons.matching(
+            NSPredicate(format: "label IN %@", ["Close", "Cancel"])
+        ).firstMatch
+        XCTAssertTrue(dismissSearch.waitForExistence(timeout: 5))
+        dismissSearch.tap()
         app.tabBars.buttons["Sessions"].tap()
         XCTAssertTrue(app.navigationBars["Sessions"].waitForExistence(timeout: 5))
     }
@@ -71,7 +75,14 @@ final class SessionsPreviewUITests: XCTestCase {
         XCTAssertTrue(title.waitForExistence(timeout: 5))
         XCTAssertEqual(title.value as? String, "Review setup")
         XCTAssertTrue(app.buttons["new-session-workspace"].label.contains("Orbit API"))
+        XCTAssertTrue(app.navigationBars["New Session"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["Create"].waitForExistence(timeout: 5))
         XCTAssertFalse(app.buttons["Create"].isEnabled)
+        XCTAssertFalse(app.searchFields.firstMatch.exists)
+        XCTAssertTrue(app.keyboards.firstMatch.waitForNonExistence(timeout: 5))
+        capture("New-session-after-project-search", in: app)
+        app.buttons["Cancel"].tap()
+        XCTAssertTrue(create.waitForExistence(timeout: 5))
     }
 
     func testWorkspaceSearchUsesProjectAndKeepsSessionIDsSeparate() {
