@@ -29,10 +29,7 @@ impl Provider {
             return Ok(None);
         };
         let metadata = fs::symlink_metadata(&path)?;
-        if !metadata.is_file()
-            || metadata.permissions().mode() & 0o077 != 0
-            || metadata.len() > 65536
-        {
+        if !metadata.is_file() || !private(Path::new(&path)) || metadata.len() > 65536 {
             bail!("FCM account file must be a private regular file");
         }
         let account: Account = serde_json::from_slice(&fs::read(path)?)?;

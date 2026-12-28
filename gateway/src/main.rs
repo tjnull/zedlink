@@ -1,3 +1,41 @@
+#[cfg(windows)]
+mod windows_ipc;
+#[cfg(unix)]
+use std::{
+    fs::{DirBuilder, Permissions},
+    os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt},
+};
+#[cfg(windows)]
+use tokio::net::TcpStream as LocalStream;
+#[cfg(unix)]
+use tokio::net::{UnixListener, UnixStream as LocalStream};
+
+fn private(path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        windows_ipc::private(path)
+    }
+    #[cfg(unix)]
+    {
+        fs::symlink_metadata(path)
+            .is_ok_and(|m| !m.is_symlink() && m.permissions().mode() & 0o077 == 0)
+    }
+}
+
+async fn connect_local(path: impl AsRef<Path>) -> std::io::Result<LocalStream> {
+    #[cfg(unix)]
+    {
+        LocalStream::connect(path).await
+    }
+    #[cfg(windows)]
+    {
+        let path = path.as_ref().to_owned();
+        let stream = tokio::task::spawn_blocking(move || windows_ipc::connect(&path)).await??;
+        stream.set_nonblocking(true)?;
+        LocalStream::from_std(stream)
+    }
+}
+
 mod agent_artwork;
 mod delivery;
 mod fcm;
@@ -37,11 +75,9 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
-    fs::{self, DirBuilder, OpenOptions, Permissions},
+    fs::{self, OpenOptions},
     io::Write,
     net::{IpAddr, SocketAddr},
-    os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt},
-    os::unix::net::UnixStream as StdUnixStream,
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
@@ -49,7 +85,6 @@ use std::{
 use subtle::ConstantTimeEq;
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
-    net::{UnixListener, UnixStream},
     sync::{Mutex, Notify, Semaphore, broadcast},
     task::JoinSet,
 };
@@ -299,7 +334,7 @@ fn validate_listener(listener: &TlsListenerConfig) -> Result<()> {
             listener.id
         );
     }
-    if fs::metadata(&listener.key)?.permissions().mode() & 0o077 != 0 {
+    if !private(&listener.key) {
         bail!(
             "listener {} TLS private key must be mode 0600 or stricter",
             listener.id
@@ -336,7 +371,7 @@ async fn run_gateway(
         bail!("state path must be absolute");
     }
     let admin_socket = directory.join("admin.sock");
-    if admin_socket.exists() && StdUnixStream::connect(&admin_socket).is_ok() {
+    if admin_socket.exists() && connect_local(&admin_socket).await.is_ok() {
         bail!("another ZedLink gateway already owns this state directory");
     }
     let mut addresses = HashSet::new();
@@ -437,7 +472,7 @@ async fn main() -> Result<()> {
             if !path.is_absolute() {
                 bail!("listener configuration path must be absolute");
             }
-            if fs::metadata(&path)?.permissions().mode() & 0o077 != 0 {
+            if !private(&path) {
                 bail!("listener configuration must be mode 0600 or stricter");
             }
             let config: ListenerFile = serde_json::from_slice(&fs::read(&path)?)
@@ -463,7 +498,7 @@ async fn main() -> Result<()> {
                 if !path.is_absolute() {
                     bail!("configuration paths must be absolute");
                 }
-                if fs::metadata(path)?.permissions().mode() & 0o077 != 0 {
+                if !private(path) {
                     bail!("configuration files must be mode 0600 or stricter");
                 }
             }
@@ -497,7 +532,7 @@ async fn main() -> Result<()> {
                     "admin STATE_DIR pair-code|pair-short-code|devices|reload-targets|reload-tls|shutdown|revoke DEVICE_ID|access DEVICE_ID view|control"
                 ),
             };
-            let mut stream = UnixStream::connect(Path::new(&args[1]).join("admin.sock")).await?;
+            let mut stream = connect_local(Path::new(&args[1]).join("admin.sock")).await?;
             stream
                 .write_all(serde_json::to_string(&command)?.as_bytes())
                 .await?;
@@ -666,7 +701,7 @@ impl ApnsProvider {
             bail!("invalid APNs team or key ID");
         }
         let metadata = fs::metadata(&key_file).context("APNs key file unavailable")?;
-        if !metadata.is_file() || metadata.permissions().mode() & 0o077 != 0 {
+        if !metadata.is_file() || !private(&key_file) {
             bail!("APNs key file must be private");
         }
         let key_pem = fs::read_to_string(key_file).context("APNs key file unreadable")?;
@@ -849,10 +884,15 @@ fn save(directory: &Path, state: &Persisted) -> Result<()> {
         .write(true)
         .create_new(true)
         .open(&temporary)?;
+    #[cfg(unix)]
     fs::set_permissions(&temporary, Permissions::from_mode(0o600))?;
+    if !private(&temporary) {
+        bail!("state file must be private");
+    }
     file.write_all(&serde_json::to_vec(state)?)?;
     file.sync_all()?;
     fs::rename(&temporary, directory.join("state.json"))?;
+    #[cfg(unix)]
     fs::File::open(directory)?.sync_all()?;
     Ok(())
 }
@@ -880,7 +920,9 @@ impl Gateway {
             }
             let probe_parent =
                 fs::metadata(target.probe.parent().context("probe parent missing")?)?;
-            if !probe_parent.is_dir() || probe_parent.permissions().mode() & 0o077 != 0 {
+            if !probe_parent.is_dir()
+                || !private(target.probe.parent().context("probe parent missing")?)
+            {
                 bail!(
                     "native probes must be in private directories with private socket permissions"
                 );
@@ -903,10 +945,7 @@ impl Gateway {
         // Only the local manager can stage this file in the private gateway directory.
         let path = self.0.directory.join("targets.next");
         let metadata = fs::symlink_metadata(&path)?;
-        if !metadata.is_file()
-            || metadata.permissions().mode() & 0o077 != 0
-            || metadata.len() > 131072
-        {
+        if !metadata.is_file() || !private(&path) || metadata.len() > 131072 {
             bail!("invalid staged project list");
         }
         let next: TargetFile = serde_json::from_slice(&fs::read(&path)?)?;
@@ -942,18 +981,19 @@ impl Gateway {
     ) -> Result<Self> {
         Self::validate_targets(&targets)?;
         if !directory.exists() {
-            let mut builder = DirBuilder::new();
-            builder.mode(0o700);
-            builder.create(&directory)?;
+            #[cfg(unix)]
+            DirBuilder::new().mode(0o700).create(&directory)?;
+            #[cfg(windows)]
+            bail!("create the owner-only state directory first");
         }
         let metadata = fs::metadata(&directory)?;
-        if !metadata.is_dir() || metadata.permissions().mode() & 0o077 != 0 {
+        if !metadata.is_dir() || !private(&directory) {
             bail!("state directory must be private");
         }
         let file = directory.join("state.json");
         let mut persisted: Persisted = if file.exists() {
             let metadata = fs::metadata(&file)?;
-            if !metadata.is_file() || metadata.permissions().mode() & 0o077 != 0 {
+            if !metadata.is_file() || !private(&file) {
                 bail!("state file must be private");
             }
             serde_json::from_slice(&fs::read(file)?)?
@@ -1052,7 +1092,7 @@ impl Gateway {
         let probe = self.target(target_id)?.probe;
         validate_probe_socket(&probe)?;
         let mut stream =
-            tokio::time::timeout(Duration::from_secs(3), UnixStream::connect(probe)).await??;
+            tokio::time::timeout(Duration::from_secs(3), connect_local(probe)).await??;
         stream.write_all(&encoded).await?;
         stream.write_all(b"\n").await?;
         let mut response = Vec::new();
@@ -1177,10 +1217,27 @@ impl Gateway {
         if path.exists() {
             fs::remove_file(&path)?;
         }
+        #[cfg(unix)]
         let listener = UnixListener::bind(&path)?;
+        #[cfg(windows)]
+        let listener = windows_ipc::bind(&path)?;
+        #[cfg(unix)]
         fs::set_permissions(&path, Permissions::from_mode(0o600))?;
         loop {
+            #[cfg(unix)]
             let (stream, _) = listener.accept().await?;
+            #[cfg(windows)]
+            let stream = match listener.accept() {
+                Ok((socket, _)) => {
+                    socket.set_nonblocking(true)?;
+                    LocalStream::from_std(socket.into())?
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                }
+                Err(error) => return Err(error.into()),
+            };
             let state = self.clone();
             tokio::spawn(async move {
                 if let Err(error) = state.admin_command(stream).await {
@@ -1189,7 +1246,7 @@ impl Gateway {
             });
         }
     }
-    async fn admin_command(&self, stream: UnixStream) -> Result<()> {
+    async fn admin_command(&self, stream: LocalStream) -> Result<()> {
         let mut reader = BufReader::new(stream);
         let mut request = Vec::new();
         (&mut reader)
@@ -1752,6 +1809,14 @@ impl Gateway {
     }
 }
 
+#[cfg(windows)]
+fn validate_probe_socket(probe: &Path) -> Result<()> {
+    if !windows_ipc::is_endpoint(probe) {
+        bail!("invalid local endpoint");
+    }
+    Ok(())
+}
+#[cfg(unix)]
 fn validate_probe_socket(probe: &Path) -> Result<()> {
     let metadata = fs::metadata(probe).context("native probe socket unavailable")?;
     let parent = fs::metadata(probe.parent().context("probe parent missing")?)?;

@@ -29,3 +29,5 @@ web-push = "0.11"
 # check doesn't depend on a separate Windows OpenSSL installation.
 [target.'cfg(windows)'.dependencies]
 openssl = { version = "0.10", features = ["vendored"] }
+socket2 = "0.6.5"
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security_Authorization", "Win32_System_Threading"] }
