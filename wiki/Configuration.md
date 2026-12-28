@@ -1,5 +1,7 @@
 # Configuration
 
+[Multiple computers, remote workspaces and project permissions](Machines.md)
+
 [← Wiki home](README.md)
 
 ZedLink needs two independent controls: a trusted network route to the gateway and explicit application authorization. A working VPN or ping does not pair a device.
@@ -130,6 +132,10 @@ python3 tools/zedlink_manager.py status
 python3 tools/zedlink_manager.py diagnose
 python3 tools/zedlink_manager.py check-routes
 ```
+
+If Zed exits unexpectedly on Linux, run `python3 tools/zedlink_manager.py memory`. This works without a connected editor, pairing or a configured project. It reads available RAM, free swap, each local Zed and gateway process's resident and swapped memory, and up to three recent Zed selections by `nohang` in the last 24 hours. Journal access and `nohang` vary by system. An empty event list does not rule out memory pressure.
+
+Run the command again to compare the same process ID over time. If RAM and swap are both low, save your work, pause heavy jobs and close unused editor instances normally. The report is read-only and does not change memory limits, stop processes or transmit data.
 
 For Tailscale-specific failures, use **Check Tailscale Connection** followed by **Guided Tailscale Repair**. The repair flow checks client state, MagicDNS, HTTPS certificates, active gateway identity, and renewal without changing unrelated Zed settings.
 

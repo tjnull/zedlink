@@ -17,6 +17,17 @@ ZedLink is public development software. Shared protocol support does not prove t
 | Apple Watch | iPhone notification mirroring is supported by OS behavior; no dedicated watch app |
 | App-store releases | No stable App Store or Play Store release documented |
 
+## Host and automation roadmap
+
+| Priority | Evidence and next check |
+| --- | --- |
+| [Windows host](Machines.md#windows-with-a-linux-gui-distribution) | The WSL launcher targets Linux Zed. Native Windows needs a private, per-user desktop bridge, protected gateway state, Windows service management and end-to-end tests. |
+| [Remote projects and computers](Machines.md) | Two local gateway processes with simulated editors passed browser checks. Separate real Linux editors also passed behind one gateway. Verify two physical hosts, remote SSH, WSL and container projects, including reconnect and host isolation. |
+| Background notifications | Register real APNs and FCM devices, put each app in the background, trigger an approval and a completed turn, then verify that each alert opens the correct thread once. |
+| Release packages | The [source packaging script](Development.md#prepare-a-source-package) produced matching archives in a local test. Signed builds, upgrade and rollback tests, and release review remain open. |
+| Scheduled agent execution | No scheduler ships today. Any schedule needs an explicit project, a live authorized session, duplicate-run protection and normal tool approvals. |
+| Automatic updates | The installer supports a user-initiated update. Unattended application updates require authenticated packages, compatibility checks and rollback. Certificate renewal is a separate feature. |
+
 ## Verified behavior
 
 - explicit desktop exposure through `/remote-control`;
@@ -36,6 +47,8 @@ ZedLink is public development software. Shared protocol support does not prove t
 - forced snapshot recovery across hidden activity and refusal to re-execute retired prompt IDs
 - multiple named Zed targets without cross-target failover; and
 - Web Push registration/service-worker behavior in deterministic tests.
+
+The [December 27 walkthroughs](../assets/recordings/README.md) show a real Linux Zed 1.33.0 session, a phone-sized browser resuming it, and a separate child-agent history test with a scripted provider.
 
 ## Remaining release gates
 

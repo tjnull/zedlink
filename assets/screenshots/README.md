@@ -2,7 +2,11 @@
 
 These images document the interface, not release certification. No screenshots use the owner's running Zed instance, urizen project, model credentials, or conversations.
 
-## Browser captures
+## Gateway Home on Zed 1.33.0
+
+[OLED black](gateway-oled.png), [Light](gateway-light.png) [phone OLED](gateway-phone.png) and [phone Light](gateway-phone-light.png) were captured with the [browser film recorder](../recordings/README.md) on December 27, 2026. Chromium connected to an isolated HTTPS gateway and patched Zed in a disposable Orbit Notes project. The recorder opened **Shared** to show four disposable conversations. It expanded the viewports to capture the full page at 1280 × 855 and 390 × 1349. The browser used a scripted local provider for the demo turns.
+
+## Earlier browser captures
 
 `desktop-conversation.png`, `mobile-conversation.png`, `mobile-terminal.png`, `file-browser.png`, and `no-sessions.png` were captured from browser build **2026.10.12.13** on October 12, 2026.
 
@@ -44,3 +48,7 @@ Regenerate using the manual **iOS build and Sessions preview** workflow once run
 ## Browser overview and reasoning controls
 
 The web-overview, web-mobile-overview and web-mobile-reasoning PNGs show build `2026.12.14.1` using the Chromium presentation fixture in `python3 tools/test_web_agents.py`. The data is synthetic. Quick and Deep are example names. The images use desktop Chromium at 1440 and 390 CSS pixels. The separate paired tests use isolated Zed projects.
+
+## iPhone Connections layout mockups
+
+[Dark](ios-connections-dark.png) and [light](ios-connections-light.png) show synthetic data in a browser layout study of the Connections screen. They illustrate the proposed design. Native rendering still needs simulator and iPhone verification.

@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Record real ZedLink controls against isolated native Zed and a scripted demo provider."""
 import argparse
-import io
 import json
 import os
 from pathlib import Path
+import shutil
 import socket
 import ssl
 import subprocess
@@ -29,8 +29,11 @@ from demo_video import DemoVideo
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--browser-films', action='store_true', help='Capture desktop and mobile on one native thread.')
-    films = parser.parse_args().browser_films
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument('--home-screens', action='store_true', help='Capture the complete Home dashboard in both themes.')
+    modes.add_argument('--browser-films', action='store_true', help='Capture desktop and mobile on one native thread.')
+    args = parser.parse_args()
+    films = args.browser_films or args.home_screens
     if os.environ.get('ZEDLINK_SCREENSHOT_ISOLATED_DISPLAY') != '1' or not os.environ.get('DISPLAY'):
         raise SystemExit('Use the documented separate Xvfb display; never capture the owner desktop.')
     with tempfile.TemporaryDirectory(prefix='zedlink-recording-') as folder:
@@ -112,20 +115,32 @@ class ReconnectTests(unittest.TestCase):
                             raise
                     return until(action)
                 thread=create('Reconnect policy review' if films else 'Orbit Notes · reconnect review')
-                if not films:
-                    secondary=create('Orbit Notes · release checklist')
+                if args.home_screens:
+                    for title in ('Offline sync test coverage', 'Review exponential backoff', 'Release checklist'):
+                        create(title)
+                elif not films:
+                    create('Orbit Notes · release checklist')
                 cert,key,state=root/'cert.pem',root/'key.pem',root/'gateway'
                 subprocess.run(['openssl','req','-x509','-newkey','rsa:2048','-nodes','-keyout',str(key),'-out',str(cert),'-days','1','-subj','/CN=localhost','-addext','subjectAltName=DNS:localhost'],check=True,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL); key.chmod(0o600)
                 with socket.socket() as candidate: candidate.bind(('127.0.0.1',0)); port=candidate.getsockname()[1]
                 url=f'https://localhost:{port}'; tls=ssl.create_default_context(cafile=str(cert))
-                gateway=subprocess.Popen([str(BINARY),'serve',f'127.0.0.1:{port}',str(cert),str(key),sock,str(state)],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+                listeners, targets = root/'listeners.json', root/'targets.json'
+                listeners.write_text(json.dumps({'version':1, 'listeners':[{
+                    'id':'demo', 'bind':f'127.0.0.1:{port}', 'cert':str(cert), 'key':str(key), 'url':url,
+                }]}))
+                targets.write_text(json.dumps({'version':1, 'targets':[{
+                    'id':'orbit-notes', 'label':'Orbit Notes', 'probe':sock,
+                }]}))
+                listeners.chmod(0o600)
+                targets.chmod(0o600)
+                gateway=subprocess.Popen([str(BINARY),'serve-targets',str(listeners),str(targets),str(state)],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
                 def gateway_ready():
                     try: return http(url,tls,'/v1/gateway')[1]
                     except OSError: return None
                 identity=until(gateway_ready)
                 if films:
                     from record_browser_films import record
-                    record(root, url, identity['gateway_id'], state, sock, thread)
+                    record(root, url, identity['gateway_id'], state, sock, thread, screens=args.home_screens)
                     return
                 options=Options(); options.add_argument('-kiosk'); options.accept_insecure_certs=True; options.set_preference('network.proxy.type',0); options.set_preference('permissions.default.persistent-storage',1)
                 browser=webdriver.Firefox(service=Service('/usr/bin/geckodriver'),options=options)
@@ -133,26 +148,30 @@ class ReconnectTests(unittest.TestCase):
                 wait=WebDriverWait(browser,30)
                 wait.until(lambda d:d.find_element(By.ID,'pair-code').is_displayed())
                 browser.find_element(By.ID,'pair-code').send_keys(admin(state,'pair-short-code')['code']); browser.find_element(By.ID,'pair-button').click()
-                wait.until(lambda d:len(d.find_elements(By.CSS_SELECTOR,'.thread-item'))==2)
-                wait.until(lambda d:d.find_element(By.ID,'show-actions').is_enabled())
-                wait.until(lambda d:'live updates' in d.find_element(By.ID,'connection').text)
-                browser.find_element(By.CSS_SELECTOR,f'.thread-item[data-thread-id="{secondary}"]').click()
-                wait.until(lambda d:d.find_element(By.ID,'thread-title').text=='Orbit Notes · release checklist')
-                wait.until(lambda d:'live updates' in d.find_element(By.ID,'connection').text)
+                wait.until(lambda d:d.find_element(By.ID,'home-chat').is_displayed())
+                browser.find_element(By.XPATH,"//div[@class='wh-tabs']/button[starts-with(.,'Shared')]").click()
+                wait.until(lambda d:len(d.find_elements(By.CSS_SELECTOR,'.wh-row'))==2)
+                def home_session():
+                    return next(row for row in browser.find_elements(By.CSS_SELECTOR,'.wh-row')
+                                if 'reconnect review' in row.text.lower())
+                capture = root/'capture'
                 # Record only the isolated kiosk after pairing; no codes, OS chrome or native desktop.
                 subprocess.run(['xdotool','search','--onlyvisible','--class','firefox','windowsize','1280','800'],check=True,stdout=subprocess.DEVNULL)
-                video=DemoVideo(ROOT/'assets/recordings',browser,width=1280,height=800,fps=60)
+                video=DemoVideo(capture,browser,width=1280,height=800,fps=60)
                 video.chapter('Choose a conversation')
                 video.scene(2)
-                video.click(browser,browser.find_element(By.CSS_SELECTOR,f'.thread-item[data-thread-id="{thread}"]'))
-                wait.until(lambda d:d.find_element(By.ID,'thread-title').text=='Orbit Notes · reconnect review'); video.scene(2)
+                video.click(browser,home_session())
+                wait.until(lambda d:d.find_elements(By.CSS_SELECTOR,f'.thread-item.active[data-thread-id="{thread}"]'))
+                wait.until(lambda d:d.find_element(By.ID,'prompt').is_enabled())
+                video.scene(2)
                 video.chapter('Send a prompt to the same Zed agent')
                 video.click(browser,browser.find_element(By.ID,'prompt')); video.type(browser.find_element(By.ID,'prompt'),'Explain how this project reconnects safely.')
                 video.click(browser,browser.find_element(By.ID,'send'))
                 video.chapter('Follow the response as it streams')
                 wait.until(lambda d:'run its tests' in d.find_element(By.ID,'transcript-entries').text); video.scene(3)
                 video.chapter('Browse the project and read a file')
-                video.click(browser,browser.find_element(By.ID,'show-context'))
+                if not browser.find_element(By.ID,'file-list').is_displayed():
+                    video.click(browser,browser.find_element(By.ID,'chat-tools'))
                 wait.until(lambda d:d.find_elements(By.CSS_SELECTOR,'#file-list [data-path="src"]'))
                 video.click(browser,browser.find_element(By.CSS_SELECTOR,'#file-list [data-path="src"]'))
                 wait.until(lambda d:d.find_elements(By.CSS_SELECTOR,'#file-list [data-path="src/reconnect.py"]'))
@@ -179,6 +198,10 @@ class ReconnectTests(unittest.TestCase):
                 video.click(browser,browser.find_element(By.CSS_SELECTOR,'.agent-history-row')); video.scene(4)
                 video.click(browser,browser.find_element(By.CSS_SELECTOR,'.subagent[open] .subagent-controls button'))
                 video.chapter('Keep the conversation moving'); video.scene(3)
+                video.close()
+                video = None
+                for filename in ('chapters.json', 'walkthrough-poster.png', 'zedlink-in-action.mp4'):
+                    shutil.copyfile(capture/filename, ROOT/'assets/recordings'/filename)
                 (ROOT/'assets/recordings/native-demo-evidence.json').write_text(json.dumps({'native_thread':True,'native_terminal_tests':3,'native_child_history':True,'provider':'scripted loopback demo','owner_workspace_used':False},indent=2)+'\n')
         finally:
             try:

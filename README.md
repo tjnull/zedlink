@@ -1,89 +1,37 @@
-# ZedLink
+<p align="center">
+  <img src="assets/zedlink-banner.svg" width="100%" alt="ZedLink — Start in Zed. Pick up on your phone.">
+</p>
 
-Continue a desktop Zed Agent conversation from a browser or phone. Expose a thread in Zed, pair a device over HTTPS, and use that device to send a message, inspect the project, or resolve a tool request. Zed runs the tools and keeps the conversation and model credentials on your workstation.
+<p align="center">
+  <strong>Continue the same Zed Agent conversation from a browser, iPhone, or Android device.</strong><br>
+  Review a diff, approve a command, or queue a follow-up. Your credentials stay on the desktop.
+</p>
 
-[Installation](wiki/Installation.md) · [Pair a device](wiki/Pairing-and-First-Run.md) · [Mobile apps](wiki/Mobile-Apps.md) · [Security](wiki/Security.md)
+<p align="center">
+  <a href="#quick-start"><strong>Get started</strong></a> &nbsp;·&nbsp;
+  <a href="wiki/Pairing-and-First-Run.md">Pair a device</a> &nbsp;·&nbsp;
+  <a href="#demos">Videos</a> &nbsp;·&nbsp;
+  <a href="#platforms">Platforms</a> &nbsp;·&nbsp;
+  <a href="wiki/README.md">Documentation</a>
+</p>
 
-## Watch the walkthrough
+<p align="center">
+  <a href="assets/recordings/handoff.mp4">
+    <picture>
+      <source media="(prefers-reduced-motion: reduce)" srcset="assets/recordings/handoff.png">
+      <img src="assets/recordings/handoff.gif" width="100%" alt="A desktop browser asks how Orbit Notes handles retries. A paired phone opens the same conversation, approves the test command, and sees all three tests pass.">
+    </picture>
+  </a>
+  <br>
+  <a href="assets/recordings/handoff.mp4"><strong>▶ Desktop to phone · 0:29</strong></a> &nbsp;·&nbsp;
+  <a href="assets/recordings/zedlink-in-action.mp4">Full walkthrough · 1:24</a>
+</p>
 
-**Orbit Notes** is a small Python project with a retry policy and three unit tests. The two recordings follow the same conversation in patched Zed 1.31.0.
+> **Development preview** · Start with a Linux desktop and a browser. ZedLink requires [patched Zed 1.33.0](wiki/Installation.md). Stock Zed cannot share an existing thread through ZedLink. The demo uses a scripted local model and a phone-sized browser.
 
-<table>
-  <tr>
-    <th>Desktop browser</th>
-    <th>Mobile browser</th>
-  </tr>
-  <tr>
-    <td align="center"><a href="assets/recordings/desktop-browser.mp4"><img src="assets/recordings/desktop-browser.png" width="620" alt="Play the desktop walkthrough showing the retry policy in the project workspace"></a></td>
-    <td align="center"><a href="assets/recordings/mobile-browser.mp4"><img src="assets/recordings/mobile-browser.png" width="180" alt="Play the mobile walkthrough showing the completed test run"></a></td>
-  </tr>
-  <tr>
-    <td><a href="assets/recordings/desktop-browser.mp4"><strong>Watch the code review · 22s</strong></a><br>Ask how retries are timed, then inspect the Python implementation in Workspace.</td>
-    <td><a href="assets/recordings/mobile-browser.mp4"><strong>Watch the test run · 18s</strong></a><br>Resume the thread, review the command, and allow Zed to run the tests.</td>
-  </tr>
-</table>
+## Quick start
 
-Both films use the gateway and native Zed thread with a scripted local model. The mobile film uses Chromium’s touch-enabled phone viewport. [Recording details](assets/recordings/README.md)
-
-> [!IMPORTANT]
-> ZedLink requires a patched Zed build. The Linux installer targets Zed 1.33.0 from pinned upstream source and applies the integration patch. The browser client is the most complete path today. [Host installation](wiki/Installation.md)
-
-## Choose your client
-
-| Client | Current status |
-| --- | --- |
-| Browser / installed web app | Most complete path. Connect over trusted HTTPS; no native app build required. |
-| iOS | SwiftUI source with local Agent alerts and Apple Watch notification mirroring. Requires a macOS/Xcode build and signing; device validation is ongoing. |
-| Android | Compose source and development APK builds. Terminal keyboard visibility and speech recording have unresolved device reports; the latest layout fix still needs verification. |
-
-Native apps connect to the same gateway. Updating the gateway or website does **not** update an installed app: build and install a new native package. See [mobile setup and known issues](wiki/Mobile-Apps.md).
-
-## How it works
-
-1. Open a project in patched Zed and explicitly expose an Agent conversation with `/remote-control`.
-2. Start the local gateway and pair your device over trusted HTTPS.
-3. Select that conversation remotely. Your messages enter the same Zed-hosted thread, using its existing model and permissions.
-
-```text
-Phone, tablet, or browser
-          │  HTTPS / WebSocket + device pairing
-          ▼
-    ZedLink gateway
-          │  private local Unix socket
-          ▼
-    Patched desktop Zed
-          └─ Exposed conversation · configured model · tools · project
-```
-
-For multiple windows, [register each additional folder once](wiki/Configuration.md#monitor-two-local-projects-with-codex-acp). Authorized projects reconnect on open. Choose **Share with ZedLink** or type `/remote-control` in an existing conversation. Optionally [auto-share new sessions](wiki/Configuration.md#window-automation) in a specific project after the first user message. Sessions shows shared threads from the other workspaces under their project names. This includes Codex ACP threads hosted in Zed. Rebuild the gateway, patched Zed and native apps for the new overview. Open [Activity](wiki/Mobile-Apps.md#review-activity-across-projects) to review recent requests and completions across shared workspaces or adjust alert preferences for this device.
-
-Zed must remain open. Disconnecting your phone does not stop the agent. ZedLink does not run a separate model client, and your model credentials remain on the host.
-
-## What you can do
-
-| Feature | What it gives you |
-| --- | --- |
-| Conversations | Continue native Zed Agent or configured Zed-hosted ACP conversations, including Codex and Claude Code |
-| Live work | Read streamed responses, expandable thinking, tool output, errors, and pending approvals; stop a running turn |
-| Workspace | Browse folders, read files, search project text, attach context, and review highlighted code and diffs |
-| Terminal & debugger | Opt-in access to existing Zed terminals, configured tasks, and native debugger controls |
-| Connections | Save gateway profiles, switch Zed targets, pair devices, [limit a device to viewing](wiki/Configuration.md#device-access), and revoke access |
-| Mobile input | Editable voice drafts, explicit text clipboard transfers, wrapped terminal output, and saved drafts |
-
-Availability follows the selected agent and permissions advertised by the bridge. See [validation and remaining gaps](wiki/Project-Status.md) for limits, including native client parity and approval coverage.
-
-<details>
-<summary><strong>Configure connections inside patched Zed</strong></summary>
-
-![Native ZedLink settings in an isolated demo profile](assets/screenshots/zed-settings.png)
-
-Use ZedLink Settings to configure connections, check connectivity, manage gateway status and paired devices, and choose which remote controls are enabled.
-
-</details>
-
-## Get started
-
-**You need:** a Linux host, Rust/Cargo, Git, Python 3, [Zed build dependencies](wiki/Installation.md#requirements), and a trusted HTTPS route reachable from your device. Tailscale is the recommended first setup. The first patched Zed build can take a while.
+Have a model working in Zed and a private route with trusted HTTPS. Check the [Linux build requirements](wiki/Installation.md#requirements) first, including Rust 1.100.0 and the WebRTC SDK.
 
 ```sh
 git clone https://github.com/tjnull/zedlink.git
@@ -91,33 +39,86 @@ cd zedlink
 bash tools/setup_zed_ide.sh
 ```
 
-The guided setup builds patched Zed and the gateway, configures the connection, and installs Zed tasks. For Tailscale, sign both devices into your tailnet and enable MagicDNS and HTTPS certificates first. Setup can provision certificates and install automatic renewal.
+1. **Open your project.** Follow the installer, then launch **ZedLink — Patched Zed**. Enable ZedLink in Settings.
+2. **Share a conversation.** In the Agent panel, enter `/remote-control` in the thread you want to continue. Choose **Remote Control**.
+3. **Pair your phone.** Start the gateway in **Settings → ZedLink → Projects and Windows**. Open **Paired Devices**, choose **Open Browser QR**, and [verify the pairing details](wiki/Pairing-and-First-Run.md).
+4. **Try the handoff.** Open that thread on your phone and ask a question. Watch the same message and reply appear in desktop Zed.
 
-Then:
+Keep Zed and the gateway open. If your phone disconnects, the agent keeps working. Use `/remote-control` again to stop sharing the thread.
 
-1. Launch **ZedLink — Patched Zed** and open the project you want to use.
-2. Enable ZedLink in Settings and expose the desired conversation with `/remote-control`.
-3. Start the gateway and choose **Pair a device**. Use either the browser QR page or the terminal QR option.
-4. Open the trusted HTTPS address on your device, pair, and select the session.
+[Configure HTTPS](wiki/Configuration.md) · [Use multiple machines](wiki/Machines.md) · [Troubleshoot a connection](wiki/Troubleshooting.md)
 
-For connection problems, use **Check Tailscale Connection** and **Guided Tailscale Repair** in ZedLink settings. The guided flow checks DNS, certificate trust, the active gateway certificate, and renewal before a separate phone-side HTTPS check. See the [troubleshooting guide](wiki/Troubleshooting.md#phone-can-ping-but-https-times-out).
+## Inside the gateway
 
-Follow the [installation guide](wiki/Installation.md), [configuration guide](wiki/Configuration.md), and [pairing guide](wiki/Pairing-and-First-Run.md) for the full walkthrough.
+<picture>
+  <source media="(prefers-color-scheme: light)" srcset="assets/screenshots/gateway-light.png">
+  <img src="assets/screenshots/gateway-oled.png" width="100%" alt="Gateway Home for Orbit Notes with Current, Attention, Running and Shared filters, plus project files and machine controls">
+</picture>
 
-## Security & status
+<p align="center">
+  <a href="assets/screenshots/gateway-oled.png">OLED desktop</a> ·
+  <a href="assets/screenshots/gateway-light.png">Light desktop</a> ·
+  <a href="assets/screenshots/gateway-phone.png">OLED phone</a> ·
+  <a href="assets/screenshots/gateway-phone-light.png">Light phone</a>
+</p>
 
-- Network access alone never grants control: devices must pair, and TLS is required.
-- Only explicitly exposed projects and conversations are available remotely.
-- Terminal, debugger, and desktop clipboard access require their respective permissions.
-- Zed remains authoritative for execution and approvals. Remote clients do not blanket-approve tools.
+| If you want to… | Open |
+| --- | --- |
+| Find an agent that needs a decision | **[Home](wiki/User-Guide.md#gateway-home)** → **Attention**. Use **Current** for selected or active threads and **Shared** for idle ones. |
+| Give the agent its next task | **[Chats](wiki/User-Guide.md)**. Queue a follow-up in a native Zed Agent or Zed-hosted ACP conversation. External agents receive it after the current turn finishes. |
+| Check a change before approving it | **[Workspace](wiki/Machines.md#project-editing-and-git)**. Inspect files and diffs. Terminal, debugger, editing, and Git controls depend on desktop permissions. |
+| Return to a completed job | **[Activity](wiki/Mobile-Apps.md#review-activity-across-projects)**. Open the alert to return to its original project and conversation. |
+| Switch computers | **[Machines](wiki/Machines.md)**. Pair each gateway independently. Updated Zed windows report the desktop name and operating system. |
 
-The Linux/browser path has local gateway fixtures and real patched-Zed tests; a physical iPhone Safari same-thread round trip over Tailscale has also been recorded. These results do not establish every feature on every client. Signed app releases, background notifications requiring push credentials, and broader physical-device testing remain pending. See [project status](wiki/Project-Status.md) and the [public-release checklist](wiki/Development.md#public-release-check).
+## Demos
 
-Report vulnerabilities through [SECURITY.md](SECURITY.md).
+These recordings follow a retry policy review in **Orbit Notes**, a disposable Python project. Zed handles the native thread, permission request, terminal, and child-agent history. The short clips show the two sides of one conversation.
 
-## Develop & contribute
+- [**Desktop to phone**](assets/recordings/handoff.mp4) · **0:29** &nbsp; Follow the conversation across both screens.
+- [**Desktop review**](assets/recordings/desktop-browser.mp4) · **0:28** &nbsp; Switch themes and inspect the retry function in `src/reconnect.py`.
+- [**Mobile approval**](assets/recordings/mobile-browser.mp4) · **0:20** &nbsp; Review the exact command, allow it once, and read the test results.
+- [**Full walkthrough**](assets/recordings/zedlink-in-action.mp4) · **1:24** &nbsp; Skip to 0:34 for approvals or 0:50 for delegation and Agent history.
 
-The repository contains the gateway and web UI in `gateway/`, protocol types in `protocol-core/`, native client source in `ios/` and `android/`, and setup/test tools in `tools/`. The ignored `zed-source/` checkout comes from the maintained fork; the reviewable integration patch is in `patches/`.
+[Chapters and recording instructions](assets/recordings/README.md) · [Screenshots and capture notes](assets/screenshots/README.md)
+
+## Platforms
+
+| Platform | What you can use today |
+| --- | --- |
+| **Linux + browser** | The best-tested setup. Use trusted HTTPS in a desktop or mobile browser. On iPhone, Safari’s **Add to Home Screen** also works. |
+| **[iOS](ios/)** | SwiftUI development client. The latest source adds a visible terminal draft, queue priorities, and [local model benchmarks](wiki/Mobile-Apps.md#benchmarks-on-iphone). These changes still need a signed device test. |
+| **[Android](android/)** | Compose development client. See the [mobile build guide](wiki/Mobile-Apps.md) for requirements and device testing. |
+| **[macOS host](wiki/Machines.md#macos-host)** | Experimental. Native build and live session verification are pending. |
+| **[Windows host](wiki/Machines.md#windows-with-a-linux-gui-distribution)** | The experimental WSL 2 launcher runs Linux Zed. Native Windows hosting is unsupported. |
+| **[Remote workspaces](wiki/Machines.md#remote-workspaces)** | Limited conversation controls for explicitly shared single-root SSH, container, and WSL projects. |
+
+Updating the gateway leaves installed mobile apps unchanged. Background push delivery requires a configured provider and device verification. [See what has been tested](wiki/Project-Status.md).
+
+<details>
+<summary><strong>Preview the iPhone connection screens</strong> · design mockups</summary>
+
+These earlier layout studies use sample data. The current SwiftUI screens still need native visual verification.
+
+<picture>
+  <source media="(prefers-color-scheme: light)" srcset="assets/screenshots/ios-connections-light.png">
+  <img src="assets/screenshots/ios-connections-dark.png" width="100%" alt="Illustrated iPhone Connections and Connection details layouts with workspaces, a connection check, and pairing diagnostics">
+</picture>
+
+[Dark mockup](assets/screenshots/ios-connections-dark.png) · [Light mockup](assets/screenshots/ios-connections-light.png)
+
+</details>
+
+## Access and privacy
+
+A paired device reaches the gateway over authenticated HTTPS and WebSocket. The gateway talks to Zed through a private local socket. Zed controls which projects and threads are shared and which tools require approval. Your phone needs both network access and device authorization.
+
+Start with [view-only access](wiki/Configuration.md#device-access) for a device that only needs to follow progress. Revoke access from the desktop if you lose a device. Keep pairing codes and QR links private.
+
+[Security guide](wiki/Security.md) · [Report a vulnerability](SECURITY.md)
+
+## Build and contribute
+
+The [gateway and web UI](gateway/), [protocol](protocol-core/), [mobile clients](wiki/Mobile-Apps.md), and [test tools](tools/) live here. The [maintained Zed fork](https://github.com/tjnull/zed/tree/zedlink/native-agent-remote-control) and [bundled patch](patches/zed-native-agent-remote-control.patch) target [Zed 1.33.0 at `3b41dc2`](https://github.com/zed-industries/zed/commit/3b41dc26161f439597e42a189131869c46775d8c).
 
 ```sh
 bash tools/check_linux.sh
@@ -125,14 +126,10 @@ python3 tools/test_gateway_transport.py
 python3 tools/check_public_release.py
 ```
 
-Start with [CONTRIBUTING.md](CONTRIBUTING.md), [development and testing](wiki/Development.md), and the [Zed upstream proposal](wiki/Zed-Upstream-Proposal.md). The bridge is based on pinned upstream revision `3b41dc26161f439597e42a189131869c46775d8c` (Zed 1.33.0); see the proposal for the extension API gaps and core contribution path.
+[Contributing](CONTRIBUTING.md) · [Development guide](wiki/Development.md) · [Source packages](wiki/Development.md#prepare-a-source-package) · [Upstream proposal](wiki/Zed-Upstream-Proposal.md)
 
-## Credits
+---
 
-Thank you to **Ringmast4r** and **diablo_rain** for helping test ZedLink and supporting the project. Their feedback helps identify device issues and improve the experience.
+Thanks to **Ringmast4r** and **diablo_rain** for testing and reporting device issues, and to the [Zed contributors](wiki/Credits.md) for the editor.
 
-ZedLink builds on Zed and its contributors' work. See [credits](wiki/Credits.md) for acknowledgements and the separate licensing boundary.
-
-## License
-
-[Apache License 2.0](LICENSE). The separately maintained Zed fork retains its upstream licenses.
+ZedLink is licensed under [Apache 2.0](LICENSE). The Zed fork retains its upstream licenses.

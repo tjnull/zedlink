@@ -23,6 +23,7 @@ def rewrite(markdown: str) -> str:
         f"{REPOSITORY_BLOB}/assets/screenshots/README.md",
     )
     markdown = markdown.replace("../assets/screenshots/", "images/")
+    markdown = markdown.replace("../assets/recordings/", f"{REPOSITORY_BLOB}/assets/recordings/")
 
     def main_repository_link(match: re.Match[str]) -> str:
         suffix = match.group(1)

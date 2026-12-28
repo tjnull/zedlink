@@ -2,6 +2,14 @@
 
 [← Wiki home](README.md)
 
+## Gateway Home
+
+New browsers open in **OLED black**. Use the sun or moon at the top of Home to switch between [OLED black](../assets/screenshots/gateway-oled.png) and [Light](../assets/screenshots/gateway-light.png). The browser remembers the theme for that gateway. You can also choose a theme while pairing or in **Settings → Appearance**.
+
+**Current** shows desktop-selected sessions, running work and requests that need a response. Choose **Running** to see active turns, **Attention** to find pending decisions, or **Shared** to include idle shared sessions. Typing a search also includes idle sessions. To change scope, select a project in **Projects** and clear its filter when finished.
+
+Choose a session to open the conversation. **Resume chat** returns to the selected conversation. The four-square button beside **New chat** takes you back to Home. Use [Machines](Machines.md) to monitor a separately paired computer.
+
 ## Sessions and live activity
 
 Sessions are grouped by attention, running, and pinned state. Select a saved gateway first, then select the Zed target when a gateway advertises more than one instance. Drafts, event cursors, and uncertain sends remain scoped to that exact gateway, target, epoch, and thread.

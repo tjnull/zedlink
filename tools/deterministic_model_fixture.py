@@ -9,7 +9,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 MAX_BODY = 1024 * 1024
-COUNTERS = {"stream": 0, "delay": 0, "browser_stop": 0,
+COUNTERS = {"image": 0, "stream": 0, "delay": 0, "browser_stop": 0,
             "approval": 0, "approval_followup": 0, "fallback": 0, "disconnected": 0}
 COUNTER_LOCK = threading.Lock()
 TOOL_SHAPES = []
@@ -77,7 +77,12 @@ class Handler(BaseHTTPRequestHandler):
         names = {tool["name"] for tool in shapes}
         has_tool_result = any(isinstance(message, dict) and message.get("role") == "tool"
                               for message in current_turn)
-        if "ZEDLINK_FIXTURE_APPROVAL" in serialized and has_tool_result:
+        if any(isinstance(part, dict) and part.get("type") == "image_url"
+               and part.get("image_url", {}).get("url", "").startswith("data:image/")
+               for message in current_turn if message.get("role") == "user"
+               for part in message.get("content") or []):
+            case, pieces, pause = "image", ["Fixture received image."], 0
+        elif "ZEDLINK_FIXTURE_APPROVAL" in serialized and has_tool_result:
             case, pieces, pause = "approval_followup", ["Sentinel operation resolved."], 0
         elif "ZEDLINK_FIXTURE_APPROVAL" in serialized and FIXTURE_ROOT and "terminal" in names:
             case, pieces, pause = "approval", [], 0

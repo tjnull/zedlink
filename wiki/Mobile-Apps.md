@@ -11,7 +11,7 @@ The [UI assessment below](#ui-assessment-of-zed-mobile) compares ZedLink with an
 | Client | Install path | Current boundary |
 | --- | --- | --- |
 | Browser / PWA | Open the trusted HTTPS origin; optionally add it to the home screen | Most complete and easiest path |
-| iOS | Build and sign locally with macOS and Xcode | [Simulator tests passed](https://github.com/tjnull/zedlink/actions/runs/49683131397) with demo UI fixtures. Physical-device coverage pending. |
+| iOS | Build and sign locally with macOS and Xcode. An [experimental xtool preview](#local-iphone-preview-with-xtool) is also available in source. | [Simulator tests passed](https://github.com/tjnull/zedlink/actions/runs/49683131397) with demo UI fixtures. Physical-device coverage pending. |
 | Android | Build a development APK with JDK 17, Android SDK, and Gradle | Source available; terminal and speech reports still need physical-device validation |
 
 There is no documented stable App Store or Play Store release. Treat native packages as development builds.
@@ -38,6 +38,21 @@ Before sharing a build, verify on a physical phone:
 - image selection/annotation, clipboard, dictation, and accessibility; and
 - notification behavior while foregrounded, backgrounded, and terminated.
 
+### Local iPhone preview with xtool
+
+The experimental SwiftPM configuration in `ios/` builds the same SwiftUI sources under a separate **ZedLink Local** identity. It has not been compiled or signed here. The [Linux setup guide](https://xtool.sh/documentation/xtool/installation-linux/) covers Swift, usbmuxd, an iOS SDK derived from Apple's Xcode download, and Apple signing. A trusted physical iPhone must be reachable over USB. If Linux runs in a VM, pass the device through to the guest.
+
+With those prerequisites already configured, the intended [xtool device workflow](https://xtool.sh/tutorials/xtool/first-app/) from the repository root is
+
+```sh
+cd ios
+xtool dev
+```
+
+Launch **ZedLink Local** on the phone. The debug configuration opens a labeled Sessions demo with sample data. Check Current, Running, Shared, project filtering, text size and light/dark appearance. Open **Update the project documentation** to try the composer, photo review and removal in an offline sample conversation. Sending, session creation and pairing are disabled in the preview. To test the gateway, set `ZedLinkSessionPreview` to false in `ios/Local-Info.plist`, rebuild, relaunch and pair this separate install against a disposable workspace. The local build omits the APNs entitlement. Use the Xcode project for notification provisioning and XCTest.
+
+Repeat `xtool dev` and relaunch after edits. This workflow provides no live SwiftUI canvas or automatic screen feed to the assistant. Use device screenshots for visual review. No hosted runner is involved.
+
 ## Build Android
 
 Use an existing JDK 17, Android SDK, and Gradle 8.10.2. Keep caches on disk outside the repository. From the repository root:
@@ -60,16 +75,50 @@ adb install -r android/app/build/outputs/apk/debug/app-debug.apk
 
 Android rejects an update signed by a different key. Uninstalling clears app data and requires pairing again.
 
-Every Android UI change must increment version/build metadata. When reporting a problem, copy **Settings → Help & about → Version, build, and interface revision**. The current source declares version **0.2.20 (22)** and interface revision **2026.12.13.1**. Local compilation and installation of this revision are pending.
+Every Android UI change must increment version/build metadata. When reporting a problem, copy **Settings → Help & about → Version, build, and interface revision**. The current source declares version **0.2.25 (27)** and interface revision **2026.12.27.3**. Local compilation and installation of this revision are pending.
+
+## iPhone Duo and resizable windows
+
+Build the iPhone target with the iOS 27.1 SDK or newer for both displays. The minimum deployment target remains iOS 17. See [Apple’s iPhone Duo preparation guide](https://developer.apple.com/iphone-duo/prepare/). A narrow window shows one conversation. A wide conversation can show the project's Current and Shared sessions alongside the chat. The sidebar collapses in compact height and with accessibility text sizes.
+
+For a local test, use a disposable simulator in Xcode and run the session preview tests. Fold, unfold and rotate while editing a draft and reviewing a photo. Check the active conversation, input focus, toolbar, tab bar, keyboard, send button and any pending approval. Rotation tests alone do not validate the fold transition. Device testing is pending.
+
+## Finding current sessions
+
+Both phones start on **Current**. A conversation must be shared and either selected in its desktop Agent panel, working, waiting for approval or waiting for input. Pending requests and running work appear first in the default ordering. An idle conversation selected on the desktop says **Selected in Zed**. An old failure, a pin or a previous visit alone does not make a session current.
+
+- **Running** narrows the list to work in progress, including retries and context compaction. Pending decisions stay in **Current** and **More → Needs attention**.
+- **Shared** includes other idle conversations exposed for remote access. Older editors without the desktop selection field require this view to find idle sessions.
+- **More** includes pins, requests or failures, Archived and Removed. iOS also has **Saved copies** for offline reading.
+
+### Swipe actions on iPhone and Android
+
+Swipe right on a session to **Archive** it on this device. Use **More → Archived** and swipe right again to **Restore**. Archived sessions leave Current and Shared. Active work can still appear in Running and Needs attention.
+
+Swipe left to **Delete** and confirm. This removes the local draft, pin and any saved iPhone transcript. Resolve a pending send first. If the desktop session is still shared, use **More → Removed → Restore** to show it again. Deleted drafts cannot be recovered. You can also long-press a row on iPhone or use the row menu on Android.
+
+Neither action stops, unshares or deletes the desktop conversation. The device keeps the session ID to filter future refreshes. Gateway alert preferences are separate. Mute the session if you also want to stop alerts.
+
+To create a session, tap the **square and pencil** in Sessions on iOS or **+** on Android. Select a workspace and agent, optionally add a title and choose **Create**. The action requires a connected device with control access and session creation enabled. The updated editor opens the same thread in that workspace's Agent panel. Replaying the request leaves later desktop selections alone. Reopen the updated patched editor and restart the updated gateway when safe, then install the new clients. Already running processes and installed apps keep their previous behavior until updated.
+
+With multiple projects, tap **Switch** beside the project name in **New Session**. Search by project name or ID. Available projects appear first with counts when known. The checkmark shows the current destination. Offline and stale entries cannot be selected. Choosing a project changes the active workspace immediately and reloads its agents. Your optional title stays in the form. Check the project and agent before tapping **Create**. Cancel closes the form and leaves the chosen workspace active.
+
+## Connections on iPhone
+
+In the updated iOS source, **Connections** shows the current computer once, with its status, route and HTTPS address. Tap its name to read or copy the full address, reconnect or edit the profile. Use **+** to add another address. Under **Other connections**, tap a name to inspect that route or **Connect** to switch.
+
+**Check connection** opens a five-step report for HTTPS, gateway identity, device authorization, desktop Zed and shared sessions. A failed step stops the check. The remaining steps show **Skipped**. The timestamp belongs to the last manual check. A route name such as Tailscale identifies the saved configuration. Check the VPN app itself for tunnel status.
+
+Select an available project under **Workspaces**. Expand **Shared sessions** to see the selected workspace's exposed conversations. When disconnected, a list from the last successful check is labeled with its check time.
 
 ## Monitoring multiple projects
 
 Rebuild both the gateway and the patched editor. Install a fresh app build, then [share each disposable conversation](Configuration.md#monitor-two-local-projects-with-codex-acp). If the selected project goes offline, choose an available one explicitly. Pins and drafts follow the selected workspace and conversation.
 
-On iOS the project menu above the search results filters the list without changing the conversation. The connection menu selects the destination for new sessions. Tap the online count to see each project's status and last sync. An offline selection leaves other reachable projects available. Finish a pending send or clear attachments before changing projects.
+On iOS tap the **folder** beside the connection status to filter by project. Open the workspace name to switch destinations or choose **Workspace overview** for each project's status and last sync. The magnifying glass opens search. The sliders open more filters, sorting and compact rows. **Activity** has pending decisions and recent alerts. Sessions updates automatically while connected. Pull down to check immediately. An offline selection leaves other reachable projects available. Finish a pending send or clear attachments before changing projects.
 
 - **Latest activity** sorts by the last observed sharing or Agent event across projects.
-- **Recently opened** orders available rows by your last visit on this device. The app remembers up to 100 gateway, project and conversation IDs with timestamps. An unshared thread can appear as a saved copy if cached in the selected project.
+- **Recently opened** orders available rows by your last visit on this device. The app remembers up to 100 gateway, project and conversation IDs with timestamps. Previously unopened sessions remain visible after the visited ones within each priority group.
 - **By project** and **By status** show collapsible sections. The **Updated** filter shows changes observed while you were away from a conversation.
 - Search matches project, agent, title or thread ID. Identically named projects display part of their target ID to distinguish them.
 
@@ -77,9 +126,75 @@ For a device check, pair with an isolated gateway and open two disposable projec
 
 If a send cannot be confirmed, check the desktop before clearing the pending receipt. Android stores the receipt identity before submitting. Returning to the conversation checks the original request on that instance. A recovered receipt has no retry payload after process termination. Local drafts are stored separately.
 
+## Workspace and conversation shortcuts
+
+On iOS, tap **+** and open the project picker. Search by name or project ID, then tap the star to favorite a workspace. The current workspace menu also has a favorite action. The Sessions screen shows available favorites and recent destinations below the workspace name. Selecting a destination uses the existing connection and session selection flow. Favorites and the last eight projects are saved locally per gateway.
+
+Use **Settings → Diagnostics** to check the selected route, the gateway identity and response time, desktop workspace availability, and the conversation event stream. Checks repeat every 12 seconds while the view is active. A reachable HTTPS endpoint alone cannot identify which tunnel carried the traffic. Check the system VPN app if the route is unclear.
+
+In chat, tap the changes icon for the project diff. **Errors** cycles through failed tool calls in loaded history. Load earlier messages to include older failures. The outstanding review button jumps to approval or input cards. Review each decision explicitly in the conversation.
+
+## Viewing a desktop localhost page
+
+A phone on another network can view a read-only desktop browser snapshot over its existing paired HTTPS route. The phone still needs to reach the gateway. Keep the development server bound to loopback. Only share trusted test pages without secrets. The desktop browser runs their scripts in a fresh profile and may load their external resources.
+
+1. Run the updated gateway and open a shared thread with a controlling device. Project context access must be enabled in Zed. Check **Settings → Diagnostics** for **Desktop page previews** and **Project ID**.
+2. Start the development site on the workstation. From the ZedLink repository on that machine, share the exact URL in your conversation. For example, for project ID `default` run
+
+   ```sh
+   python3 tools/share_localhost.py --target default http://localhost:3000/
+   ```
+
+   The helper uses installed Firefox, geckodriver, Selenium and Pillow. For a single configured project, omit `--target`. If needed, add `--state-dir /path/to/private/gateway/state`. The default is `~/.local/state/zedlink`. Run one helper per page.
+3. In the iOS or Android session, tap **Preview desktop page** underneath the link. Pinch to zoom. **Refresh** captures the current browser view, including hot reload changes. For static pages without hot reload, restart the helper to reload the site. The screenshot covers up to the first 3600 pixels. Forms and links inside the snapshot are inactive.
+4. Press **Ctrl+C** on the workstation to stop new captures. Previously displayed or saved images may remain on devices.
+
+Read-only sharing applies to **all controlling devices with an exposed conversation in that project**. It does not publish a port, forward cookies from your regular browser or allow devices to navigate the page. Use the same scheme, host, port, path, query and fragment. Supported hosts are `localhost`, `127.0.0.1` and `[::1]`. HTTPS needs a trusted certificate. If a page redirects, share its final local address and use that link in chat.
+
+### Interactive preview
+
+On the updated iPhone app or gateway web client, open a localhost link using **Preview**. For interaction, explicitly start the desktop publisher in interactive mode with a trusted, disposable development site.
+
+```sh
+python3 tools/share_localhost.py --interactive --target default http://localhost:3000/
+```
+
+Replace the target and URL with the project ID and exact link. The first paired controller to request the page binds this browser to that device and exposed thread. Stop with Ctrl+C and restart to change users or threads. This grants access to the **whole development origin**, including same-origin pages reached through links and forms. Submissions can change data. Use test values only. Avoid secrets and services with access to production.
+
+Use **Back**, **Home**, **Up**, **Down** and the visible controls below the image. Apply each field individually before submitting. **Refresh** reads the current browser view without resubmitting. If an action is unconfirmed, check the page before trying it again. Controls cover visible same-origin links, buttons, text inputs and single-choice selects. Password fields, uploads, pop-ups and cross-origin flows are unsupported. Android uses the read-only publisher.
+
+## Sending a photo on iPhone
+
+Copy a screenshot, press and hold in the message field, then choose **Paste**. You can also use **+ → Paste image from phone** or the **photo** icon. Draw on the review if needed and tap **Attach**. Tap a thumbnail to edit it, or **×** to remove it. The up arrow sends the draft. You can add a caption before sending.
+
+- A photo alone requires the updated desktop Zed patch. An older editor or a draft with project files needs a message. Check **Settings → Diagnostics → Photos without a caption**.
+- If attachments are unavailable, check the desktop ZedLink setting `allow_attachments`, device access and the selected model’s image support. Switch to an image-capable model before sending.
+- The app prepares JPEGs up to 1600 pixels on the long edge and 1 MiB each. Up to eight attachments share a 2 MiB request limit including base64 and request fields. Send fewer photos together if prompted.
+- If delivery is uncertain, check the same conversation on the desktop before attempting a new send.
+
+## Viewing images from a conversation
+
+Tap a thumbnail under a message to open it full screen. **Conversation images** collects images from the loaded messages, including agent and tool output. When an agent saves an image in the project, ask it to link the PNG, JPEG or WebP with a path relative to the project root. Linked files require project context on desktop Zed. Hidden, ignored and outside-project files remain private. A linked file shows the current version on disk.
+
+Tap a project-relative Markdown link to open a visible image or read a text file within the paired project. HTML files open as source. Use the localhost publisher for a running page. A link to an ignored folder such as this repository’s original docs preview directory stays inaccessible. For the Connections mockups, open **Workspace → Files → assets → screenshots** and select the dark or light iOS Connections PNG.
+
+## Returning to a draft on iPhone
+
+Switch conversations or projects on the same saved connection. **Current** includes live, unarchived sessions marked **Draft with attachments**. Reopen the session to continue. Photos and project file selections stay in memory for that Zed window and thread. The app keeps up to 16 MiB of draft photos across sessions. Disconnecting, changing profiles, quitting the app or restarting the Zed window can discard those attachments. Text drafts stay on the phone until cleared or the saved connection is removed.
+
+## Reviewing follow-ups and delivery on iPhone
+
+**Return** adds a line. While the agent is busy, tap **Queue** to send a follow-up. The keyboard stays open so you can write another after Zed acknowledges the first. The separate red **Stop** control cancels the active turn.
+
+Tap **Manage** beside the queue to see **Up next**. Choose **Run next** on a later follow-up to put it first. This leaves the current turn running. External ACP agents receive the follow-up after the turn finishes. Outstanding approval requests still need a decision. Reordering needs the updated gateway and Zed patch. You can move a message ahead of your own waiting messages only. Desktop, other-device and steering entries keep their priority.
+
+**Remove** applies to one follow-up sent by this device. **Clear all queued messages** needs desktop permission and a separate confirmation. It includes messages from other devices. If the queue changes while you review it, check the updated order before trying again.
+
+If a reply gets lost, return to **Sessions** and tap **Review delivery**. The app checks the original request with Zed when it reconnects. **Check status** only reads the receipt. **Retry same request** needs the original in-memory message, pairing and live session. **Clear** forgets the local delivery record. Check the desktop conversation before clearing or submitting the message again.
+
 ## Finding a session and copying a reply
 
-In Sessions, use **Show all sessions** to clear a search and its activity filter together. The pin beside a recently opened session works the same way as the pin in the main list. To search the loaded messages on either phone, open **Session actions → Find in conversation**. After an assistant answer, **Copy reply** copies its Markdown to the phone clipboard and briefly shows **Copied**. Thinking stays in its own disclosure.
+When a search has no matches, use **Show shared sessions** to clear it and return to the shared list. To search the loaded messages on either phone, open **Session actions → Find in conversation**. After an assistant answer, **Copy reply** copies its Markdown to the phone clipboard and briefly shows **Copied**. Thinking stays in its own disclosure.
 
 The November 30 test build passed 26 Android unit tests and 17 tests on an Android 16 emulator. The debug APK is version 0.2.18 (20), interface 2026.11.30.1. [Download the APK archive](https://github.com/tjnull/zedlink/actions/runs/46543950198/artifacts/15438063037) or [view the Android run](https://github.com/tjnull/zedlink/actions/runs/46543950198).
 
@@ -114,11 +229,33 @@ These are source changes for the next test build. The paired gateway and real Ze
 
 Camera scanning must produce a reviewable connection draft before a network request. If scanning returns to Sessions, use **Paste pairing link**, record the app version, and include the exact route type in the issue.
 
+## Desktop identity and settings
+
+Updated Zed windows report their short computer name and OS over the paired connection. Sessions, Connections, Settings and the gateway identify the computer running the Zed editor. A remote project can run elsewhere. A Windows desktop running native Zed reports Windows even when its gateway is in WSL. Zed running inside Linux reports Linux. Older bridges may supply only the saved connection name.
+
+Settings groups the current connection, appearance, notifications, device locking, a terminal font preview and connection diagnostics. The OLED option uses the existing dark theme preference.
+
+## Benchmarks on iPhone
+
+1. Open an idle, shared conversation in a disposable project with a local model configured in Zed or its ACP. Leave the draft and queue empty.
+2. Select **Benchmarks** after **Activity**, either in the tab bar or by scrolling the workspace tabs. Check the desktop, conversation, model and harness. **Agent settings** opens the selectors offered by this session. An ACP can keep its provider private, so verify the actual local endpoint on the desktop.
+3. Choose a test. **Model** checks exact arithmetic with no observed tools. **Harness** also asks for one directory listing. **Skill** requests the installed skill name you enter. Choose a trusted skill appropriate for the task. **Multi-agent** requests two child agents, each with a different calculation.
+4. Review the exact message and confirm once. This sends a real turn to the selected session. Resolve ordinary approval requests in Sessions. **End measurement** leaves desktop work running.
+5. Compare elapsed time, first observed reply, tools and new child agents across runs. Times include requests, agent work, approvals and refresh delays. These are small integration checks. They cannot measure raw inference throughput or overall model quality. Repeating in the same chat can change results because earlier answers are in context.
+
+The app checks the final answer and available tool or child-session evidence. A correct answer without enough evidence shows **Setup unverified**. Hidden tool details, a different tool name or an ACP without child-session reporting can cause this result. Overlapping user turns invalidate a run. The last 20 results stay in memory for this session. Changing sessions or disconnecting clears them.
+
 ## Workspace and terminal behavior
 
 Both native apps expose capability-gated Files, Changes, Terminal, Tasks, Debug, and Activity views. Files are listed one entry per row and stay inside the exposed worktree.
 
-The terminal selects or creates native Zed project terminals. Mobile input remains editable and visible before Return, then the authoritative Zed terminal refresh confirms delivery. Switch terminals by tapping the title. The native PTY is resized to the visible phone grid before subsequent commands so new directory listings fit the screen more naturally.
+The terminal selects or creates native Zed project terminals. Switch terminals by tapping the title. The native PTY is resized to the visible phone grid before subsequent commands so new directory listings fit the screen more naturally.
+
+On iPhone the draft sits directly above the keyboard. Open **Keys** for Tab, arrows, Escape, Ctrl C and Type only. Hide the keyboard to restore extra controls on a compact landscape screen. The text size and wrap options are shared with Settings.
+
+In the updated iOS terminal, the bright cursor and separate draft show the exact text waiting to be sent. Return inserts a line break. **Run** submits the draft with Return. **Enter** sends an empty Return. **Type only** sends the draft without adding Return, and **Tab** sends it with a completion request. A pasted line break or control sequence prompts for confirmation. Arrow keys, Escape and Ctrl C go directly to the selected terminal and leave your unsent draft in place.
+
+Use the menu beside the terminal name to adjust text size and line wrapping. A draft stays in memory for that terminal until sent, cleared or disconnected. If delivery is uncertain, inspect the terminal before retrying. Commands can execute even when the acknowledgement fails to reach your phone.
 
 Terminal output is a bounded styled snapshot. Full-screen terminal applications, mouse input, exact cursor projection, and every custom font glyph are not established as fully supported.
 
@@ -145,9 +282,35 @@ The operating system chooses whether an alert appears on iPhone or Watch. ZedLin
 
 ### Optional background push
 
-For iOS, sign the app with Push Notifications enabled for `dev.zedlink.app`. Set `ZEDLINK_APNS_KEY_FILE`, `ZEDLINK_APNS_TEAM_ID` and `ZEDLINK_APNS_KEY_ID` in the private gateway environment. Restrict the signing key to the owner. Restart the gateway, register under Notifications, and use the native push test on a physical phone. Verify both development and production separately.
+For iPhone alerts outside the app, the desktop gateway uses Apple Push Notification service (APNs). The gateway, Zed window and shared session must remain available. Local tests alone cannot verify background delivery.
+
+1. Sign the iOS app with [Push Notifications enabled for its App ID](https://developer.apple.com/documentation/usernotifications/registering-your-app-with-apns). The default app ID is `dev.zedlink.app`. Match the build's `APNS_ENVIRONMENT` to the signing profile. Development uses the sandbox, and production uses the production provider. A simulator preview or unsigned build cannot verify the signed phone configuration.
+2. Keep the Apple APNs signing key outside the checkout on the workstation. Restrict the file to the owner with mode 0600. Never paste the key contents into a command or chat.
+3. From the project root, use the updated gateway and run these commands. The setup asks for the absolute path to the .p8 file, Apple team ID, key ID and signed bundle ID.
+
+```bash
+python3 tools/zedlink_manager.py configure-apns
+python3 tools/zedlink_manager.py check-apns
+python3 tools/zedlink_manager.py restart-gateway-detached
+```
+
+The manager stores the file path and identifiers in the private state directory's `apns.json`. The signing check runs locally without contacting Apple. Restart briefly interrupts phone connections. For service-managed deployments, the existing environment takes precedence when `ZEDLINK_APNS_KEY_FILE` is set. Set `ZEDLINK_APNS_TEAM_ID`, `ZEDLINK_APNS_KEY_ID` and optionally `ZEDLINK_APNS_TOPIC` in that same service environment.
+
+4. In **Settings → Notifications**, allow notifications, retry registration, and choose **Test background alerts in 10 seconds**. Lock the phone. Reopen Settings to check whether Apple accepted the test. Check iOS Lock Screen, banner, Focus and Watch settings if it did not appear. Verify a real completion and an approval separately.
+
+Without an Apple signing key, you can use [Home Screen web push](https://developer.apple.com/documentation/usernotifications/sending-web-push-notifications-in-web-apps-and-browsers). Open the gateway in Safari, choose **Share → Add to Home Screen**, launch from that icon, pair the web app and select **Web alerts → Enable notifications**. Choose **Test in 10 seconds** and lock the phone. The gateway handles the countdown. Reopen Web alerts to see whether the push service accepted the test. Alerts open the Home Screen web app. This requires trusted HTTPS and separate browser permission.
+
+### Lock Screen progress
+
+Generate the iOS project from `ios/project.yml` and sign both the app and its embedded **ZedLinkActivity** widget. If you change the app bundle ID, update the extension ID to use that prefix followed by `.activity`. The xtool demo excludes the widget.
+
+With Live Activities allowed in iPhone Settings, open a running conversation with a confirmed turn ID, tap the conversation menu and choose **Follow on Lock Screen**. **Stop Lock Screen activity** ends tracking and leaves the desktop turn running. The Lock Screen shows generic phases and time since you started following. It never offers approval actions. One turn per device can be followed.
+
+With Apple Push registered, the gateway uses the separate [ActivityKit push token](https://developer.apple.com/documentation/ActivityKit/starting-and-updating-live-activities-with-activitykit-push-notifications) to update or end the activity while ZedLink is suspended. Otherwise updates require the foreground app. The display marks old status stale after three minutes. A gateway restart clears the subscription. Stop and start following again to register it. Physical delivery still needs validation on a signed iPhone.
 
 ### Review activity across projects
+
+The iOS Activity overview shows running sessions, attention requests, unread alerts and seven days of available inbox events. The chart only includes retained alerts. Workspace Activity shows session entries, queue size, pending approvals, context use when reported and child agents. Debug shows the adapter, launch configurations, active and terminated sessions, thread IDs, execution state and pause count. While Debug is visible and the app is active, supported session data refreshes every five seconds.
 
 On iOS, choose **Activity** or tap the bell in Sessions. On Android, choose **Activity**. In a browser, open **Overview → Activity inbox**. Search by workspace, agent, session title or event. Open an event to read it or use **Mark all as read**. Events are shared through the paired gateway. Each paired device keeps its own read status and alert preferences.
 
@@ -155,7 +318,7 @@ On iOS, choose **Activity** or tap the bell in Sessions. On Android, choose **Ac
 
 On iOS, **Needs attention** shows current requests and failures from available shared workspaces. **Recent alerts** shows events recorded by the gateway for conversations still exposed. The gateway keeps up to 128 records for seven days. Alerts show a generic event description and routing identifiers. A tap opens the shared conversation after checking the gateway, workspace, editor instance, and session. Review permission requests in the app.
 
-To check a signed build, pair the iPhone over the intended private route, open one disposable conversation in each of two workspaces, and enable **Settings → Notifications → Enable alerts**. Send **Send native push test**, lock the iPhone, and tap the test alert. Then trigger a turn completion and a permission or input request from the other workspace. Confirm one alert per event and that tapping opens the expected thread. Reconnect after an interval offline and check the inbox for missed alerts. Repeat with each configured ACP and record which events the agent actually reports to Zed. A test accepted by APNs is one step in this check.
+To check a signed build, pair the iPhone over the intended private route, open one disposable conversation in each of two workspaces, and enable **Settings → Notifications → Enable alerts**. Choose **Test background alerts in 10 seconds**, lock the iPhone, and tap the test alert. Then trigger a turn completion and a permission or input request from the other workspace. Confirm one alert per event and that tapping opens the expected thread. Reconnect after an interval offline and check the inbox for missed alerts. Repeat with each configured ACP and record which events the agent actually reports to Zed. A test accepted by APNs is one step in this check.
 
 For Android, the default build uses local notifications only. To build with Firebase Messaging, register the Android app in your own Firebase project. Provide the matching Firebase client configuration as the following Gradle properties in your private user Gradle settings outside this checkout.
 
@@ -176,7 +339,7 @@ In New Session or New chat, choose the workspace before choosing the agent. Swit
 
 Use the workspace overview to distinguish an offline editor from a live editor with no exposed sessions. Reopen the intended workspace in patched Zed and run `/remote-control` in the conversation if needed. A last-known entry can be stale. Wait for fresh workspace details before opening it. On iOS, archiving a session hides it locally. It stays shared in Zed, and it can reappear while running or waiting for attention.
 
-Update the gateway, reload the browser and rebuild both native apps for the current controls. Android source is 0.2.22 (24), UI revision 2026.12.15.1. The gateway advertises `notifications.inbox` and `notifications.update` at `/v1/gateway`. A paired device is required to read or change the inbox.
+Update the gateway, reload the browser and rebuild both native apps for the current controls. See the Android build section for the current interface revision. The gateway advertises `notifications.inbox` and `notifications.update` at `/v1/gateway`. A paired device is required to read or change the inbox.
 
 ## Device test report
 
@@ -211,7 +374,7 @@ Keep ZedLink's platform-native tabs/rail and its light/dark themes. The referenc
 
 Both source clients now place root approvals and input requests beside their matching native transcript entries when the patched bridge supplies IDs. Older or paged-out entries use a review section. A pending-action jump control, recent exposed sessions, a labeled New Agent session action, direct Changes access, a file list, and an agent/model label are in source. iOS uses its existing diff file navigation; Android can select a file from the Changes list and shows additions/removals in the loaded diff. Counts describe only the loaded diff, which may be truncated. The session list still shows the selected gateway and target in its header; a per-row project label is not yet supported by the thread summary. A source audit restored the iOS Recently opened row's accessible thread identifier and added opt-in disposable-thread navigation checks for direct Changes and the recent row.
 
-This source has not been compiled or exercised on a physical phone in the current environment. Permission races, replay, paged history, long streaming, accessibility, and home Wi-Fi routing remain to be validated under [TEST_PLAN.md](../docs/TEST_PLAN.md). Android source metadata is 0.2.17 (19), UI revision 2026.11.07.1. No hosted Actions were dispatched.
+This source has not been compiled or exercised on a physical phone in the current environment. Permission races, replay, paged history, long streaming, accessibility, and home Wi-Fi routing remain to be validated under [the release checklist](Project-Status.md#remaining-release-gates). Android source metadata is 0.2.17 (19), UI revision 2026.11.07.1. No hosted Actions were dispatched.
 
 For the reported route failure with Tailscale connected, the owner initially observed browser/app failure on home Wi-Fi with earlier cellular success. Safari briefly said **“Server cannot be found”** for the same saved `/v1/gateway` URL on both home Wi-Fi and cellular. The saved hostname matches the workstation's current pairing address, and the workstation appears online in the iPhone Tailscale app. **Use Tailscale DNS settings** is enabled; home Wi-Fi DNS is Automatic, no separate DNS app/profile is reported, and iCloud Private Relay is off. Safari reached a certificate warning at the workstation's Tailscale IP and HTTPS port; the owner did not bypass it. That demonstrates private-route and TLS-port reachability for that test. The workstation reports MagicDNS enabled, and its Tailscale hostname matches the enabled route. After refreshing the iPhone's Tailscale DNS preference and tunnel, the normal hostname returned gateway JSON on cellular but still failed on home Wi-Fi. The later home Wi-Fi test below established a timeout by hostname and raw Tailscale IP. [Tailscale says MagicDNS resolves inside the client and bypasses router DNS rebinding filters](https://tailscale.com/docs/reference/faq/dns-rebinding). Do not save the raw IP as a profile or bypass its certificate warning.
 

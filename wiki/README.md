@@ -36,16 +36,11 @@ Browser, iPhone, or Android
 
 ## Interface tour
 
-<table>
-  <tr>
-    <td width="50%" align="center"><img src="../assets/screenshots/mobile-conversation.png" width="300" alt="ZedLink mobile conversation view"><br><strong>Continue the same conversation</strong></td>
-    <td width="50%" align="center"><img src="../assets/screenshots/mobile-terminal.png" width="300" alt="ZedLink mobile terminal view"><br><strong>Use an enabled project terminal</strong></td>
-  </tr>
-</table>
+[![Orbit Notes open in the OLED gateway](../assets/screenshots/gateway-oled.png)](User-Guide.md#gateway-home)
 
-![ZedLink project file browser](../assets/screenshots/file-browser.png)
+[Light theme](../assets/screenshots/gateway-light.png) · [Phone view](../assets/screenshots/gateway-phone.png) · [Video walkthroughs](../assets/recordings/README.md) · [Multiple computers](Machines.md)
 
-The browser images use synthetic content from an isolated documentation fixture. They contain no real project transcript or credentials. See the [screenshot provenance](../assets/screenshots/README.md).
+These captures use a disposable project and a scripted local model. See [how the screenshots were made](../assets/screenshots/README.md).
 
 ## Reference
 

@@ -19,7 +19,23 @@ def render(raw, output, start, end, poster_at):
                     '-frames:v','1',str(output.with_suffix('.png'))],check=True)
 
 
-def record(root, url, gateway_id, state, socket, thread):
+def capture_home(page, mobile):
+    shots = ROOT / 'assets/screenshots'
+    page.locator('.wh-tabs button').filter(has_text='Shared').click()
+    expect(page.locator('.wh-row')).to_have_count(4)
+    page.evaluate('document.fonts.ready')
+    height = page.locator('#workspace-home').evaluate('el => el.scrollHeight')
+    page.set_viewport_size(dict(width=page.viewport_size['width'], height=height))
+    for theme in ('oled', 'light'):
+        if theme == 'light':
+            page.locator('#home-theme').click()
+            expect(page.locator('#home-theme')).to_have_attribute('title', 'Switch to OLED black')
+        page.mouse.move(2,2)
+        name = 'phone' if mobile and theme == 'oled' else 'phone-light' if mobile else theme
+        page.screenshot(path=shots/f'gateway-{name}.png', animations='disabled')
+
+
+def record(root, url, gateway_id, state, socket, thread, *, screens=False):
     output = ROOT / 'assets/recordings'
     with sync_playwright() as pw:
         browser = pw.chromium.launch(executable_path='/usr/bin/chromium',args=['--disable-dev-shm-usage'])
@@ -34,6 +50,10 @@ def record(root, url, gateway_id, state, socket, thread):
             page.locator('#pair-code').fill(admin(state,'pair-short-code')['code'])
             page.locator('#pair-button').click()
             expect(page.locator('#prompt')).to_be_enabled(timeout=30000)
+            if screens:
+                capture_home(page, mobile)
+                pairing.close()
+                continue
             storage = pairing.storage_state()
             pairing.close()
             context = browser.new_context(**options,storage_state=storage,record_video_dir=root,record_video_size=size)
@@ -56,9 +76,21 @@ def record(root, url, gateway_id, state, socket, thread):
                 pause(.65)
                 click('#send')
             entries = page.locator('#transcript-entries')
+            expect(page.locator('.wh-row')).to_have_count(1)
+            expect(page.locator('.wh-row')).to_be_visible()
+            pause(1)
+            start = time.monotonic()-zero
+            pause(2)
+            if not mobile:
+                click('#home-theme')
+                page.mouse.move(5,5)
+                pause(.35)
+                pause(2)
+                click('#home-theme')
+            click('.wh-row')
+            expect(page.locator('#prompt')).to_be_visible()
             if mobile:
                 expect(entries).to_contain_text('upper limit')
-                start = time.monotonic()-zero
                 pause(2.6)
                 send('Run the reconnect tests for this project.')
                 approval = page.locator('#approvals .primary')
@@ -73,13 +105,12 @@ def record(root, url, gateway_id, state, socket, thread):
                 snapshot = rpc(socket,'thread.snapshot',{'thread_id':thread})
                 assert any('Ran 3 tests' in row for row in snapshot['entries_markdown'])
             else:
-                start = time.monotonic()-zero
                 pause(1.2)
                 send('How does Orbit Notes set the retry delay?')
                 expect(entries).to_contain_text('upper limit',timeout=30000)
                 pause(3)
-                click('#show-actions')
-                click('#show-context')
+                if not page.locator('#file-list').is_visible():
+                    click('#chat-tools')
                 click('#file-list [data-path="src"]')
                 click('#file-list [data-path="src/reconnect.py"]')
                 expect(page.locator('#file-preview-content')).to_contain_text('def retry_delay')

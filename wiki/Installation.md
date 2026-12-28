@@ -16,7 +16,7 @@ This guide installs the Linux host components: patched Zed **1.33.0** (upstream 
 
 The first Zed build can take a while. ZedLink does not download model weights or copy model credentials.
 
-Zed 1.33.0 was compiled locally on Linux with Rust 1.100.0. Real-Zed fixtures passed native thread renaming, streaming, duplicate-send protection, replay, cancellation, tool denial/approval, image submissions, and paired localhost HTTPS/ACP queue checks. Physical-phone and actual configured-model tests have not been repeated for this version. See `docs/VALIDATION_REPORT.md`.
+Zed 1.33.0 was compiled locally on Linux with Rust 1.100.0. Real-Zed fixtures passed native thread renaming, streaming, duplicate-send protection, replay, cancellation, tool denial/approval, image submissions, and paired localhost HTTPS/ACP queue checks. Physical-phone and actual configured-model tests have not been repeated for this version. See [project status](Project-Status.md).
 
 ## 1. Clone the repository
 
@@ -35,7 +35,7 @@ bash tools/setup_zed_ide.sh
 
 The guided flow can:
 
-1. create or update the ignored `zed-source/` checkout from the maintained Zed fork;
+1. check out pinned upstream Zed into the ignored `zed-source/` directory and apply the bundled integration patch, or reuse a compatible checkout;
 2. build patched Zed and the Rust gateway;
 3. save the selected project and private connection profile;
 4. install global Zed tasks without replacing unrelated tasks; and

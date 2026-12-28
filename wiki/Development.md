@@ -12,7 +12,7 @@
 | `android/` | Jetpack Compose client source and tests |
 | `tools/` | Setup, management, diagnostics, fixtures, and local checks |
 | `patches/` | Reviewable native Zed integration patch |
-| `zed-source/` | Ignored local checkout of the maintained Zed fork |
+| `zed-source/` | Ignored checkout of pinned Zed with the integration patch |
 
 The native integration is grounded in the maintained fork branch and pinned upstream revision recorded in the README and patch. Do not treat ACP external-agent support as proof that stock extensions can control an existing native Agent thread.
 
@@ -93,6 +93,17 @@ python3 tools/export_github_wiki.py /path/to/empty/wiki-export
 ```
 
 The exporter renames `README.md` to `Home.md`, rewrites links back to the main repository, and copies the sanitized documentation screenshots. Clone `https://github.com/tjnull/zedlink.wiki.git`, copy the exported contents into that clone, review the diff, commit, and push. Keep the tracked source and published Wiki synchronized in the same documentation change.
+
+## Prepare a source package
+
+Use a clean checkout of the reviewed commit on Linux. From the repository root, choose a new output directory outside the checkout.
+
+```sh
+bash tools/package_source.sh ../zedlink-package
+(cd ../zedlink-package && sha256sum -c SHA256SUMS)
+```
+
+The script checks the public files, then archives the Git tree with a fixed timestamp and no gzip timestamp. The archive includes the native patch, browser assets, client source and demos. It excludes the local editor checkout, credentials outside Git and build products. This is an unsigned source distribution. Keep the archive and checksum together for review. A checksum alone does not authenticate a publisher.
 
 ## Public release check
 

@@ -1,34 +1,34 @@
 [
   {
-    "at": 1.129,
+    "at": 1.03,
     "title": "Choose a conversation"
   },
   {
-    "at": 7.248,
+    "at": 6.993,
     "title": "Send a prompt to the same Zed agent"
   },
   {
-    "at": 15.77,
+    "at": 14.855,
     "title": "Follow the response as it streams"
   },
   {
-    "at": 24.153,
+    "at": 22.492,
     "title": "Browse the project and read a file"
   },
   {
-    "at": 36.605,
+    "at": 34.234,
     "title": "Approve a command before it runs"
   },
   {
-    "at": 54.202,
+    "at": 50.455,
     "title": "Delegate work to a parallel agent"
   },
   {
-    "at": 70.524,
+    "at": 66.662,
     "title": "Revisit completed work in Agent history"
   },
   {
-    "at": 84.961,
+    "at": 80.388,
     "title": "Keep the conversation moving"
   }
 ]

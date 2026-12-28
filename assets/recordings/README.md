@@ -1,63 +1,57 @@
-# Browser recordings
+# ZedLink walkthroughs
 
-The current walkthrough follows **Orbit Notes**, a disposable Python project, through two separately paired Chromium browser contexts. Both connect to the same exposed native Agent thread in the locally built Zed 1.31.0 through a disposable HTTPS gateway. The model is a scripted loopback provider. Pairing happens before capture.
+These silent recordings were made on December 27, 2026 with the OLED gateway, patched Zed **1.33.0**, and **Orbit Notes**, a disposable Python project. The model is a scripted loopback provider. Zed handles the thread, permissions, terminal command and child-agent history.
 
-| Film | What happens on screen |
+| Watch | What happens |
 | --- | --- |
-| [Desktop browser](desktop-browser.mp4) | Ask how retries are timed, read the streamed answer, and open `src/reconnect.py` in Workspace. |
-| [Mobile browser](mobile-browser.mp4) | Resume the desktop conversation, inspect a pending command, approve it, and read the test result. |
+| [Desktop to phone · 29s](handoff.mp4) | Watch the desktop question and the mobile approval side by side. |
+| [Desktop · 28s](desktop-browser.mp4) | Switch between OLED and Light, ask how retries work, then open `src/reconnect.py` in Workspace. |
+| [Mobile · 20s](mobile-browser.mp4) | Resume the same thread from a second paired browser, inspect and allow a command, then read the result. |
+| [Full walkthrough · 1m 24s](zedlink-in-action.mp4) | Choose a shared conversation, review code, approve the tests and revisit a completed child agent. |
 
-The mobile capture uses a 390 × 844 touch-enabled Chromium viewport. The terminal runs `python3 -m unittest -v test_reconnect.py` inside the disposable project. The recorder checks the native transcript for the three-test result before exporting the mobile film. The poster images are frames from the exported films.
+The two short clips use separate Chromium contexts at 1280 × 800 and 390 × 844. The phone viewport uses touch emulation. The recorder checks the desktop response in the second browser and the three-test result in the original native thread. The full walkthrough uses a separate Firefox kiosk and a fresh project. It records the pointer and click cues continuously.
 
-## Reproduce the two films
+## How the side-by-side preview works
 
-Use the built gateway and patched Zed binaries, Xvfb, system Chromium, the repository’s Python browser-test dependencies, Pillow, imageio-ffmpeg, and Playwright with its matching FFmpeg helper. If recording dependencies live in a separate environment, activate it or set `PYTHONPATH` first. From the repository root run
+The [handoff video](handoff.mp4) combines the two browser recordings in sequence. The desktop question plays first. Its reply stays on screen while the mobile browser opens the same conversation and requests the tests. Each pane holds a frame while the other plays. The captures were made separately. The [inline GIF](handoff.gif) runs at twice normal speed. A [still frame](handoff.png) is available for reduced motion.
+
+To reproduce the composite after recording both clips, run `bash tools/compose_readme_demo.sh` from the project root. It requires FFmpeg with libx264 and drawtext. Override `FFMPEG` and `ZEDLINK_DEMO_FONT` to select another binary or bold TrueType font.
+
+## Full walkthrough chapters
+
+| Time | Action |
+| --- | --- |
+| 0:01 | Choose the reconnect review under Shared |
+| 0:07 | Ask Zed about the project |
+| 0:15 | Follow the streamed explanation |
+| 0:22 | Open the retry function |
+| 0:34 | Review and approve `python3 -m unittest -v test_reconnect.py` |
+| 0:50 | Ask a child agent to check the policy |
+| 1:07 | Reopen the review from Agent history |
+| 1:20 | Return to the original chat |
+
+[Chapter timestamps](chapters.json) · [Native demo assertions](native-demo-evidence.json) · [Gateway screenshots](../screenshots/README.md)
+
+## Record locally
+
+Use the [local build and browser test prerequisites](../../wiki/Development.md), a built gateway and patched Zed, Xvfb, Chromium, Firefox, geckodriver, xdotool, imageio-ffmpeg and Playwright with its matching FFmpeg helper. Activate the recording environment first. Run each command separately from the repository root.
 
 ```sh
-ZEDLINK_SCREENSHOT_ISOLATED_DISPLAY=1 env -u WAYLAND_DISPLAY \
+TMPDIR=/var/tmp ZEDLINK_SCREENSHOT_ISOLATED_DISPLAY=1 env -u WAYLAND_DISPLAY \
   xvfb-run -a -s '-screen 0 1280x800x24' \
   python3 tools/record_readme_demo.py --browser-films
-```
 
-The recorder writes the MP4s and PNGs to this directory. Browser profiles, pairing credentials, TLS keys, and the project live in a temporary directory for the run.
-
-## Earlier native walkthrough
-
-The [archived film](zedlink-in-action.mp4) includes a longer demonstration of native child-agent history. Its original sequence and capture notes follow.
-
-### Archived sequence
-
-1. Choose an exposed conversation.
-2. Type a prompt and submit it through the browser.
-3. Follow the native thread's streamed response.
-4. Open Workspace, browse a folder, and read a source file.
-5. Request tests, review the native approval, and allow the command.
-6. Delegate a review to a native child agent and open its reader.
-7. Revisit the completed child through Agent history.
-8. Return to the main conversation.
-
-The recording uses the production browser, HTTPS gateway and maintained native Zed bridge in a disposable **Orbit Notes** project and new profiles. The model is a scripted loopback demo provider: its wording and timing are controlled for the recording. The terminal command actually executes three Python unit tests in that disposable project. Child creation, streaming, approval and history use native Zed paths. This is not a recording of the owner's local GLM or a native iOS/Android app.
-
-Only the isolated kiosk is captured. The owner's desktop, running Zed, urizen project, credentials and operating-system branding are excluded. Pairing is completed before recording so no pairing code appears. The footage is captured continuously at 60 fps, with pointer motion, click cues, and readable pauses. No screenshot slideshow or playback speed-up is used.
-
-### Design references
-
-- [VHS](https://github.com/charmbracelet/vhs): scripted typing, deliberate pauses and reproducible recording sources.
-- [Gum](https://github.com/charmbracelet/gum): visible user interaction and focused examples beside the relevant feature.
-- [asciinema](https://github.com/asciinema/asciinema): readable playback, explicit recording steps and embedded presentation.
-
-These informed the recording structure; no footage or graphics were copied.
-
-### Original capture environment
-
-These commands document the earlier capture environment and its UI selectors. Use the browser-films command above for the current UI.
-
-```sh
-cargo build --manifest-path gateway/Cargo.toml --offline
-RUSTUP_TOOLCHAIN=stable cargo build --manifest-path zed-source/Cargo.toml -p zed --offline
-ZEDLINK_SCREENSHOT_ISOLATED_DISPLAY=1 env -u WAYLAND_DISPLAY \
+TMPDIR=/var/tmp ZEDLINK_SCREENSHOT_ISOLATED_DISPLAY=1 env -u WAYLAND_DISPLAY \
   xvfb-run -a -s '-screen 0 1280x800x24' \
   python3 tools/record_readme_demo.py
+
+TMPDIR=/var/tmp ZEDLINK_SCREENSHOT_ISOLATED_DISPLAY=1 env -u WAYLAND_DISPLAY \
+  xvfb-run -a -s '-screen 0 1280x800x24' \
+  python3 tools/record_readme_demo.py --home-screens
 ```
 
-Outputs: `zedlink-in-action.mp4`, `walkthrough-poster.png`, `chapters.json` and `native-demo-evidence.json`. Temporary project files, TLS certificates, model service, gateway state and native/browser profiles are cleaned up. No hosted CI is required. The provenance file contains assertions about this disposable run; it does not stand in for release/device validation.
+The first command refreshes both short videos and their posters. The second refreshes the long film, poster, chapter list and evidence file. The third captures Home at desktop and phone widths in both themes. Pairing finishes before capture. The recorder uses temporary projects, profiles, gateway state, certificates and credentials. Only run it on a separate virtual display.
+
+These recordings cover browser workflows with a scripted model. Native iOS and Android apps, physical phones, the owner’s model, and external networks require [separate validation](../../wiki/Project-Status.md).
+
+The capture approach draws on [VHS](https://github.com/charmbracelet/vhs), [Gum](https://github.com/charmbracelet/gum) and [asciinema](https://github.com/asciinema) for deliberate pacing and reproducible examples.
