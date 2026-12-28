@@ -1,8 +1,16 @@
 diff --git a/Cargo.lock b/Cargo.lock
-index b7fbdc6303..f585fa5896 100644
+index b7fbdc6303..95c93c9cd2 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
-@@ -482,7 +482,9 @@ dependencies = [
+@@ -470,6 +470,7 @@ dependencies = [
+  "agent_skills",
+  "ai_onboarding",
+  "anyhow",
++ "askpass",
+  "async-channel 2.5.0",
+  "audio",
+  "base64 0.22.1",
+@@ -482,7 +483,9 @@ dependencies = [
   "command_palette_hooks",
   "component",
   "context_server",
@@ -12,7 +20,7 @@ index b7fbdc6303..f585fa5896 100644
   "editor",
   "eval_utils",
   "extension",
-@@ -541,7 +543,9 @@ dependencies = [
+@@ -541,8 +544,11 @@ dependencies = [
   "serde_json",
   "serde_json_lenient",
   "settings",
@@ -20,9 +28,11 @@ index b7fbdc6303..f585fa5896 100644
   "shlex 2.0.1",
 + "smol",
   "streaming_diff",
++ "sysinfo 0.39.6",
   "task",
   "telemetry",
-@@ -560,6 +564,7 @@ dependencies = [
+  "tempfile",
+@@ -560,6 +566,7 @@ dependencies = [
   "vim",
   "watch",
   "workspace",
@@ -30,7 +40,7 @@ index b7fbdc6303..f585fa5896 100644
   "zed_actions",
  ]
  
-@@ -17043,7 +17048,9 @@ dependencies = [
+@@ -17043,7 +17050,9 @@ dependencies = [
   "serde_json",
   "settings",
   "shell_command_parser",
@@ -290,10 +300,18 @@ index 6ea2d735eb..08413ab6ca 100644
      async fn test_compaction_unavailable_for_small_context_window(cx: &mut TestAppContext) {
          let (thread, _event_stream, fake) = setup_thread_for_test(cx).await;
 diff --git a/crates/agent_ui/Cargo.toml b/crates/agent_ui/Cargo.toml
-index e6be8b373d..82fe43e434 100644
+index e6be8b373d..c1559c9d57 100644
 --- a/crates/agent_ui/Cargo.toml
 +++ b/crates/agent_ui/Cargo.toml
-@@ -49,6 +49,8 @@ command_palette_hooks.workspace = true
+@@ -30,6 +30,7 @@ acp_thread.workspace = true
+ action_log.workspace = true
+ agent-client-protocol.workspace = true
+ agent.workspace = true
++askpass.workspace = true
+ async-channel.workspace = true
+ agent_servers.workspace = true
+ agent_settings.workspace = true
+@@ -49,6 +50,8 @@ command_palette_hooks.workspace = true
  component.workspace = true
  context_server.workspace = true
  db.workspace = true
@@ -302,7 +320,7 @@ index e6be8b373d..82fe43e434 100644
  editor.workspace = true
  eval_utils = { workspace = true, optional = true }
  extension.workspace = true
-@@ -98,6 +100,8 @@ schemars.workspace = true
+@@ -98,9 +101,12 @@ schemars.workspace = true
  search.workspace = true
  serde.workspace = true
  serde_json.workspace = true
@@ -311,7 +329,11 @@ index e6be8b373d..82fe43e434 100644
  serde_json_lenient.workspace = true
  settings.workspace = true
  streaming_diff.workspace = true
-@@ -115,6 +119,7 @@ url.workspace = true
++sysinfo.workspace = true
+ task.workspace = true
+ telemetry.workspace = true
+ terminal.workspace = true
+@@ -115,6 +121,7 @@ url.workspace = true
  util.workspace = true
  uuid.workspace = true
  watch.workspace = true
@@ -454,7 +476,7 @@ index acbcc7df45..a768c5a2de 100644
                              thread,
                              conversation.clone(),
 diff --git a/crates/agent_ui/src/conversation_view/message_queue.rs b/crates/agent_ui/src/conversation_view/message_queue.rs
-index 5984ffd186..99980c13a5 100644
+index 5984ffd186..af67d8ba24 100644
 --- a/crates/agent_ui/src/conversation_view/message_queue.rs
 +++ b/crates/agent_ui/src/conversation_view/message_queue.rs
 @@ -5,10 +5,17 @@ use super::*;
@@ -475,6 +497,21 @@ index 5984ffd186..99980c13a5 100644
      /// When true, this message interrupts the agent at the next turn boundary
      /// instead of waiting for generation to fully complete. Only the front
      /// entry's value matters, since messages are delivered in FIFO order.
+@@ -118,6 +125,14 @@ impl MessageQueue {
+         self.entries.remove(index)
+     }
+
++    pub(crate) fn move_to_front(&mut self, id: QueueEntryId) -> bool {
++        let Some(entry) = self.remove(id) else {
++            return false;
++        };
++        self.entries.push_front(entry);
++        true
++    }
++
+     pub fn restore_after_failed_send(&mut self, entry: QueueEntry) {
+         let index = self
+             .entries
 diff --git a/crates/agent_ui/src/conversation_view/thread_view.rs b/crates/agent_ui/src/conversation_view/thread_view.rs
 index 9a3703cf68..9836b0fa97 100644
 --- a/crates/agent_ui/src/conversation_view/thread_view.rs
@@ -1165,10 +1202,10 @@ index 1f0d595f31..e0b1afcfa6 100644
      /// Opening slash-command autocomplete must emit
 diff --git a/crates/agent_ui/src/zedlink_probe.rs b/crates/agent_ui/src/zedlink_probe.rs
 new file mode 100644
-index 0000000000..63d0cc3a3c
+index 0000000000..a33d4cdc6c
 --- /dev/null
 +++ b/crates/agent_ui/src/zedlink_probe.rs
-@@ -0,0 +1,6138 @@
+@@ -0,0 +1,6559 @@
 +use std::{
 +    cell::{Cell, RefCell},
 +    collections::{HashMap, HashSet, VecDeque},
@@ -1236,7 +1273,7 @@ index 0000000000..63d0cc3a3c
 +const MAX_TERMINAL_SNAPSHOT_BYTES: usize = 256 * 1024;
 +const MAX_TERMINAL_INPUT_BYTES: usize = 16 * 1024;
 +
-+#[derive(Deserialize)]
++#[derive(Clone, Deserialize)]
 +#[serde(deny_unknown_fields)]
 +struct ProbeRequest {
 +    version: u8,
@@ -1251,6 +1288,7 @@ index 0000000000..63d0cc3a3c
 +}
 +
 +struct ProbeState {
++    directory: PathBuf,
 +    project_root: PathBuf,
 +    permissions: Cell<ProbePermissions>,
 +    instance_id: String,
@@ -1369,6 +1407,7 @@ index 0000000000..63d0cc3a3c
 +            "thread.elicitations",
 +            "thread.queue",
 +            "thread.queue.remove",
++            "thread.queue.prioritize",
 +            "thread.edit_review",
 +            "thread.send",
 +            "thread.cancel",
@@ -1672,14 +1711,14 @@ index 0000000000..63d0cc3a3c
 +                    event,
 +                    project::Event::WorktreeAdded(_) | project::Event::WorktreeRemoved(_)
 +                ) {
-+                    let root = single_local_root(project.read(cx), cx);
++                    let root = bridge_root(project.read(cx), cx);
 +                    track_workspace(id, root, cx);
 +                }
 +            })
 +            .detach();
 +            cx.on_release(move |_, cx| track_workspace(id, None, cx))
 +                .detach();
-+            let root = single_local_root(project.read(cx), cx);
++            let root = bridge_root(project.read(cx), cx);
 +            track_workspace(id, root, cx);
 +        })
 +        .detach();
@@ -2010,10 +2049,18 @@ index 0000000000..63d0cc3a3c
 +) -> Result<Rc<ProbeState>, &'static str> {
 +    let permissions = ProbePermissions::from_settings(cx);
 +    let setup = (|| -> Result<(UnixListener, ProbeState)> {
-+        if fs::canonicalize(&project_root)? != project_root {
++        if project_root.starts_with(REMOTE_KEYS) {
++            let global = cx.global::<ProbeGlobal>();
++            if !global.managed
++                || !global.workspaces.values().any(|key| key == &project_root)
++                || registered_directory(&global.directory, &project_root).as_ref()
++                    != Some(&directory)
++            {
++                return Err(anyhow!("unregistered remote project"));
++            }
++        } else if fs::canonicalize(&project_root)? != project_root {
 +            return Err(anyhow!("project root changed"));
-+        }
-+        if !project_root.is_dir() {
++        } else if !project_root.is_dir() {
 +            return Err(anyhow!("project root is not a directory"));
 +        }
 +
@@ -2047,6 +2094,7 @@ index 0000000000..63d0cc3a3c
 +        Ok((
 +            listener,
 +            ProbeState {
++                directory: directory.clone(),
 +                project_root,
 +                permissions: Cell::new(permissions),
 +                instance_id: uuid::Uuid::new_v4().to_string(),
@@ -2122,6 +2170,20 @@ index 0000000000..63d0cc3a3c
 +                    .is_some_and(|bridge| Rc::ptr_eq(&state, &bridge.state))
 +            }) {
 +                break;
++            }
++            if state.project_root.starts_with(REMOTE_KEYS)
++                && (!remote_session_method(&command.request.method)
++                    || command.request.params.get("context_paths").is_some()
++                    || command.request.params.get("uploads").is_some())
++            {
++                if command
++                    .response
++                    .send(error(&command.request.request_id, "UNSUPPORTED_CAPABILITY"))
++                    .is_err()
++                {
++                    log::debug!("ZedLink remote request expired");
++                }
++                continue;
 +            }
 +            if command.request.method == "thread.settings.update"
 +                && command.request.params.get("selector_id").is_some()
@@ -2220,18 +2282,76 @@ index 0000000000..63d0cc3a3c
 +    Some(directory.to_path_buf())
 +}
 +
++// A remote identity is only a registration key. It must never reach host file,
++// terminal, debugger or repository operations, even if the paths happen to match.
++const REMOTE_KEYS: &str = "/.zedlink-remote-v1";
++
++fn bridge_root(project: &project::Project, cx: &App) -> Option<PathBuf> {
++    if !project.is_via_remote_server() {
++        return single_local_root(project, cx);
++    }
++    let identity = project.remote_connection_identity(cx)?;
++    let mut trees = project.visible_worktrees(cx);
++    let root = trees.next()?.read(cx).abs_path();
++    if trees.next().is_some() {
++        return None;
++    }
++    let key = Sha256::new()
++        .chain_update(format!("{identity:?}"))
++        .chain_update([0])
++        .chain_update(root.as_os_str().as_encoded_bytes())
++        .finalize();
++    let name: String = root
++        .file_name()?
++        .to_string_lossy()
++        .chars()
++        .filter(|ch| ch.is_ascii_alphanumeric() || *ch == '-' || *ch == '_')
++        .take(32)
++        .collect();
++    let digest = format!("{key:x}");
++    Some(Path::new(REMOTE_KEYS).join(format!("remote-{name}-{}", digest.get(..24)?)))
++}
++
++fn remote_session_method(method: &str) -> bool {
++    matches!(
++        method,
++        "instance.info"
++            | "thread.list"
++            | "thread.snapshot"
++            | "thread.snapshot.delta"
++            | "thread.events"
++            | "thread.history"
++            | "thread.commands"
++            | "thread.settings"
++            | "thread.approvals"
++            | "thread.elicitations"
++            | "thread.send"
++            | "thread.cancel"
++            | "thread.queue"
++            | "thread.queue.remove"
++            | "thread.queue.prioritize"
++            | "thread.queue.clear"
++            | "thread.unexpose"
++            | "thread.subagents"
++            | "subagent.cancel"
++            | "approval.respond"
++            | "elicitation.respond"
++            | "request.status"
++    )
++}
++
 +fn single_local_root(project: &project::Project, cx: &App) -> Option<PathBuf> {
 +    if !project.is_local() {
 +        return None;
 +    }
 +    let mut roots = project.visible_worktrees(cx);
 +    let root = roots.next()?.read(cx).abs_path();
-+    roots.next().is_none().then(|| root.to_path_buf())
++    (roots.next().is_none() && !root.starts_with(REMOTE_KEYS)).then(|| root.to_path_buf())
 +}
 +
 +pub(crate) fn is_thread_exposed(thread: &Entity<AcpThread>, cx: &App) -> bool {
 +    let id = thread.read(cx).session_id().to_string();
-+    single_local_root(thread.read(cx).project().read(cx), cx)
++    bridge_root(thread.read(cx).project().read(cx), cx)
 +        .and_then(|root| {
 +            cx.try_global::<ProbeGlobal>()?
 +                .projects
@@ -2269,8 +2389,8 @@ index 0000000000..63d0cc3a3c
 +    let global = cx
 +        .try_global::<ProbeGlobal>()
 +        .ok_or("Enable ZedLink in Settings and restart patched Zed.")?;
-+    let root = single_local_root(thread.read(cx).project().read(cx), cx)
-+        .ok_or("Open one local project per window to use ZedLink.")?;
++    let root = bridge_root(thread.read(cx).project().read(cx), cx)
++        .ok_or("Open one local or remote project per window to use ZedLink.")?;
 +    if global.managed
 +        && automation_policy(&global.directory).is_none_or(|policy| policy.excluded.contains(&root))
 +    {
@@ -2836,7 +2956,17 @@ index 0000000000..63d0cc3a3c
 +            json!({
 +                "instance_id": state.instance_id,
 +                "epoch": state.epoch,
-+                "capabilities": permissions.capabilities(),
++                "capabilities": permissions.capabilities().into_iter()
++                    .chain(["project.save","changes.git","changes.sync"].into_iter().filter(|method| operation_enabled(state,method)))
++                    .filter(|method| !state.project_root.starts_with(REMOTE_KEYS) || remote_session_method(method))
++                    .collect::<Vec<_>>(),
++                "remote_workspace": state.project_root.starts_with(REMOTE_KEYS),
++                "desktop_os": std::env::consts::OS,
++                "desktop_name": sysinfo::System::host_name().and_then(|name| {
++                    let short = name.split('.').next()?.trim();
++                    (!short.is_empty() && !short.contains(char::is_control))
++                        .then(|| short.chars().take(64).collect::<String>())
++                }),
 +                "project": state.project_root.file_name().and_then(|name| name.to_str()),
 +                "provisional": true,
 +            }),
@@ -2866,29 +2996,42 @@ index 0000000000..63d0cc3a3c
 +            if !state.exposed_threads.borrow().contains(&record.thread_id) {
 +                return error(&request.request_id, "THREAD_NOT_EXPOSED");
 +            }
-+            let (entry_index, accepted) = loaded_thread_views(&state.project_root, cx)
-+                .into_iter()
-+                .find(|(thread, _)| thread.read(cx).session_id().to_string() == record.thread_id)
-+                .and_then(|(thread, view)| {
-+                    let (submission_id, entry_start_index) = view
-+                        .read(cx)
-+                        .remote_submission_for_request(original_request_id)?;
-+                    let thread = thread.read(cx);
-+                    // An entry boundary alone can match a later, unrelated desktop turn.
-+                    let accepted = thread.submission(submission_id).is_some_and(|submission| {
-+                        matches!(&submission.state, SubmissionState::Accepted { .. })
-+                    });
-+                    Some((
-+                        remote_submission_entry_index(thread, submission_id, entry_start_index),
-+                        accepted,
-+                    ))
-+                })
-+                .unwrap_or_default();
++            let (entry_index, accepted, completed, active) =
++                loaded_thread_views(&state.project_root, cx)
++                    .into_iter()
++                    .find(|(thread, _)| {
++                        thread.read(cx).session_id().to_string() == record.thread_id
++                    })
++                    .and_then(|(thread, view)| {
++                        let (submission_id, entry_start_index) = view
++                            .read(cx)
++                            .remote_submission_for_request(original_request_id)?;
++                        let thread = thread.read(cx);
++                        // An entry boundary alone can match a later, unrelated desktop turn.
++                        let state = thread.submission(submission_id).map(|record| &record.state);
++                        let active = matches!(state, Some(SubmissionState::Pending))
++                            && thread.current_turn_id().is_some()
++                            && view
++                                .read(cx)
++                                .remote_submission()
++                                .is_some_and(|(id, request, _)| {
++                                    id == submission_id && request == original_request_id
++                                });
++                        Some((
++                            remote_submission_entry_index(thread, submission_id, entry_start_index),
++                            matches!(state, Some(SubmissionState::Accepted { .. })),
++                            matches!(state, Some(SubmissionState::Completed)),
++                            active,
++                        ))
++                    })
++                    .unwrap_or_default();
 +            success(
 +                &request.request_id,
 +                json!({"known": true, "outcome": record.outcome,
 +                    "thread_id": record.thread_id,
 +                    "submission_accepted": accepted,
++                    "submission_completed": completed,
++                    "desktop_turn_active": active,
 +                    "native_request_id": original_request_id,
 +                    "queue_entry_id": record.queue_entry_id,
 +                    "entry_index": entry_index, "provisional": true}),
@@ -3221,7 +3364,9 @@ index 0000000000..63d0cc3a3c
 +        "thread.elicitations" => elicitation_list(&request, state, cx),
 +        "elicitation.respond" => elicitation_response(&request, state, cx),
 +        "thread.queue" => queue_state(&request, state, cx),
-+        "thread.queue.remove" => remove_queued_request(&request, state, cx),
++        "thread.queue.remove" | "thread.queue.prioritize" => {
++            change_queued_request(&request, state, cx)
++        }
 +        "thread.queue.clear" => clear_queue(&request, state, cx),
 +        "thread.edit_review" => edit_review_state(&request, state, cx),
 +        "thread.edit_review.respond" => edit_review_response(&request, state, cx),
@@ -3241,6 +3386,7 @@ index 0000000000..63d0cc3a3c
 +        "debugger.control" => debugger_control(&request, state, cx),
 +        "project.files" | "project.directory" => project_files(&request, state, cx),
 +        "project.file" => project_file(&request, state, cx),
++        "project.save" | "changes.git" | "changes.sync" => workspace_change(&request, state, cx),
 +        "project.search" => project_search(&request, state, cx),
 +        "changes.snapshot" => changes_snapshot(&request, state, cx),
 +        "changes.diff" => changes_diff(&request, state, cx),
@@ -4913,7 +5059,7 @@ index 0000000000..63d0cc3a3c
 +    )
 +}
 +
-+fn remove_queued_request(request: &ProbeRequest, state: &ProbeState, cx: &mut App) -> Value {
++fn change_queued_request(request: &ProbeRequest, state: &ProbeState, cx: &mut App) -> Value {
 +    if !matches_instance(request, state) {
 +        return error(&request.request_id, "INSTANCE_UNAVAILABLE");
 +    }
@@ -4951,6 +5097,52 @@ index 0000000000..63d0cc3a3c
 +    let Some((_, view)) = exposed_thread_view(thread_id, state, cx) else {
 +        return error(&request.request_id, "THREAD_NOT_EXPOSED");
 +    };
++    if request.method == "thread.queue.prioritize" {
++        let Some((device, _)) = original_request_id.split_once(':') else {
++            return error(&request.request_id, "INVALID_REQUEST");
++        };
++        let queue = &view.read(cx).message_queue;
++        let current = queue
++            .iter()
++            .map(|entry| entry.id.as_usize())
++            .collect::<Vec<_>>();
++        if request.params["expected_queue_entry_ids"] != json!(current) {
++            return error(&request.request_id, "REQUEST_CONFLICT");
++        }
++        // Never displace desktop input, another controller, or a native steering message.
++        let mut selected = None;
++        for entry in queue.iter() {
++            let origin = entry.remote_request_id.as_deref();
++            if entry.steer
++                || origin
++                    .and_then(|id| id.split_once(':'))
++                    .map(|(owner, _)| owner)
++                    != Some(device)
++            {
++                return error(&request.request_id, "REQUEST_CONFLICT");
++            }
++            if entry.id.as_usize() == queue_entry_id && origin == Some(original_request_id) {
++                selected = Some(entry.id);
++                break;
++            }
++        }
++        let Some(selected) = selected else {
++            return error(&request.request_id, "REQUEST_CONFLICT");
++        };
++        let moved = view.update(cx, |view, cx| {
++            if !view.message_queue.move_to_front(selected) {
++                return false;
++            }
++            view.sync_queue_flag_to_native_thread(cx);
++            cx.notify();
++            true
++        });
++        return if moved {
++            success(&request.request_id, json!({"outcome": "prioritized"}))
++        } else {
++            error(&request.request_id, "REQUEST_CONFLICT")
++        };
++    }
 +    let removed = view.update(cx, |view, cx| {
 +        let entry_id = view
 +            .message_queue
@@ -5354,7 +5546,7 @@ index 0000000000..63d0cc3a3c
 +    };
 +    success(
 +        &request.request_id,
-+        json!({"path": path, "content": content, "truncated": truncated, "provisional": false}),
++        json!({"path": path, "content": content, "revision":format!("{:x}",Sha256::digest(content.as_bytes())), "truncated": truncated, "provisional": false}),
 +    )
 +}
 +
@@ -5694,6 +5886,263 @@ index 0000000000..63d0cc3a3c
 +        &request.request_id,
 +        json!({"outcome": "loading", "revision": actual_revision}),
 +    )
++}
++
++#[derive(Default, Deserialize)]
++#[serde(deny_unknown_fields)]
++struct WorkspaceAccess {
++    project_root: PathBuf,
++    edit: bool,
++    git: bool,
++    sync: bool,
++}
++
++fn workspace_access(state: &ProbeState) -> WorkspaceAccess {
++    let read = || {
++        let path = state.directory.join("workspace-access.json");
++        let metadata = fs::symlink_metadata(&path).ok()?;
++        if !private_directory(&state.directory)
++            || state.project_root.starts_with(REMOTE_KEYS)
++            || !metadata.is_file()
++            || metadata.len() > 8192
++            || metadata.permissions().mode() & 0o077 != 0
++        {
++            return None;
++        }
++        let access = serde_json::from_slice::<WorkspaceAccess>(&fs::read(path).ok()?).ok()?;
++        (access.project_root == state.project_root).then_some(access)
++    };
++    read().unwrap_or_default()
++}
++
++fn operation_enabled(state: &ProbeState, method: &str) -> bool {
++    let access = workspace_access(state);
++    let permissions = state.permissions.get();
++    match method {
++        "project.save" => access.edit && permissions.project_context,
++        "changes.git" => access.git && permissions.git_changes,
++        "changes.sync" => access.sync && permissions.git_changes,
++        _ => false,
++    }
++}
++
++fn workspace_change(request: &ProbeRequest, state: &Rc<ProbeState>, cx: &mut App) -> Value {
++    let id = &request.request_id;
++    if !operation_enabled(state, &request.method) {
++        return error(id, "UNSUPPORTED_CAPABILITY");
++    }
++    let thread = match exposed_thread_for_request(request, state, cx) {
++        Ok(thread) => thread,
++        Err(code) => return error(id, code),
++    };
++    let digest = match payload_digest(&json!([request.method, request.params])) {
++        Ok(digest) => digest,
++        Err(code) => return error(id, code),
++    };
++    {
++        let records = state.change_operations.borrow();
++        if let Some(record) = records.get(id) {
++            return if record.payload_digest == digest {
++                change_operation_result(id, &record.state)
++            } else {
++                error(id, "REQUEST_CONFLICT")
++            };
++        }
++        if records.len() >= 128
++            || records
++                .values()
++                .any(|r| matches!(r.state, ChangeOperationState::Running))
++        {
++            return error(id, "RATE_LIMITED");
++        }
++    }
++    let project = thread.read(cx).project().clone();
++    let task = if request.method == "project.save" {
++        let (Some(path), Some(text), Some(revision)) = (
++            request.params["path"].as_str(),
++            request.params["content"].as_str(),
++            request.params["revision"].as_str(),
++        ) else {
++            return error(id, "INVALID_REQUEST");
++        };
++        if text.len() > MAX_FILE_BYTES || text.contains('\0') {
++            return error(id, "UNSUPPORTED_FILE");
++        }
++        let Ok(absolute) = safe_project_entry(path, request, state, cx) else {
++            return error(id, "FILE_UNAVAILABLE");
++        };
++        if absolute != state.project_root.join(path) {
++            return error(id, "FILE_UNAVAILABLE");
++        }
++        let Some(project_path) = project
++            .read(cx)
++            .project_path_for_absolute_path(&absolute, cx)
++        else {
++            return error(id, "FILE_UNAVAILABLE");
++        };
++        let request = request.clone();
++        let state = state.clone();
++        let text = text.replace("\r\n", "\n");
++        let path = path.to_owned();
++        let revision = revision.to_owned();
++        let open = project.update(cx, |project, cx| project.open_buffer(project_path, cx));
++        cx.spawn(async move |cx| -> Result<()> {
++            let buffer = open.await?;
++            let save = cx.update(|cx| -> Result<_> {
++                if !operation_enabled(&state, "project.save")
++                    || safe_project_entry(&path, &request, &state, cx)
++                        .ok()
++                        .as_ref()
++                        != Some(&absolute)
++                    || !cx
++                        .global::<ProbeGlobal>()
++                        .projects
++                        .get(&state.project_root)
++                        .is_some_and(|bridge| Rc::ptr_eq(&bridge.state, &state))
++                {
++                    return Err(anyhow!("file unavailable"));
++                }
++                let (old, truncated) =
++                    read_project_text(&absolute).map_err(|code| anyhow!("{code}"))?;
++                let current = buffer.read(cx);
++                if truncated
++                    || format!("{:x}", Sha256::digest(old.as_bytes())) != revision
++                    || current.is_dirty()
++                    || current.has_conflict()
++                    || current.read_only()
++                    || current
++                        .file()
++                        .and_then(|f| f.as_local())
++                        .is_none_or(|f| f.abs_path(cx) != absolute)
++                    || current.text() != old.replace("\r\n", "\n")
++                {
++                    return Err(anyhow!("file changed"));
++                }
++                buffer.update(cx, |buffer, cx| {
++                    buffer.set_text(text, cx);
++                });
++                Ok(project.update(cx, |project, cx| project.save_buffer(buffer, cx)))
++            })?;
++            save.await
++        })
++    } else {
++        let Some(repository) = project.read(cx).active_repository(cx) else {
++            return error(id, "REPOSITORY_UNAVAILABLE");
++        };
++        let repo = repository.read(cx);
++        let revision = format!(
++            "{}:{}",
++            repo.head_commit
++                .as_ref()
++                .map(|c| c.sha.as_ref())
++                .unwrap_or("unborn"),
++            repo.scan_id
++        );
++        if request.params["revision"].as_str() != Some(revision.as_str())
++            || repo.work_directory_abs_path.as_ref() != state.project_root
++            || project.read(cx).dirty_buffers(cx).next().is_some()
++        {
++            return error(id, "STALE_REVISION");
++        }
++        let Some(action) = request.params["action"].as_str() else {
++            return error(id, "INVALID_REQUEST");
++        };
++        let value = request.params["value"].as_str().unwrap_or("").trim();
++        if value.len() > 4096
++            || value.contains('\0')
++            || (request.method == "changes.sync") != matches!(action, "push" | "pull")
++        {
++            return error(id, "INVALID_REQUEST");
++        }
++        let branch = repo
++            .branch
++            .as_ref()
++            .map(|branch| branch.name().to_string())
++            .unwrap_or_default();
++        if request.params["branch"].as_str() != Some(branch.as_str()) {
++            return error(id, "STALE_REVISION");
++        }
++        let valid_name = |name: &str| {
++            !name.is_empty()
++                && name.len() <= 180
++                && !name.starts_with(['-', '.'])
++                && !name.contains("..")
++                && name
++                    .bytes()
++                    .all(|ch| ch.is_ascii_alphanumeric() || b"-_./".contains(&ch))
++        };
++        let askpass =
++            || askpass::AskPassDelegate::new(&mut cx.to_async(), |_, response, _| drop(response));
++        match action {
++            "commit"
++                if !value.is_empty()
++                    && repo
++                        .cached_status()
++                        .any(|entry| entry.status.staging() != StageStatus::Unstaged) =>
++            {
++                let auth = askpass();
++                let result = repository.update(cx, |repo, cx| {
++                    repo.commit(value.to_owned().into(), None, Default::default(), auth, cx)
++                });
++                cx.spawn(async move |_| result.await?)
++            }
++            "branch" | "switch" if valid_name(value) => {
++                let result = repository.update(cx, |repo, _| {
++                    if action == "branch" {
++                        repo.create_branch(value.to_owned(), None)
++                    } else {
++                        repo.change_branch(value.to_owned())
++                    }
++                });
++                cx.spawn(async move |_| result.await?)
++            }
++            "stash" => repository.update(cx, |repo, cx| repo.stash_tracked(None, cx)),
++            "apply" => repository.update(cx, |repo, cx| repo.stash_apply(Some(0), cx)),
++            "push" | "pull" if valid_name(&branch) && value == "origin" => {
++                let auth = askpass();
++                let result = repository.update(cx, |repo, cx| {
++                    if action == "push" {
++                        repo.push(
++                            branch.clone().into(),
++                            branch.into(),
++                            "origin".into(),
++                            None,
++                            auth,
++                            cx,
++                        )
++                    } else {
++                        repo.pull(Some(branch.into()), "origin".into(), false, auth, cx)
++                    }
++                });
++                cx.spawn(async move |_| {
++                    result.await??;
++                    Ok(())
++                })
++            }
++            _ => return error(id, "INVALID_REQUEST"),
++        }
++    };
++    state.change_operations.borrow_mut().insert(
++        id.clone(),
++        ChangeOperationRecord {
++            payload_digest: digest,
++            state: ChangeOperationState::Running,
++        },
++    );
++    let state = state.clone();
++    let operation_id = id.clone();
++    cx.spawn(async move |_| {
++        let result = task.await;
++        if let Some(record) = state.change_operations.borrow_mut().get_mut(&operation_id) {
++            record.state = if result.is_ok() {
++                ChangeOperationState::Succeeded
++            } else {
++                ChangeOperationState::Failed
++            };
++        }
++    })
++    .detach();
++    success(id, json!({"outcome":"running","provisional":true}))
 +}
 +
 +fn change_operation_result(request_id: &str, state: &ChangeOperationState) -> Value {
@@ -7297,7 +7746,16 @@ index 0000000000..63d0cc3a3c
 +}
 +
 +fn thread_belongs_to_project(thread: &Entity<AcpThread>, project_root: &Path, cx: &App) -> bool {
-+    single_local_root(thread.read(cx).project().read(cx), cx).as_deref() == Some(project_root)
++    let project = thread.read(cx).project().read(cx);
++    if project_root.starts_with(REMOTE_KEYS)
++        && !matches!(
++            project.remote_connection_state(cx),
++            Some(remote::ConnectionState::Connected)
++        )
++    {
++        return false;
++    }
++    bridge_root(project, cx).as_deref() == Some(project_root)
 +}
 +
 +fn success(request_id: &str, result: Value) -> Value {
@@ -7610,7 +8068,7 @@ index 62865a2a2a..3d3c1bbb26 100644
  theme.workspace = true
  theme_settings.workspace = true
 diff --git a/crates/settings_ui/src/page_data.rs b/crates/settings_ui/src/page_data.rs
-index f5af877fca..01555971ec 100644
+index f5af877fca..8195e00919 100644
 --- a/crates/settings_ui/src/page_data.rs
 +++ b/crates/settings_ui/src/page_data.rs
 @@ -1,13 +1,22 @@
@@ -7733,7 +8191,7 @@ index f5af877fca..01555971ec 100644
  
  const DEFAULT_AUDIO_OUTPUT: AudioOutputDeviceName = AudioOutputDeviceName(None);
  const DEFAULT_EMPTY_AUDIO_OUTPUT: Option<&AudioOutputDeviceName> = Some(&DEFAULT_AUDIO_OUTPUT);
-@@ -77,11 +172,1906 @@ pub(crate) fn settings_data(cx: &App) -> Vec<SettingsPage> {
+@@ -77,11 +172,1920 @@ pub(crate) fn settings_data(cx: &App) -> Vec<SettingsPage> {
          version_control_page(),
          collaboration_page(),
          ai_page(cx),
@@ -8218,7 +8676,10 @@ index f5af877fca..01555971ec 100644
 +                let project = project.read(cx);
 +                let mut roots = project.visible_worktrees(cx);
 +                if !project.is_local() {
-+                    unsupported += 1;
++                    if !project.is_via_remote_server() || project.visible_worktrees(cx).count() != 1
++                    {
++                        unsupported += 1;
++                    }
 +                    continue;
 +                }
 +                if let Some(root) = roots.next() {
@@ -8421,11 +8882,17 @@ index f5af877fca..01555971ec 100644
 +                        if target.excluded {
 +                            actions.push(("include-project", "Include project"));
 +                        } else {
-+                            actions.push(if target.share_new {
-+                                ("manual-share", "Stop auto-sharing new sessions")
-+                            } else {
-+                                ("share-new", "Auto-share new sessions")
-+                            });
++                            if !target
++                                .project_root
++                                .as_deref()
++                                .is_some_and(|root| root.starts_with("/.zedlink-remote-v1/"))
++                            {
++                                actions.push(if target.share_new {
++                                    ("manual-share", "Stop auto-sharing new sessions")
++                                } else {
++                                    ("share-new", "Auto-share new sessions")
++                                });
++                            }
 +                            actions.push(("exclude-project", "Exclude"));
 +                        }
 +                    }
@@ -8489,7 +8956,12 @@ index f5af877fca..01555971ec 100644
 +                );
 +            }
 +            if unsupported > 0 {
-+                content = content.child(Label::new("Remote and multi-folder windows need a separate single-folder local window.").color(Color::Warning));
++                content = content.child(
++                    Label::new(
++                        "Use one folder per window. Collaboration guests cannot share sessions.",
++                    )
++                    .color(Color::Warning),
++                );
 +            }
 +            content = content.child(
 +                Button::new(

@@ -63,6 +63,17 @@ def scripted_agent():
         elif method == "session/prompt":
             prompt_id = request_id
             marker = message["params"]["prompt"][-1]["text"].split()[-1]
+            if message["params"]["prompt"][-1]["text"].startswith("ZedLink benchmark "):
+                emit(method="session/update", params={"sessionId": session, "update": {
+                    "sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "102,104"}}})
+                emit(id=prompt_id, result={"stopReason": "end_turn"})
+                continue
+            if marker in ("order-first", "order-second"):
+                emit(method="session/update", params={"sessionId": session, "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": f"Received {marker}."}}})
+                emit(id=prompt_id, result={"stopReason": "end_turn"})
+                continue
             if marker == "receipt-fixture" and os.environ.get("ZEDLINK_TEST_RECEIPTS") == "1":
                 emit(id=prompt_id, result={"stopReason": "end_turn"})
                 continue
@@ -102,12 +113,143 @@ def running(command, **kwargs):
             process.wait()
 
 
-def exercise(directory):
+@contextmanager
+def paired_gateway(directory, endpoint):
     from test_gateway_transport import BINARY, admin, http
+    from test_native_agent_smoke import until
+
+    state = directory / "gateway"
+    cert, key = directory / "cert.pem", directory / "key.pem"
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+                    "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost",
+                    "-keyout", key, "-out", cert], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    key.chmod(0o600)
+    context = ssl.create_default_context(cafile=str(cert))
+    with socket.socket() as candidate:
+        candidate.bind(("127.0.0.1", 0))
+        port = candidate.getsockname()[1]
+    origin = f"https://localhost:{port}"
+    with running(
+        [BINARY, "serve", f"127.0.0.1:{port}", cert, key, endpoint, state]
+    ):
+        until(lambda: (state / "admin.sock").exists() and Path(endpoint).exists())
+        code = admin(state, "pair-short-code")["code"]
+        status, device = http(origin, context, "/v1/pair", "POST", {"code": code, "device_name": "Disposable review test"})
+        assert status == 200
+
+        peer = None
+        def paired(method, params=None, request_id=None, target=None, *, other_device=False):
+            nonlocal peer
+            if other_device and peer is None:
+                code = admin(state, "pair-short-code")["code"]
+                status, peer = http(origin, context, "/v1/pair", "POST", {"code": code, "device_name": "Queue peer"})
+                assert status == 200
+            request = {"version": 1, "request_id": request_id or str(uuid.uuid4()), "method": method, "params": params or {}}
+            if target is not None:
+                request["target_id"] = target
+            status, reply = http(origin, context, "/v1/rpc", "POST", request, (peer if other_device else device)["token"])
+            if status == 403 and reply.get("error") == "DEVICE_READ_ONLY":
+                raise RuntimeError(method + ": DEVICE_READ_ONLY")
+            assert status == 200 and reply["request_id"] == request["request_id"]
+            if "error" in reply:
+                raise RuntimeError(method + ": " + reply["error"]["code"])
+            return reply["result"]
+
+        def set_access(mode):
+            assert admin(state, "access", device["device_id"], mode)["read_only"] == (mode == "view")
+
+        paired.set_access = set_access
+        paired.origin, paired.state = origin, state
+        paired.gateway_id = http(origin, context, "/v1/gateway")[1]["gateway_id"]
+        yield paired
+
+
+def exercise_queue(paired, scope):
+    ids = [str(uuid.uuid4()) for _ in range(3)]
+    params = {**scope, "text": "Identical follow-up"}
+    receipts = [paired("thread.send", params, request_id) for request_id in ids]
+    assert all(r["outcome"] == "queued" for r in receipts)
+    entries = paired("thread.queue", scope)["entries"]
+    assert [e["original_request_id"] for e in entries] == ids
+    handles = [e["queue_entry_id"] for e in entries]
+    assert handles == [r["queue_entry_id"] for r in receipts]
+    peer = paired("thread.queue", scope, other_device=True)["entries"]
+    assert len(peer) == 3 and all("original_request_id" not in e for e in peer)
+    assert all("native_request_id" not in e for e in entries + peer)
+    removal = {**scope, "original_request_id": ids[0], "queue_entry_id": handles[0]}
+    assert paired("thread.queue.remove", removal, other_device=True)["outcome"] == "unknown"
+    priority = {**scope, "original_request_id": ids[2], "queue_entry_id": handles[2],
+                "expected_queue_entry_ids": handles}
+    assert paired("thread.queue.prioritize", priority, other_device=True)["outcome"] == "unknown"
+    paired.set_access("view")
+    try:
+        assert all("original_request_id" not in e for e in paired("thread.queue", scope)["entries"])
+        for method in ("thread.queue.remove", "thread.queue.clear", "thread.queue.prioritize"):
+            try:
+                paired(method, removal)
+            except RuntimeError as error:
+                assert str(error).endswith("DEVICE_READ_ONLY")
+            else:
+                raise AssertionError("View-only device changed the queue")
+    finally:
+        paired.set_access("control")
+    for method, args, expected in [
+        ("thread.queue.prioritize", {**priority, "queue_entry_id": handles[1]}, "REQUEST_CONFLICT"),
+        ("thread.queue.prioritize", {**priority, "epoch": "stale"}, "INSTANCE_UNAVAILABLE"),
+        ("thread.queue.prioritize", {**priority, "expected_queue_entry_ids": handles[1:]}, "REQUEST_CONFLICT"),
+        ("thread.queue.remove", {**removal, "queue_entry_id": handles[1]}, "REQUEST_CONFLICT"),
+        ("thread.queue.remove", {**removal, "epoch": "stale"}, "INSTANCE_UNAVAILABLE"),
+        ("thread.queue.clear", {**scope, "expected_queue_entry_ids": handles[:2]}, "REQUEST_CONFLICT"),
+    ]:
+        try:
+            paired(method, args)
+        except RuntimeError as error:
+            assert str(error).endswith(expected), str(error)
+        else:
+            raise AssertionError("Stale queue change accepted")
+    before = paired("thread.snapshot", scope)
+    assert before["current_turn_id"] is not None
+    assert paired("thread.queue.prioritize", priority)["outcome"] == "prioritized"
+    assert paired("thread.send", params, ids[2])["queue_entry_id"] == handles[2]
+    assert [e["original_request_id"] for e in paired("thread.queue", scope)["entries"]] == [ids[2], ids[0], ids[1]]
+    assert paired("thread.snapshot", scope)["current_turn_id"] == before["current_turn_id"]
+    try:
+        paired("thread.queue.prioritize", priority)
+    except RuntimeError as error:
+        assert str(error).endswith("REQUEST_CONFLICT")
+    else:
+        raise AssertionError("Replayed a stale priority change")
+    for _ in range(2):
+        assert paired("thread.queue.remove", removal)["outcome"] == "removed"
+    assert [e["original_request_id"] for e in paired("thread.queue", scope)["entries"]] == [ids[2], ids[1]]
+    assert paired("thread.queue.clear", {**scope, "expected_queue_entry_ids": [handles[2], handles[1]]})["removed"] == 2
+    assert paired("thread.queue", scope)["count"] == 0
+    for request_id in ids:
+        status = paired("request.status", {**scope, "original_request_id": request_id})
+        assert status["thread_id"] == scope["thread_id"] and status["outcome"] == "removed"
+        assert paired("thread.send", params, request_id)["outcome"] == "removed"
+    assert paired("thread.queue", scope)["count"] == 0
+    # Owning the candidate alone does not authorize jumping over another controller.
+    other_id, mine = str(uuid.uuid4()), str(uuid.uuid4())
+    other = paired("thread.send", params, other_id, other_device=True)["queue_entry_id"]
+    last = paired("thread.send", params, mine)["queue_entry_id"]
+    try:
+        paired("thread.queue.prioritize", {**scope, "original_request_id": mine,
+               "queue_entry_id": last, "expected_queue_entry_ids": [other, last]})
+    except RuntimeError as error:
+        assert str(error).endswith("REQUEST_CONFLICT"), str(error)
+    else:
+        raise AssertionError("Priority displaced another device")
+    assert [e["queue_entry_id"] for e in paired("thread.queue", scope)["entries"]] == [other, last]
+    assert paired("thread.queue.clear", {**scope, "expected_queue_entry_ids": [other, last]})["removed"] == 2
+    print("PASS: non-interrupting ACP priority, device-owned queue removal, duplicate previews, stale changes, replay and clear receipts")
+
+
+def exercise(directory):
     from test_native_agent_smoke import ROOT, until
     from test_native_fixture import rpc
 
-    project, profile, probe, state = [directory / name for name in ("project", "profile", "probe", "gateway")]
+    project, profile, probe = [directory / name for name in ("project", "profile", "probe")]
     project.mkdir()
     probe.mkdir(mode=0o700)
     (profile / "config").mkdir(parents=True)
@@ -119,34 +261,9 @@ def exercise(directory):
         "agent_servers": {agent: {"type": "custom", "command": sys.executable,
                                   "args": [str(Path(__file__).resolve()), "--scripted-agent"]}},
     }))
-    cert, key = directory / "cert.pem", directory / "key.pem"
-    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
-                    "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost",
-                    "-keyout", key, "-out", cert], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    key.chmod(0o600)
-    context = ssl.create_default_context(cafile=str(cert))
-    with socket.socket() as candidate:
-        candidate.bind(("127.0.0.1", 0))
-        port = candidate.getsockname()[1]
-    origin = f"https://localhost:{port}"
     endpoint = str(probe / "zedlink.sock")
     env = {**os.environ, "ZEDLINK_PROBE_DIR": str(probe), "ZEDLINK_PROBE_PROJECT_ROOT": str(project)}
-    with running([ROOT / "zed-source/target/debug/zed", "--user-data-dir", profile, project], env=env), running(
-        [BINARY, "serve", f"127.0.0.1:{port}", cert, key, endpoint, state]
-    ):
-        until(lambda: (state / "admin.sock").exists() and Path(endpoint).exists())
-        code = admin(state, "pair-short-code")["code"]
-        status, device = http(origin, context, "/v1/pair", "POST", {"code": code, "device_name": "Disposable review test"})
-        assert status == 200
-
-        def paired(method, params=None, request_id=None):
-            request = {"version": 1, "request_id": request_id or str(uuid.uuid4()), "method": method, "params": params or {}}
-            status, reply = http(origin, context, "/v1/rpc", "POST", request, device["token"])
-            assert status == 200 and reply["request_id"] == request["request_id"]
-            if "error" in reply:
-                raise RuntimeError(method + ": " + reply["error"]["code"])
-            return reply["result"]
-
+    with running([ROOT / "zed-source/target/debug/zed", "--user-data-dir", profile, project], env=env), paired_gateway(directory, endpoint) as paired:
         def ready():
             try:
                 return paired("thread.create.options")
@@ -163,6 +280,10 @@ def exercise(directory):
         scope["thread_id"] = thread_id
         thread, = paired("thread.list")["threads"]
         assert thread["thread_id"] == thread_id and thread["agent"]["kind"] == "external_acp"
+        assert thread["desktop_selected"] is True
+        if os.environ.get("ZEDLINK_TEST_PAGE") == "1":
+            from test_page_preview import exercise_preview
+            exercise_preview(directory, paired, scope)
         initial = paired("thread.settings", scope)
         assert initial["configuration_owner"] == "external_agent"
         engine, level = initial["selectors"]
@@ -205,6 +326,8 @@ def exercise(directory):
             return snap["status"] == "Generating" and not snap["pending_approvals"] and any(
                 "Review fixture paragraph" in entry for entry in snap["entries_markdown"])
         until(working)
+        active_receipt = paired("request.status", {**scope, "original_request_id": send_id})
+        assert active_receipt["desktop_turn_active"] and not active_receipt["submission_completed"]
         choose(high, "effort", "low", "THREAD_BUSY")
 
         def pending():
@@ -212,9 +335,21 @@ def exercise(directory):
             return snapshot if snapshot["pending_approvals"] else None
         snapshot = until(pending)
         assert snapshot["activity"]["phase"] == "waiting_for_approval"
+        exercise_queue(paired, scope)
+        followups = []
+        for name in ("order-first", "order-second"):
+            request = str(uuid.uuid4())
+            reply = paired("thread.send", {**scope, "text": name}, request)
+            assert reply["outcome"] == "queued"
+            followups.append(reply["queue_entry_id"])
+        assert paired("thread.queue.prioritize", {
+            **scope, "original_request_id": request, "queue_entry_id": followups[-1],
+            "expected_queue_entry_ids": followups,
+        })["outcome"] == "prioritized"
         target, = paired("instance.list", {"include_sessions": True})["targets"]
         summary, = target["threads"]
         assert summary["thread_id"] == thread_id and summary["approval_count"] == 1
+        assert summary["desktop_selected"] is True
         assert summary["last_sequence"] >= snapshot["last_sequence"]
         assert "pending_approvals" not in summary and "detail" not in summary["activity"]
         approval, = snapshot["pending_approvals"]
@@ -227,7 +362,11 @@ def exercise(directory):
         choice, = [option for option in approval["permission_options"]["decisions"] if option["option_kind"] == "reject_once"]
         decision = {**scope, "turn_id": approval["turn_id"], "approval_id": approval["approval_id"], "option_id": choice["option_id"]}
         assert paired("approval.respond", decision)["outcome"] == "resolved"
-        until(lambda: paired("thread.snapshot", scope)["status"] == "Idle")
+        def drained():
+            snap = paired("thread.snapshot", scope)
+            return snap["status"] == "Idle" and any("Received order-first." in row for row in snap["entries_markdown"])
+        until(drained)
+        assert paired("thread.queue", scope)["count"] == 0
         until(lambda: {row["kind"] for row in paired("notifications.inbox")["events"]} == {"completed", "approval"})
         mobile = paired("thread.snapshot", scope)
         desktop = rpc(endpoint, "thread.snapshot", scope)
@@ -236,6 +375,10 @@ def exercise(directory):
         assert mobile["pending_approvals"] == []
         assert paired("thread.list")["threads"][0]["approval_count"] == 0
         entries = mobile["entries_markdown"]
+        received = [name for row in entries if row.startswith("## Assistant")
+                    for name in ("order-first", "order-second") if f"Received {name}." in row]
+        assert received == ["order-second", "order-first"], received
+        print("PASS: ACP received both follow-ups once, in priority order after the original decision")
         assert sum(marker in row for row in entries) == 1
         assert sum(row.startswith("## Assistant") and f"Fixture decision received {nonce}." in row for row in entries) == 1
         assert any("Status: Rejected" in row for row in entries)
@@ -246,6 +389,32 @@ def exercise(directory):
         else:
             raise AssertionError("Resolved permission accepted again")
         print("PASS: paired TLS and desktop agree on the exposed ACP thread, one prompt, pending permission, denial and final reply")
+
+        run_id = str(uuid.uuid4()).upper()
+        prompt = (f"ZedLink benchmark {run_id}\nUse no tools. Compute 17 × 6 and 13 × 8. "
+                  "Do not edit files, run commands or use network tools. "
+                  "Return only the two results in order, separated by a comma with no spaces.")
+        submission = {**scope, "text": prompt}
+        start = mobile["total_entries"]
+        receipt = paired("thread.send", submission, run_id)
+        assert receipt["outcome"] != "queued"
+        def accepted():
+            check = paired("request.status", {**scope, "original_request_id": run_id})
+            return check if check.get("submission_completed") else None
+        checked = until(accepted)
+        assert not checked["desktop_turn_active"] and not checked["submission_accepted"]
+        assert checked["native_request_id"].endswith(":" + run_id) and checked["entry_index"] == start
+
+        def answered():
+            updated = paired("thread.snapshot", scope)
+            return updated if updated["status"] == "Idle" and updated["total_entries"] >= start + 2 else None
+        result = until(answered)
+        turn = result["entries_markdown"][start - result["entry_start_index"]:]
+        assert len(turn) == 2 and turn[0].strip() in ("## User\n\n" + prompt, "## User (checkpoint)\n\n" + prompt), repr(turn[0][:65])
+        assert turn[1].strip() == "## Assistant\n\n102,104", repr(turn[1][:65])
+        assert paired("thread.send", submission, run_id) == receipt
+        assert paired("thread.snapshot", scope)["total_entries"] == start + 2
+        print("PASS: scripted benchmark request, legacy completion receipt, exact native answer and idempotent replay")
 
         if os.environ.get("ZEDLINK_TEST_RECEIPTS") == "1":
             for index in range(256):

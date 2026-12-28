@@ -197,8 +197,14 @@ def run_test(binary, keep):
             session_in("stopped")
         rpc(socket_path, "debugger.control", {**base, "session_id": session_id, "action": "restart"})
         session_in("stopped")
-        rpc(socket_path, "debugger.control", {**base, "session_id": session_id, "action": "stop"})
-        commands = (fixture / "dap-commands.log").read_text(encoding="utf-8").splitlines()
+        stopped = rpc(socket_path, "debugger.control", {**base, "session_id": session_id, "action": "stop"})
+        assert "result" in stopped, stopped
+        # The control receipt precedes the adapter receiving its asynchronous DAP request.
+        for _ in range(100):
+            commands = (fixture / "dap-commands.log").read_text(encoding="utf-8").splitlines()
+            if "terminate" in commands:
+                break
+            time.sleep(0.05)
         expected = {"initialize", "launch", "configurationDone", "continue", "pause", "next",
                     "stepIn", "stepOut", "stepBack", "restart", "terminate"}
         assert expected <= set(commands), commands

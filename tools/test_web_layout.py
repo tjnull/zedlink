@@ -72,6 +72,11 @@ with ExitStack() as resources:
     call("Page.navigate",dict(url=url.removesuffix("preview")))
     until(lambda: js("document.body?.classList.contains('pairing') && document.getElementById('pair-code')?.offsetWidth > 0"))
     until(lambda: js("typeof loadGateway === 'function' && state.gatewayReachable === true"))
+    assert js("document.body.dataset.readingTheme === 'oled'")
+    js("document.getElementById('pair-theme').click()")
+    assert js("document.body.dataset.readingTheme === 'paper' && getComputedStyle(document.querySelector('#pair-panel')).backgroundColor === 'rgb(255, 255, 255)'")
+    if os.environ.get("ZEDLINK_CAPTURE_MOCK") == "1": photo("light-pair")
+    js("document.getElementById('pair-theme').click()")
     # Fail a gateway discovery without changing network routes or sending a pairing code.
     js("""(async () => {
         const original = window.fetch;
@@ -95,8 +100,71 @@ with ExitStack() as resources:
     viewport(1440,1000,False)
     call("Page.navigate",dict(url=url))
     until(lambda: js("!!document.querySelector('.reply-copy')"))
+    until(lambda: js("!!document.querySelector('#home-chat')"))
+    for width in [1440, 1024, 931, 821, 820, 760, 390, 320]:
+        viewport(width, 960 if width > 760 else 844, width <= 760)
+        until(lambda: js("innerWidth === " + str(width)))
+        assert js("document.querySelector('#workspace-home').scrollWidth <= innerWidth"), width
+        assert js("document.querySelector('.wh-row') && document.getElementById('main').inert")
+        if width in [1440,390] and os.environ.get('ZEDLINK_CAPTURE_MOCK') == '1':
+            photo('preview-home-' + str(width))
+        for mode, canvas in [("paper","rgb(255, 255, 255)"),("oled","rgb(0, 0, 0)")]:
+            js("document.getElementById('home-theme').click()")
+            assert js("document.body.dataset.readingTheme") == mode
+            assert js("JSON.parse(localStorage.getItem('zedlink.readingPreferences')).theme") == mode
+            assert js("getComputedStyle(document.getElementById('workspace-home')).backgroundColor") == canvas
+            assert js("getComputedStyle(document.querySelector('.wh-row')).borderRadius") == "0px"
+            assert js("document.getElementById('workspace-home').scrollWidth <= innerWidth"), (width,mode)
+            if mode == "paper" and width in [1440,390] and os.environ.get("ZEDLINK_CAPTURE_MOCK") == "1":
+                photo('light-home-' + str(width))
+    print("PASS: flat home rows, OLED and light canvases, saved theme and pairing switch")
+    viewport(1440,1000,False)
+    js("document.querySelector('.wh-tabs button:nth-child(2)').click()")
+    assert js("document.querySelector('.wh-empty')?.textContent.includes('No agents running')")
+    js("document.querySelector('.wh-tabs button:last-child').click()")
+    assert js("document.querySelectorAll('.wh-row').length === 2")
+    js("document.querySelector('.wh-alerts').click()")
+    assert js("document.getElementById('settings-notifications').offsetWidth > 0")
+    js("document.getElementById('settings-back').click()")
+    assert js("!!document.querySelector('#home-chat')")
+    js("document.querySelector('.wh-tools button').click()")
+    until(lambda: js("document.querySelector('#context-terminal').offsetWidth > 0 && state.terminalSnapshot !== null"))
+    js("document.getElementById('context-files-tab').click();document.getElementById('close-context').click();document.getElementById('home-open').click()")
+    until(lambda: js("!!document.querySelector('#home-chat')"))
+    js("document.getElementById('home-chat').click()")
+    assert js("!document.getElementById('main').inert")
+
     assert js("!document.getElementById('show-sessions').inert")
     print('PASS: Connect ZedLink shows pairing only at 1440/390/320px and chat navigation resumes after pairing')
+
+    if os.environ.get("ZEDLINK_CAPTURE_MOCK") == "1":
+        until(lambda: js("state.live && document.getElementById('chat-title').textContent.length > 0"))
+        js("document.getElementById('messages').scrollTop = 0")
+        photo("preview-desktop")
+        js("toggleGatewayTheme()")
+        photo("light-desktop")
+        js("toggleGatewayTheme()")
+        js("document.getElementById('open-monitor').click()")
+        photo("preview-overview")
+        js("document.getElementById('monitor').close();document.getElementById('chat-tools').click()")
+        until(lambda: js("document.getElementById('context-panel').offsetWidth > 0"))
+        photo("preview-workspace")
+        js("document.getElementById('close-context').click();document.getElementById('open-settings').click()")
+        photo("preview-settings")
+        js("toggleGatewayTheme()")
+        photo("light-settings")
+        js("toggleGatewayTheme()")
+        js("document.getElementById('settings-back').click()")
+        viewport(390, 844, True)
+        until(lambda: js("innerWidth === 390"))
+        js("document.getElementById('tab-chat').click()")
+        until(lambda: js("document.getElementById('prompt').offsetWidth > 0"))
+        js("document.getElementById('messages').scrollTop = 0")
+        photo("preview-narrow")
+        js("document.getElementById('back-sessions').click()")
+        until(lambda: js("document.getElementById('session-search').offsetWidth > 0"))
+        photo("preview-history")
+        viewport(1440, 1000, False)
 
     audit = []
     # Rotate across the layout breakpoint without leaving Settings or changing category.
@@ -213,7 +281,15 @@ with ExitStack() as resources:
             });
         })()"""), ('composer icon size or centering', width)
         assert js("!document.getElementById('thread-state').offsetWidth"), ('idle status visible',width)
-        assert js("document.querySelector('.conversation-toolbar').getBoundingClientRect().height <= " + str(52 if width<=760 else 0)), ('header space',width)
+        assert js("""(() => {
+            const header = document.querySelector('.conversation-toolbar').getBoundingClientRect();
+            const tools = document.getElementById('chat-tools').getBoundingClientRect();
+            const title = document.getElementById('chat-title').getBoundingClientRect();
+            const search = document.getElementById('chat-find').getBoundingClientRect();
+            return header.height >= 44 && header.height <= (innerWidth <= 760 ? 52 : 64)
+                && title.width > 0 && tools.width >= 44 && tools.height >= 44 && tools.right <= innerWidth
+                && (innerWidth <= 760 ? title.right <= tools.left : search.width >= 44 && title.right <= search.left);
+        })()"""), ('chat header height, controls or overlap',width)
         js("document.getElementById('show-actions').click()")
         for action in ['thread-search','show-context']:
             assert js("document.getElementById('"+action+"').getBoundingClientRect().height >= 44"), ('missing menu action',action,width)
@@ -284,7 +360,7 @@ with ExitStack() as resources:
             photo('chat-'+str(width))
             if width<=760: js("showMobileView('sessions')")
             photo('history-'+str(width))
-    print('PASS: boxed Z collapse/expand, mobile history round trip, full-width title search and Options focus return')
+    print('PASS: ZedLink sidebar collapse/expand, mobile history round trip, full-width title search and Options focus return')
     rendering = js("""(() => {
       state.renderedEntries = Array.from({length:1000}, (_,i) => '## Assistant\\n\\nSynthetic response '+i);
       state.renderedEntryStart = 0; state.followTranscript = true; state.transcriptWindowStart = null;

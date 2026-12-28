@@ -1,7 +1,7 @@
 "use strict";
 
 const $ = (id) => document.getElementById(id);
-const UI_BUILD = "2026.12.15.1";
+const UI_BUILD = "2026.12.27.3";
 const state = {
   gatewayId: null,
   token: null,
@@ -211,6 +211,10 @@ function renderConnectionHealth() {
   element.title = "Browser, gateway, and desktop Zed connection. Model availability is shown separately.";
   $("mobile-connection-state").textContent = message;
   setHealthText("device-network-state", deviceOnline ? "Online" : "Offline", deviceOnline ? "online" : "offline");
+  const routeOK = deviceOnline && state.gatewayReachable === true;
+  setHealthText("route-health", routeOK ? "Gateway reachable" : !deviceOnline || state.gatewayReachable === false ? "Check network or VPN" : "Checking…", routeOK ? "online" : "warning");
+  $("jump-changes").classList.toggle("hidden", !state.threadId || !state.capabilities.includes("changes.snapshot"));
+  $("jump-approval").classList.toggle("hidden", !state.threadId || !$("approvals").querySelector("article") || $("approvals").classList.contains("hidden"));
   setHealthText("gateway-connection-state", state.gatewayReachable === true ? "Reachable" : state.gatewayReachable === false ? "Unavailable" : "Checking…", state.gatewayReachable === true ? "online" : state.gatewayReachable === false ? "offline" : "");
   setHealthText("zed-connection-state", state.desktopReachable === true ? "Connected" : state.desktopReachable === false ? "Unavailable" : "Checking…", state.desktopReachable === true ? "online" : state.desktopReachable === false ? "offline" : "");
   const stream = state.streamState === "live" ? ["Live", "online"]
@@ -220,6 +224,15 @@ function renderConnectionHealth() {
           : state.streamState === "paused" ? ["Paused while app is hidden", "warning"]
             : state.threadId ? ["Polling", "warning"] : ["No session", ""];
   setHealthText("stream-connection-state", stream[0], stream[1]);
+  const linked = routeOK && state.desktopReachable === true && state.streamState === "live";
+  const badge = $("chat-link");
+  badge.classList.toggle("hidden", !state.threadId);
+  badge.dataset.linked = String(linked);
+  badge.firstElementChild.textContent = linked ? "Live" : !deviceOnline || state.gatewayReachable === false ? "Offline"
+    : state.desktopReachable === false ? "Zed offline" : state.streamState === "connecting" ? "Connecting" : "Check link";
+  badge.title = message + " · Open diagnostics";
+  badge.setAttribute("aria-label", badge.firstElementChild.textContent + " · Connection diagnostics");
+  renderChatIdentity();
   const agent = state.retryStatus ? ["Retrying model request", "warning"]
     : state.threadError ? ["Last request failed", "error"]
       : state.threadId && state.threadStatus && state.threadStatus !== "Idle" ? [selectedActivityLabel(), "online"]
@@ -252,9 +265,11 @@ function renderEmptyWorkspace() {
   $("empty-state").classList.toggle("hidden", !noSession);
   if (!noSession) return;
   const connected = state.desktopReachable === true;
+  $("empty-state").querySelector("h3").textContent = state.threads.length ? "Choose a conversation" : "Connect your first Agent thread";
+  $("empty-state").querySelector(".eyebrow").textContent = state.threads.length ? "SHARED SESSIONS" : "NO REMOTE SESSIONS";
   $("empty-description").textContent = connected
     ? state.threads.length
-      ? "Choose an exposed session from the sidebar to continue its conversation."
+      ? "Choose Shared to browse all exposed conversations, or start a new chat."
       : "Desktop Zed is connected, but no agent thread is currently exposed. Start a chat here or expose an existing Zed or ACP conversation."
     : "Start the patched Zed Dev window, then refresh this page when the desktop bridge is online.";
   $("thread-title").textContent = state.threads.length ? "Choose a session" : "No remote sessions";
@@ -277,8 +292,8 @@ function delivery(message, uncertain = false) {
   $("delivery").textContent = message;
   $("delivery").classList.toggle("hidden", !message);
   $("delivery-details").classList.toggle("hidden", !uncertain);
-  const retryable = uncertain && !!state.pending?.text
-    && state.pending.instanceId === state.instanceId && state.pending.epoch === state.epoch;
+  const retryable = uncertain && typeof state.pending?.text === "string"
+    && state.pending.threadId === state.threadId && state.pending.instanceId === state.instanceId && state.pending.epoch === state.epoch;
   $("retry").classList.toggle("hidden", !retryable);
   $("clear-pending").classList.toggle("hidden", !uncertain);
   updateComposerAction();
@@ -475,6 +490,7 @@ function renderMobileSessionMeta() {
 }
 
 function renderNotificationState(status) {
+  if (!$("workspace-home").hidden) queueMicrotask(renderMonitor);
   const label = $("notification-state");
   const enable = $("enable-notifications");
   const test = $("test-notifications");
@@ -506,12 +522,24 @@ function renderNotificationState(status) {
     return;
   }
   if (status === "enabled") {
-    label.textContent = "Enabled";
-    label.classList.add("enabled");
+    const lastTest = state.notificationConfig?.last_test;
+    label.textContent = lastTest === "expired" ? "Subscription expired" : "Enabled";
+    const results = {
+      scheduled:"Lock your phone now. The gateway will send a test in 10 seconds.",
+      accepted:"Push service accepted your test. If it did not appear, check Lock Screen alerts and Focus.",
+      expired:"Disable notifications and enable them again to replace this subscription.",
+      failed:"Test failed. Check the gateway’s internet connection and try again."
+    };
+    $("notification-help").textContent = results[lastTest] || "Test background delivery by locking your phone after starting the test.";
+    label.classList.add(lastTest === "expired" ? "blocked" : "enabled");
     enable.textContent = "Disable notifications";
     enable.disabled = false;
     test.classList.remove("hidden");
-    setHeaderRuntime("header-notifications", "Notifications · On", "enabled", "Notifications are enabled for this browser app.");
+    if (lastTest === "expired" || lastTest === "failed") {
+      setHeaderRuntime("header-notifications", "Notifications · Check delivery", "warning", results[lastTest]);
+    } else {
+      setHeaderRuntime("header-notifications", "Notifications · On", "enabled", "Notifications are enabled for this browser app.");
+    }
   } else if (status === "loading") {
     label.textContent = "Checking…";
     enable.textContent = "Enable notifications";
@@ -599,6 +627,7 @@ async function refreshNotifications() {
       body: { endpoint: subscription.endpoint },
     });
     state.notificationConfig.enabled = status.enabled === true;
+    state.notificationConfig.last_test = status.last_test;
   } else {
     state.notificationConfig.enabled = false;
   }
@@ -674,11 +703,20 @@ async function testNotifications() {
     const registration = await readyServiceWorker();
     const subscription = await registration.pushManager.getSubscription();
     if (!subscription) throw new Error("This browser no longer has a push subscription.");
-    await notificationRequest("/v1/notifications/test", {
+    const token = state.token;
+    const result = await notificationRequest("/v1/notifications/test", {
       method: "POST",
-      body: { endpoint: subscription.endpoint },
+      body: { endpoint: subscription.endpoint, delay_seconds: 10 },
     });
-    notice("Test notification sent through this browser's push service.");
+    if (state.token !== token) return;
+    if (result.scheduled) {
+      state.notificationConfig.last_test = "scheduled";
+      renderNotificationState("enabled");
+      notice("Lock your phone now. Test scheduled in 10 seconds.");
+      setTimeout(() => {
+        if (state.token === token) refreshNotifications().catch(() => renderNotificationState("unavailable"));
+      }, 15000);
+    } else notice("Push service accepted your test.");
   } catch (error) {
     notice(`Test notification failed: ${error.message}`);
   } finally {
@@ -793,8 +831,19 @@ function updatePromptStarters() {
   $("first-message").classList.toggle("hidden", !ready);
   $("prompt-starters").classList.toggle("hidden", !ready || !!$("prompt").value);
 }
+function updatePromptLimit() {
+  const remaining = 3000 - new TextEncoder().encode($("prompt").value.trim()).length;
+  const hint = $("prompt-limit");
+  const message = remaining < 0 ? `Shorten your message by ${-remaining} UTF-8 bytes.` :
+    remaining < 300 ? `${remaining} UTF-8 bytes remaining` : "";
+  if (hint.textContent !== message) hint.textContent = message;
+  hint.classList.toggle("hidden", !message);
+  hint.classList.toggle("over-limit", remaining < 0);
+  return remaining >= 0;
+}
 function updateComposerAction() {
   updatePromptStarters();
+  const withinLimit = updatePromptLimit();
   const button = $("send");
   const stopping = canStopTurn();
   const agent = selectedAgent();
@@ -804,7 +853,7 @@ function updateComposerAction() {
   button.title = stopping ? `Stop current ${agent.name} turn` : "Send message";
   button.disabled = stopping
     ? state.stoppingTurn
-    : state.settingsBusy === "saving" || state.readOnly || !state.threadId || !!state.pending || !state.token || !state.live
+    : !withinLimit || state.settingsBusy === "saving" || state.readOnly || !state.threadId || !!state.pending || !state.token || !state.live
       || navigator.onLine === false || state.gatewayReachable === false;
   $("show-actions").disabled = !state.threadId || !state.token || !state.live;
   if ($("show-actions").disabled) closeComposerTools();
@@ -848,6 +897,7 @@ function apiError(code) {
   if (code === "PAIRING_INVALID") return "That pairing code is incorrect. Check the code or create a fresh pairing link.";
   if (code === "RATE_LIMITED") return "The gateway cannot add another device. Revoke an old device in desktop Zed first.";
   if (code === "INVALID_SUBSCRIPTION") return "This browser returned an unsupported push subscription.";
+  if (code === "PUSH_TEST_PENDING") return "A background test is already scheduled.";
   if (code === "NOTIFICATIONS_DISABLED") return "Enable notifications on this device first.";
   if (code === "SUBSCRIPTION_EXPIRED") return "This browser subscription expired. Disable notifications, then enable them again.";
   if (code === "PUSH_DELIVERY_FAILED") return "The gateway could not reach this browser's push service.";
@@ -910,7 +960,8 @@ async function rpc(method, params = {}, requestId = crypto.randomUUID()) {
   } finally { clearTimeout(timeout); }
   if (response.status === 401) {
     closeEventStream();
-    state.token = null;
+    state.token = null; disconnectMachines(); $("workspace-editor").close();
+    clearAttachmentDrafts();
     resetActivity();
     resetImages();
     $("monitor").close();
@@ -934,6 +985,7 @@ async function rpc(method, params = {}, requestId = crypto.randomUUID()) {
     $("pair-panel").classList.remove("hidden");
     $("sessions-panel").classList.add("hidden");
     $("settings-panel").classList.add("hidden");
+    hideWorkspaceHome();
     document.body.classList.add("pairing");
     $("show-sessions").inert = true;
     closeAgentPicker();
@@ -1049,7 +1101,8 @@ function startEventStream() {
       }
     } catch (error) {
       if (error.code === "UNAUTHENTICATED") {
-        state.token = null;
+        state.token = null; disconnectMachines(); $("workspace-editor").close();
+        clearAttachmentDrafts();
         resetActivity();
         resetImages();
         $("monitor").close();
@@ -1214,26 +1267,64 @@ async function pairBrowser(code, deviceName) {
   await connect();
 }
 
+function workspaceList(name) {
+  try {
+    const stored = JSON.parse(safeStore.read(targetKey() + "." + name));
+    if (Array.isArray(stored)) return stored.filter(id => typeof id === "string");
+  } catch { /* Ignore invalid device-local preferences. */ }
+  return [];
+}
+function rankedWorkspaces() {
+  const stars = workspaceList("favorites"), recent = workspaceList("recent");
+  return state.targets.map(target => {
+    const id = target.target_id, favorite = stars.includes(id), index = recent.indexOf(id);
+    const prefix = favorite ? "★ " : index >= 0 ? "↺ " : "";
+    return { ...target, display: prefix + target.label, favorite, recent: index >= 0,
+      rank: (target.available && !target.stale ? 0 : 100) + (favorite ? 0 : 20) + (index < 0 ? 10 : index) };
+  }).sort((a,b) => a.rank - b.rank || a.label.localeCompare(b.label));
+}
+$("favorite-project").onclick = () => {
+  const id = state.targetId, stars = workspaceList("favorites");
+  if (!id) return;
+  safeStore.write(targetKey() + ".favorites", JSON.stringify(stars.includes(id) ? stars.filter(k => k !== id) : [...stars,id]));
+  renderTargets();
+};
 function renderTargets() {
   const select = $("target-select");
   select.replaceChildren();
-  for (const target of state.targets) {
-    const option = document.createElement("option");
-    option.value = target.target_id;
-    option.textContent = `${target.label}${target.available ? "" : " · unavailable"}`;
-    option.disabled = !target.available;
+  const projects = rankedWorkspaces();
+  const star = $("favorite-project");
+  const favorite = workspaceList("favorites").includes(state.targetId);
+  star.setAttribute("aria-pressed", String(favorite));
+  star.textContent = favorite ? "★" : "☆";
+  star.disabled = !state.targetId;
+  const shortcuts = $("project-shortcuts");
+  shortcuts.replaceChildren();
+  for (const target of projects) {
+    const option = new Option(target.display + (target.available ? "" : " · unavailable"), target.target_id);
+    option.disabled = !target.available || !!target.stale;
     select.append(option);
+    if (option.disabled || !(target.favorite || target.recent) || target.target_id === state.targetId || shortcuts.childElementCount >= 3) continue;
+    const button = document.createElement("button");
+    button.textContent = target.display;
+    button.title = (target.favorite ? "Favorite" : "Recent") + " · " + target.label;
+    button.onclick = () => {
+      select.value = target.target_id;
+      select.dispatchEvent(new Event("change"));
+    };
+    shortcuts.append(button);
   }
   select.value = state.targetId || "";
   $("target-field").classList.toggle("hidden", state.targets.length < 2 && state.targets.some(t => t.target_id === state.targetId));
   const selected = state.targets.find((target) => target.target_id === state.targetId);
   $("target-help").textContent = selected?.available
-    ? state.readOnly ? "View-only device" : "Sessions and sends are routed only to this Zed instance."
+    ? state.readOnly ? "View-only device" : ""
     : "This Zed instance is currently unavailable.";
   $("connection-target").textContent = selected?.label || "Not selected";
 }
 
 function resetTargetSession() {
+  clearAttachmentDrafts();
   saveWorkspaceView();
   closeEventStream();
   state.instanceId = null;
@@ -1322,6 +1413,7 @@ async function refreshOverview() {
       notice(offline.map(row => row.label).join(", ") + " went offline. Check the desktop Zed window.");
     }
     const previousRole = state.readOnly;
+    state.host = registry.host;
     state.readOnly = !!registry.read_only;
     if (previousRole !== state.readOnly) {
       renderThreadSettings();
@@ -1354,6 +1446,7 @@ async function connect(destination = null) {
     if (!Array.isArray(registry.targets) || !registry.targets.length) {
       throw new Error("This gateway has no configured Zed targets.");
     }
+    state.host = registry.host;
     state.readOnly = !!registry.read_only;
     state.targets = mergeOverview(registry.targets.filter(target => typeof target.target_id === "string" && typeof target.label === "string"));
     const eventID = new URLSearchParams(location.search).get("event");
@@ -1402,9 +1495,15 @@ async function connect(destination = null) {
     state.instanceId = info.instance_id;
     state.epoch = info.epoch;
     state.readOnly = !!info.read_only;
+    const recent = workspaceList("recent");
+    if (recent[0] !== state.targetId) {
+      safeStore.write(targetKey() + ".recent", JSON.stringify([state.targetId,...recent.filter(id => id !== state.targetId)].slice(0,8)));
+      renderTargets();
+    }
     state.capabilities = Array.isArray(info.capabilities) ? info.capabilities : [];
     showCreateAvailability();
     if (changed) {
+      clearAttachmentDrafts();
       closeEventStream();
       resetImages();
       state.threadId = null;
@@ -1441,21 +1540,23 @@ async function connect(destination = null) {
       throw new Error("Session is no longer exposed. Choose another session.");
     }
     if (requestedThread && state.threads.some((thread) => thread.thread_id === requestedThread)) {
-      await selectThread(requestedThread);
+      await selectThread(requestedThread, destination);
       if (generation !== connectGeneration) return;
-      if (destination?.eventID && state.threadId === requestedThread) void saveActivity({read: [destination.eventID]});
       history.replaceState(null, "", location.pathname);
     }
     if (generation !== connectGeneration) return;
     if (!state.threadId) {
-      const selected = safeStore.read(selectedThreadKey());
-      if (selected && state.threads.some((thread) => thread.thread_id === selected)) {
-        await selectThread(selected);
-      }
+      const selected = preferredSession(state.threads, safeStore.read(selectedThreadKey()), state.pending?.threadId);
+      if (selected) await selectThread(selected.thread_id);
     }
-    if (!state.threadId && state.threads.length) await selectThread(state.threads[0].thread_id);
     if (state.threadId) startEventStream();
     connection(state.eventSocket?.readyState === WebSocket.OPEN ? "Zed connected · live updates" : "Zed connected · polling", "online");
+    offerMachineCounts();
+    if (firstLanding) {
+      firstLanding = false;
+      if (!destination && !requestedThread && !state.pending && !pendingCreation() && !state.creatingThread &&
+          !document.body.classList.contains("mobile-settings") && !document.querySelector("dialog[open]")) showWorkspaceHome();
+    }
   } catch (error) {
     if (generation !== connectGeneration) return;
     connection("Zed unavailable", "offline");
@@ -1507,6 +1608,9 @@ async function loadThreads() {
     sessionObserved.set(key, signature);
   }
   state.threads = result.threads;
+  for (const id of attachmentDrafts.keys()) {
+    if (!state.threads.some(t => t.thread_id === id)) attachmentDrafts.delete(id);
+  }
   state.lastThreadsAt = Date.now();
   if (state.threadId && nextSelected) {
     const title = selectedThreadTitle(state.threadId);
@@ -1516,6 +1620,7 @@ async function loadThreads() {
   renderThreads();
   if (state.threadId && !state.threads.some((thread) => thread.thread_id === state.threadId)) {
     closeEventStream();
+    clearCurrentFiles();
     state.threadId = null;
     resetConversationWorkspace();
     safeStore.remove(selectedThreadKey());
@@ -1639,7 +1744,7 @@ function renderAgentPicker() {
   const workspace = $("create-workspace");
   $("create-workspace-field").hidden = agentPickerMode !== "new" || state.targets.length < 2;
   workspace.disabled = state.creatingThread || !!pending;
-  const choices = state.targets.map(row => [row.target_id, row.label, !!row.available && !row.stale]);
+  const choices = rankedWorkspaces().map(row => [row.target_id, row.display, !!row.available && !row.stale]);
   const key = JSON.stringify(choices);
   if (workspace.dataset.choices !== key) {
     workspace.dataset.choices = key;
@@ -1737,9 +1842,9 @@ function positionAgentPicker() {
   const top = window.visualViewport?.offsetTop || 0;
   const bottom = top + (window.visualViewport?.height || innerHeight);
   const above = Math.max(0, anchor.top - top - 16), below = Math.max(0, bottom - anchor.bottom - 16);
-  const width = Math.min(320, innerWidth - 24);
+  const width = Math.min(360, innerWidth - 24);
   menu.style.width = `${width}px`;
-  menu.style.maxHeight = `${Math.min(440, Math.max(above, below))}px`;
+  menu.style.maxHeight = `${Math.min(520, Math.max(above, below))}px`;
   menu.style.left = `${Math.max(12, Math.min(anchor.right - width, innerWidth - width - 12))}px`;
   menu.style.top = below >= above ? `${anchor.bottom + 8}px` : `${Math.max(top + 8, anchor.top - menu.getBoundingClientRect().height - 8)}px`;
 }
@@ -1767,9 +1872,8 @@ $("create-workspace").addEventListener("change", async event => {
   const target = state.targets.find(row => row.target_id === event.target.value);
   if (!target?.available || target.stale || !target.instance_id || !target.epoch ||
       target.target_id === state.targetId || state.creatingThread || pendingCreation()) return;
-  if (state.pending || state.uploads.length || state.contextPaths.length) {
+  if (!canSwitchWorkspace()) {
     event.target.value = state.targetId;
-    notice("Finish the pending message or remove attachments before switching workspaces.");
     return;
   }
   resetTargetSession();
@@ -1846,6 +1950,7 @@ function renderAgentHealth() {
   state.errorSignature = signature;
   panel.classList.toggle("hidden", !retry && !error);
   panel.classList.toggle("retrying", !!retry);
+  updateErrorShortcut();
   const rewind = $("rewind-image");
   const canRewind = error?.kind === "unsupported_image_input" && !!state.imageRecovery
     && state.capabilities.includes("thread.rewind_image") && state.threadStatus === "Idle";
@@ -1883,6 +1988,17 @@ function renderAgentHealth() {
 }
 
 let sessionFilter = "All";
+let choseSessionFilter = false;
+function preferredSession(threads, saved, pending) {
+  const current = threads.filter(currentSession);
+  return threads.find(t => t.thread_id === pending) || current.find(t => t.thread_id === saved) ||
+    current.find(t => t.desktop_selected) || current.find(t => sessionActivity(t).attention) || current[0];
+}
+function currentSession(thread) {
+  // Older bridges omit the desktop selection flag. Keep their exposed sessions reachable.
+  return thread.desktop_selected !== false || thread.approval_count > 0 || thread.input_count > 0 ||
+    thread.current_turn_id != null || sessionActivity(thread).running === true;
+}
 const sessionSummaryCache = new Map();
 const sessionObserved = new Map();
 const sessionUpdated = new Set();
@@ -1932,11 +2048,12 @@ function sessionActivity(thread) {
   if (thread.input_count > 0) return { label: `Input needed (${thread.input_count})`, attention: true };
   if (thread.retrying || validRetryStatus(thread.retry_status)) return { label: "Retrying", running: true };
   if (thread.status === "Idle" && (thread.had_error || validAgentError(thread.agent_error))) return { label: "Request failed", attention: true };
-  if (thread.status === "Generating") return { label: "Generating", running: true };
+  if (thread.status === "Generating" || thread.current_turn_id != null) return { label: "Generating", running: true };
   return { label: thread.status === "Idle" ? "Ready" : "Unknown" };
 }
 let threadsRenderSignature = "";
 function setSessionFilter(filter) {
+  choseSessionFilter = true;
   sessionFilter = filter;
   $("desktop-session-filter").value = filter;
   for (const button of $("session-filters").querySelectorAll("button[data-filter]")) {
@@ -1950,7 +2067,7 @@ function clearSessionSearch() {
   setSessionFilter("All");
   $("session-search").focus();
 }
-function openSessionFromHistory(id) {
+function openSessionFromHistory(id, destination = null) {
   const thread = state.threads.find((item) => item.thread_id === id);
   if (!thread) return;
   document.querySelector(".history-options").open = false;
@@ -1964,9 +2081,10 @@ function openSessionFromHistory(id) {
     document.body.classList.add("thread-open");
     updateSidebarToggle();
     renderThreads();
+    markOpenedAlert(destination);
     return;
   }
-  selectThread(id);
+  selectThread(id, destination);
 }
 function toggleSessionPin(id) {
   const saved = sessionPins();
@@ -1981,7 +2099,17 @@ function activityTime(thread) {
   return "";
 }
 
+function canSwitchWorkspace() {
+  if (!state.pending && !state.creatingThread && !pendingCreation() && !state.uploads.length &&
+      !state.contextPaths.length && !attachmentDrafts.size) return true;
+  notice("Finish pending work or remove draft attachments before switching workspaces.");
+  return false;
+}
 function switchProjectSession(destination) {
+  if (destination.target_id === state.targetId && state.threads.some(t => t.thread_id === destination.thread_id)) {
+    return openSessionFromHistory(destination.thread_id, destination);
+  }
+  if (!canSwitchWorkspace()) return;
   resetTargetSession();
   history.replaceState(null, "", location.pathname);
   state.targetId = destination.target_id;
@@ -2181,6 +2309,7 @@ function renderMonitor() {
     badge.textContent = counts.attention ? String(counts.attention) : "";
     badge.setAttribute("aria-label", counts.attention + " need attention");
   }
+  if (!$("workspace-home").hidden) renderWorkspaceHome(projects);
   if (!dialog.open) return;
   const connected = projects.filter(project => project.available).length;
   $("monitor-summary").textContent = connected + " of " + projects.length + " projects online · " +
@@ -2203,6 +2332,8 @@ function renderMonitor() {
     const heading = controlElement("h3", "", label);
     heading.append(controlElement("span", "", target.stale ? "Out of date" : available ? String(rows.length) : "Offline"));
     card.append(heading);
+    const desktop = desktopIdentity(target);
+    if (desktop) card.append(controlElement("p", "muted", desktop));
     const synced = syncTimes.get(target.target_id);
     if (synced) card.append(controlElement("small", "muted", "Last sync " + new Date(synced).toLocaleTimeString()));
     if (!rows.length) card.append(controlElement("p", "muted", target.stale ? "Refresh failed. Waiting for Zed to reconnect." : !available ? "Project unavailable" :
@@ -2263,9 +2394,30 @@ $("tab-chat").addEventListener("click", () => {
   openSessionFromHistory(state.threadId);
 });
 
+function renderChatIdentity() {
+  $("chat-identity").classList.toggle("hidden", !state.threadId);
+  $("chat-find").classList.toggle("hidden", !state.threadId);
+  $("chat-tools").classList.toggle("hidden", !state.threadId);
+  $("chat-tools").disabled = !state.live;
+  $("chat-terminal").classList.toggle("hidden", !state.threadId || !state.capabilities.includes("terminal.list"));
+  $("chat-terminal").disabled = !state.live;
+  const title = state.threadId ? selectedThreadTitle(state.threadId) : "";
+  const project = state.threadId ? state.targets.find(t => t.target_id === state.targetId)?.label || "" : "";
+  if ($("chat-title").textContent !== title) $("chat-title").textContent = title;
+  if ($("chat-project").textContent !== project) $("chat-project").textContent = project;
+}
 function renderThreads() {
+  renderChatIdentity();
+  if (!choseSessionFilter) {
+    sessionFilter = state.threads.some(thread => typeof thread.desktop_selected === "boolean") ? "Current" : "All";
+  }
+  for (const button of document.querySelectorAll("#chat-filters button, #session-filters button[data-filter]")) {
+    button.setAttribute("aria-pressed", String(button.dataset.filter === sessionFilter));
+  }
+  $("desktop-session-filter").value = sessionFilter;
+  if ($("desktop-page").open && $("desktop-page").dataset.scope !== searchIdentity()) $("desktop-page").close();
   if ($("conversation-search").open && $("conversation-search").dataset.scope !== searchIdentity()) $("conversation-search").close();
-  const signature = JSON.stringify([state.readOnly, state.targetId, state.targets, state.threads.map((thread) => [thread.thread_id, thread.last_activity_ms, thread.running_observed_ms, thread.title, thread.agent, thread.status, thread.current_turn_id, thread.had_error, thread.agent_error, thread.retry_status, thread.approval_count, thread.input_count]), state.threadId, state.live, sessionFilter, $("session-search").value, $("session-tag-filter").value, [...sessionPins()], sessionTags(), sessionSeen(), [...sessionUpdated]]);
+  const signature = JSON.stringify([state.readOnly, state.targetId, state.targets, state.threads.map((thread) => [thread.thread_id, attachmentDrafts.has(thread.thread_id), thread.desktop_selected, thread.last_activity_ms, thread.running_observed_ms, thread.title, thread.agent, thread.status, thread.current_turn_id, thread.had_error, thread.agent_error, thread.retry_status, thread.approval_count, thread.input_count]), state.threadId, state.live, sessionFilter, $("session-search").value, $("session-tag-filter").value, [...sessionPins()], sessionTags(), sessionSeen(), [...sessionUpdated]]);
   if (signature === threadsRenderSignature) return;
   threadsRenderSignature = signature;
   renderMonitor();
@@ -2285,7 +2437,7 @@ function renderThreads() {
   const searched = state.threads.filter((thread) =>
     `${thread.title || ""} ${normalizeAgent(thread.agent).name} ${thread.thread_id} ${tags[thread.thread_id] || ""}`.toLocaleLowerCase().includes(query)
     && (!tagSelect.value || tags[thread.thread_id] === tagSelect.value));
-  const counts = { All: searched.length, "Needs attention": 0, Running: 0, Pinned: 0 };
+  const counts = { Current: searched.filter(currentSession).length, All: searched.length, "Needs attention": 0, Running: 0, Pinned: 0 };
   for (const thread of searched) {
     const activity = sessionActivity(thread);
     if (activity.attention) counts["Needs attention"]++;
@@ -2310,6 +2462,8 @@ function renderThreads() {
       if (!`${target.label} ${thread.title || ""} ${agent.name} ${thread.thread_id}`.toLocaleLowerCase().includes(query)) continue;
       if (target.stale && ["Needs attention", "Running"].includes(sessionFilter)) continue;
       counts.All++;
+      if (!target.stale && currentSession(thread)) counts.Current++;
+      if (sessionFilter === "Current" && (target.stale || (!query && !currentSession(thread)))) continue;
       if (!target.stale && activity.attention) counts["Needs attention"]++;
       if (!target.stale && activity.running) counts.Running++;
       if (pinned) counts.Pinned++;
@@ -2338,6 +2492,7 @@ function renderThreads() {
   }
   const visible = searched.filter((thread) => {
     const activity = sessionActivity(thread);
+    if (sessionFilter === "Current") return !!query || currentSession(thread) || attachmentDrafts.has(thread.thread_id) || thread.thread_id === state.threadId;
     return sessionFilter === "All" || sessionFilter === "Needs attention" && activity.attention ||
       sessionFilter === "Running" && activity.running || sessionFilter === "Pinned" && pins.has(thread.thread_id);
   }).sort((a, b) => Number(pins.has(b.thread_id)) - Number(pins.has(a.thread_id)) || (Number(seen[b.thread_id]) || 0) - (Number(seen[a.thread_id]) || 0) || (a.title || "").localeCompare(b.title || ""));
@@ -2350,22 +2505,23 @@ function renderThreads() {
     const pinned = pins.has(id);
     const seenAt = Number(seen[id]) || 0;
     const group = activity.attention ? 0 : activity.running ? 1 : pinned ? 2 : seenAt ? 3 : 4;
+    const files = attachmentDrafts.get(id);
     const agent = normalizeAgent(thread.agent);
     groups[group].sessions.push({
       id, title: thread.title || "Untitled Agent thread", agent: agent.name, agentImage: agentImage(agent),
       status: `${state.live ? "" : "Last known: "}${activity.label}${activityTime(thread)}`,
       running: !!(activity.running && state.live), attention: !!activity.attention,
       active: id === state.threadId, pinned, updated: sessionUpdated.has(sessionKey(thread)),
-      tag: tags[id] || "", seenAt,
+      tag: [files ? "Attachment draft" : "", tags[id]].filter(Boolean).join(" · "), seenAt,
     });
   }
-  const filtered = !!tagSelect.value || sessionFilter !== "All";
+  const filtered = !!tagSelect.value || ["Needs attention", "Pinned"].includes(sessionFilter);
   const filterLabel = $("history-filter-label");
   filterLabel.closest("summary").classList.toggle("has-filter", filtered);
   filterLabel.textContent = filtered ? "(filters active)" : "";
   window.ZedLinkSessions.render({
     groups: [...groups.filter(group => group.sessions.length), ...workspaces],
-    emptyMessage: state.threads.length ? "No sessions match this search or filter." : state.live ? "No exposed sessions. Choose /remote-control in desktop Zed or choose New chat." : "Sessions unavailable. Reconnect to refresh the list.",
+    emptyMessage: sessionFilter === "Current" && !query && !tagSelect.value && counts.All ? "No current sessions. Choose Shared to browse exposed chats." : state.threads.length ? "No sessions match this search or filter." : state.live ? "No exposed sessions. Choose /remote-control in desktop Zed or choose New chat." : "Sessions unavailable. Reconnect to refresh the list.",
     canClear: !!(query || tagSelect.value || sessionFilter !== "All"),
     onSelect: id => {
       const destination = destinations.get(id);
@@ -2388,6 +2544,10 @@ function renderThreads() {
   renderAttentionInbox();
   renderEmptyWorkspace();
 }
+$("chat-filters").addEventListener("click", event => {
+  const button = event.target.closest("button[data-filter]");
+  if (button) setSessionFilter(button.dataset.filter);
+});
 $("session-filters").addEventListener("click", (event) => {
   const button = event.target.closest("button[data-filter]"); if (!button) return;
   setSessionFilter(button.dataset.filter);
@@ -2426,7 +2586,17 @@ $("clear-session-tag").addEventListener("click", () => {
   $("session-tag-input").value = "";
   $("session-tag-form").requestSubmit();
 });
-async function selectThread(threadId) {
+function markOpenedAlert(destination) {
+  if (!destination?.eventID || destination.target_id !== state.targetId ||
+      destination.instance_id !== state.instanceId || destination.epoch !== state.epoch ||
+      destination.thread_id !== state.threadId || destination.thread_id !== state.renderedThreadId) return;
+  void saveActivity({read: [destination.eventID]});
+}
+
+async function selectThread(threadId, destination = null) {
+  if (state.threadId && (state.uploads.length || state.contextPaths.length)) {
+    attachmentDrafts.set(state.threadId, {scope: searchIdentity(), uploads: state.uploads, paths: state.contextPaths});
+  }
   saveWorkspaceView();
   closeComposerTools();
   stopDictation();
@@ -2468,8 +2638,11 @@ async function selectThread(threadId) {
   state.previewPath = null;
   state.previewContent = "";
   state.diffContent = "";
-  state.contextPaths = [];
-  state.uploads = [];
+  const files = attachmentDrafts.get(threadId);
+  attachmentDrafts.delete(threadId);
+  const restore = files && files.scope === searchIdentity() && !state.readOnly;
+  state.contextPaths = restore ? files.paths : [];
+  state.uploads = restore ? files.uploads : [];
   renderAttachmentStrip();
   closeContextPanel();
   updateComposerAction();
@@ -2515,6 +2688,7 @@ async function selectThread(threadId) {
     if (scope !== searchIdentity()) return;
     await refreshSnapshot();
     if (scope !== searchIdentity()) return;
+    markOpenedAlert(destination);
     await loadCommands();
     await loadThreadSettings();
     if (scope !== searchIdentity()) return;
@@ -2554,8 +2728,20 @@ function baseInstanceParams() {
   return { instance_id: state.instanceId, epoch: state.epoch };
 }
 
+// Keep files only in this tab, bounded and scoped to an exposed session.
+const attachmentDrafts = new Map();
+function clearCurrentFiles() {
+  state.contextPaths = [];
+  state.uploads = [];
+  renderAttachmentStrip();
+}
+function clearAttachmentDrafts() {
+  attachmentDrafts.clear();
+  clearCurrentFiles();
+}
 function renderAttachmentStrip() {
   const strip = $("attachment-strip");
+  for (const img of strip.querySelectorAll("img")) URL.revokeObjectURL(img.src);
   strip.replaceChildren();
   const attachments = [
     ...state.contextPaths.map((path) => ({ type: "context", label: path, key: path })),
@@ -2576,6 +2762,14 @@ function renderAttachmentStrip() {
       else state.uploads.splice(attachment.key, 1);
       renderAttachmentStrip();
     });
+    const photo = attachment.type === "upload" && state.uploads[attachment.key];
+    if (photo && photo.mime_type.startsWith("image/")) {
+      const image = document.createElement("img");
+      image.alt = "";
+      const bytes = Uint8Array.from(atob(photo.data), c => c.charCodeAt(0));
+      image.src = URL.createObjectURL(new Blob([bytes], {type: photo.mime_type}));
+      chip.append(image);
+    }
     chip.append(label, remove);
     strip.append(chip);
   }
@@ -2836,6 +3030,7 @@ async function previewProjectFile(path, focusLine = null) {
   }
   const scope = workspaceScope();
   $("file-preview-name").textContent = path;
+  $("edit-file").hidden = true;
   $("file-preview-content").textContent = "Loading file…";
   $("file-preview-note").textContent = "";
   $("attach-preview").disabled = true;
@@ -2849,6 +3044,14 @@ async function previewProjectFile(path, focusLine = null) {
     $("expand-file").disabled = false;
     state.previewPath = path;
     state.previewContent = result.content;
+    if (state.live && !state.readOnly && state.capabilities.includes("project.save") && result.revision && !result.truncated) {
+      $("edit-file").hidden = false;
+      $("edit-file").onclick = () => {
+        if (request !== state.previewRequest || scope !== workspaceScope()) return;
+        workspaceEditor("project.save", {path, revision:result.revision}, path, "Changes save to the desktop project. Conflicting edits are rejected.",
+                        result.content, "Save to Zed", "content");
+      };
+    }
     state.previewFocusLine = focusLine;
     const language = languageFromPath(path);
     $("file-preview-name").textContent = path;
@@ -2857,7 +3060,7 @@ async function previewProjectFile(path, focusLine = null) {
     const lineCount = result.content.split("\n").length;
     $("file-preview-note").textContent = result.truncated
       ? `${language.toUpperCase()} · ${lineCount} lines · Preview truncated at 256 KiB. Truncated files cannot be attached.`
-      : `${language.toUpperCase()} · ${lineCount} lines · Read-only preview from the exposed Zed project.`;
+      : `${language.toUpperCase()} · ${lineCount} lines · Preview from the exposed Zed project.`;
     $("attach-preview").disabled = result.truncated === true || state.contextPaths.includes(path);
     $("file-preview").classList.remove("hidden");
   } catch (error) {
@@ -2972,7 +3175,103 @@ async function loadChanges() {
   renderChanges();
 }
 
+function workspaceEditor(method, params, title, detail, initial, buttonLabel, mode) {
+  const scope = workspaceScope();
+  const dialog = $("workspace-editor"), input = $("workspace-input"), submit = $("workspace-submit");
+  $("workspace-operation-title").textContent = title;
+  $("workspace-operation-detail").textContent = detail;
+  $("workspace-operation-issue").textContent = "";
+  input.hidden = !mode;
+  input.value = initial;
+  input.readOnly = false;
+  input.rows = mode === "content" ? 18 : 3;
+  input.setAttribute("aria-label", mode === "content" ? "File content" : title);
+  dialog.classList.toggle("editing", mode === "content");
+  submit.disabled = false;
+  submit.textContent = buttonLabel;
+  $("workspace-cancel").disabled = false;
+  const cancel = () => {
+    if (!submit.disabled && (input.value === initial || confirm("Discard unsaved edits?"))) dialog.close();
+  };
+  dialog.oncancel = event => { event.preventDefault(); cancel(); };
+  $("workspace-cancel").onclick = cancel;
+  dialog.onclose = () => { input.value = ""; submit.onclick = null; };
+  submit.onclick = async () => {
+    if (scope !== workspaceScope() || !state.token || state.readOnly || !state.live) {
+      $("workspace-operation-issue").textContent = "Workspace changed. Close and review the current session.";
+      return;
+    }
+    const data = {...baseThreadParams(), ...params};
+    if (mode) data[mode] = input.value;
+    if (mode === "content" && new TextEncoder().encode(input.value).length > 262144) {
+      $("workspace-operation-issue").textContent = "File exceeds 256 KiB.";
+      return;
+    }
+    if (mode === "value" && !input.value.trim()) {
+      $("workspace-operation-issue").textContent = "Enter a value first.";
+      return;
+    }
+    submit.disabled = true;
+    $("workspace-cancel").disabled = true;
+    input.readOnly = true;
+    submit.textContent = "Waiting for Zed…";
+    const request = crypto.randomUUID();
+    try {
+      for (let i=0; i<45; i++) {
+        if (scope !== workspaceScope() || !state.token) throw new Error("Connection changed.");
+        const result = await rpc(method, data, request);
+        if (scope !== workspaceScope()) throw new Error("Workspace changed.");
+        if (result.outcome === "succeeded") {
+          dialog.close();
+          if (mode === "content") await previewProjectFile(params.path);
+          else await loadChanges();
+          return;
+        }
+        if (result.outcome !== "running") break;
+        await new Promise(resolve=>setTimeout(resolve,450));
+      }
+      throw new Error("No final acknowledgement.");
+    } catch (error) {
+      $("workspace-operation-issue").textContent = error.message + " Check the file or repository before trying again.";
+      submit.textContent = "Review in Zed";
+      $("workspace-cancel").disabled = false;
+      $("workspace-cancel").onclick = () => dialog.close();
+    }
+  };
+  dialog.showModal();
+  (mode ? input : $("workspace-cancel")).focus();
+}
+
+function renderGitActions(repository) {
+  const controls = $("git-actions");
+  controls.replaceChildren();
+  controls.hidden = true;
+  if (!repository || state.readOnly || !state.live) return;
+  for (const [action, label, message, prompt] of [
+    ["commit","Commit staged","Commit staged changes and run repository hooks.","Commit message"],
+    ["branch","Create branch","Create a branch from HEAD and switch to it.","New branch name"],
+    ["switch","Switch branch","Switch the active branch in desktop Zed.","Existing branch name"],
+    ["stash","Stash tracked","Stash changes to tracked files, including staged modifications."],
+    ["apply","Apply stash","Apply the newest stash without deleting it. Conflicts are possible."],
+    ["pull","Pull","Fetch and merge this branch from origin. Conflicts are possible."],
+    ["push","Push","Publish this branch and its commits to origin."]
+  ]) {
+    const sync = action === "push" || action === "pull";
+    const method = sync ? "changes.sync" : "changes.git";
+    if (!state.capabilities.includes(method)) continue;
+    controls.hidden = false;
+    const button = document.createElement("button");
+    button.textContent = label;
+    button.className = "quiet";
+    button.onclick = () => workspaceEditor(method, {
+      action, revision:repository.revision, branch:repository.branch || "", value:sync ? "origin" : ""
+    }, prompt || label, [state.projectLabel, repository.branch || "Detached HEAD", message].filter(Boolean).join(" · "),
+       "", label, prompt ? "value" : "");
+    controls.append(button);
+  }
+}
 function renderChanges() {
+  renderGitActions(state.changes?.repository);
   const summary = $("changes-summary");
   const list = $("changes-list");
   list.replaceChildren();
@@ -3625,8 +3924,10 @@ function switchContextTab(tab) {
   saveWorkspaceView();
 }
 
-function openContextPanel(tab = null) {
+let workspaceTrigger = "show-actions";
+function openContextPanel(tab = null, trigger = "show-actions") {
   if (!state.threadId || !state.threads.some(thread => thread.thread_id === state.threadId)) return;
+  workspaceTrigger = trigger;
   const remembered = savedWorkspaceView().tab;
   tab = tab || (workspaceTabs.includes(remembered) ? remembered : "files");
   renderWorkspaceIdentity();
@@ -3634,6 +3935,7 @@ function openContextPanel(tab = null) {
   $("context-panel").classList.remove("hidden");
   syncWorkspaceInteractivity();
   if (matchMedia("(min-width: 1300px)").matches) setWorkspaceWidth(workspaceWidth ?? Math.min(480, Math.max(360, workspace.getBoundingClientRect().width * .28)));
+  $("chat-tools").setAttribute("aria-expanded", "true");
   $("show-context").setAttribute("aria-expanded", "true");
   $("show-context").setAttribute("aria-label", "Close workspace");
   $("show-context").title = "Close workspace";
@@ -3647,6 +3949,7 @@ function closeContextPanel() {
   document.body.classList.remove("context-open");
   $("context-panel").classList.add("hidden");
   syncWorkspaceInteractivity();
+  $("chat-tools").setAttribute("aria-expanded", "false");
   $("show-context").setAttribute("aria-expanded", "false");
   $("show-context").setAttribute("aria-label", "Open workspace");
   $("show-context").title = "Open workspace";
@@ -3658,7 +3961,7 @@ function readingPreferences() {
   if (!saved || typeof saved !== "object") saved = {};
   const choice = (key, values, fallback) => values.includes(saved[key]) ? saved[key] : fallback;
   return {
-    theme: choice("theme", ["oled", "graphite", "slate", "paper"], "oled"),
+    theme: choice("theme", ["midnight", "oled", "graphite", "slate", "paper"], "oled"),
     width: choice("width", ["comfortable", "wide", "focused"], "comfortable"),
     size: choice("size", ["default", "large"], "default"),
     density: choice("density", ["comfortable", "compact"], "comfortable"),
@@ -3668,6 +3971,10 @@ function readingPreferences() {
 }
 function applyReadingPreferences(preferences) {
   document.body.dataset.readingTheme = preferences.theme;
+  document.documentElement.style.colorScheme = preferences.theme === "paper" ? "light" : "dark";
+  const themeLabel = preferences.theme === "paper" ? "Switch to OLED black" : "Switch to light theme";
+  $("pair-theme").textContent = preferences.theme === "paper" ? "OLED black" : "Light theme";
+  $("pair-theme").title = themeLabel;
   document.querySelector('meta[name="theme-color"]').content = getComputedStyle(document.body).getPropertyValue("--page").trim();
   $("reading-theme").value = preferences.theme;
   document.body.dataset.readingWidth = preferences.width;
@@ -3684,6 +3991,13 @@ function applyReadingPreferences(preferences) {
   $("reading-density").value = preferences.density;
   $("reading-code-wrap").checked = preferences.codeWrap;
 }
+function toggleGatewayTheme() {
+  const picker = $("reading-theme");
+  picker.value = picker.value === "paper" ? "oled" : "paper";
+  picker.dispatchEvent(new Event("change"));
+  redrawMachines();
+}
+$("pair-theme").addEventListener("click", toggleGatewayTheme);
 applyReadingPreferences(readingPreferences());
 for (const id of ["reading-theme", "reading-width", "reading-size", "reading-density", "reading-code-wrap", "send-shortcut"]) {
   $(id).addEventListener("change", () => {
@@ -3715,7 +4029,11 @@ function readUpload(file) {
 }
 
 async function addUploads(files) {
-  for (const file of Array.from(files)) {
+  const scope = searchIdentity();
+  if (!state.live || !state.token || state.readOnly || !state.threadId || !state.capabilities.includes("thread.attachments")) return;
+  const selected = Array.from(files);
+  $("upload-file").value = "";
+  for (const file of selected) {
     if (state.contextPaths.length + state.uploads.length >= 8) {
       notice("A prompt can include at most eight attachments.");
       break;
@@ -3733,10 +4051,25 @@ async function addUploads(files) {
       notice("The selected Zed model does not support images. Switch to a vision-capable model in desktop Zed, or attach text instead.");
       continue;
     }
-    state.uploads.push(await readUpload(file));
+    if (!file.type.startsWith("image/") && file.size > 256 * 1024) {
+      notice("Text attachments must be 256 KiB or smaller.");
+      continue;
+    }
+    const upload = await readUpload(file);
+    if (!state.live || scope !== searchIdentity() || state.readOnly || !state.token) return;
+    const size = list => list.reduce((sum, item) => sum + item.data.length, 0);
+    if (state.contextPaths.length + state.uploads.length >= 8 || size(state.uploads) + upload.data.length > 1900000) {
+      notice("These files exceed the gateway message limit. Send them in separate messages.");
+      break;
+    }
+    const inactive = [...attachmentDrafts.values()].reduce((sum, files) => sum + size(files.uploads), 0);
+    if (inactive + size(state.uploads) + upload.data.length > 16 * 1024 * 1024 || attachmentDrafts.size >= 16) {
+      notice("Remove files from another draft to free up browser memory.");
+      break;
+    }
+    state.uploads.push(upload);
+    renderAttachmentStrip();
   }
-  renderAttachmentStrip();
-  $("upload-file").value = "";
 }
 
 function renderApprovals(approvals) {
@@ -3748,6 +4081,8 @@ function renderApprovals(approvals) {
   const panel = $("approvals");
   panel.replaceChildren();
   panel.classList.toggle("hidden", state.approvals.length === 0 || !state.capabilities.includes("approval.respond"));
+  $("jump-approval").classList.toggle("hidden", panel.classList.contains("hidden"));
+  $("jump-approval").textContent = "Approvals " + next.length;
   for (const approval of state.approvals) {
     const card = document.createElement("article");
     card.className = "approval-card";
@@ -4553,7 +4888,7 @@ function entryPresentation(markdown, index) {
 }
 
 function appendInline(target, value) {
-  const pattern = /(!?\[[^\]\n]+\]\([^\s)]+\)|`[^`\n]+`|\*\*[^*\n]+\*\*|~~[^~\n]+~~)/g;
+  const pattern = /((?<![\w./@:-])(?:https?:\/\/)?(?:localhost|127\.0\.0\.1|\[::1\]):\d{1,5}(?![\w:-])(?:[/?#][^\s)<>\x60]*)?|!?\[[^\]\n]+\]\([^\s)]+\)|`[^`\n]+`|\*\*[^*\n]+\*\*|~~[^~\n]+~~)/g;
   let cursor = 0;
   for (const match of value.matchAll(pattern)) {
     if (match.index > cursor) target.append(document.createTextNode(value.slice(cursor, match.index)));
@@ -4567,13 +4902,21 @@ function appendInline(target, value) {
       target.append(formatted);
     } else {
       const parsed = match[0].match(/^(!?)\[([^\]]+)\]\(([^)]+)\)$/);
-      const url = parsed?.[3];
+      const raw = parsed?.[3] || match[0].replace(/[.,;!]+$/, "");
+      const url = /^(?:localhost|127\.0\.0\.1|\[::1\]):\d/.test(raw) ? "http://" + raw : raw;
       let safe = null;
       try {
         const candidate = new URL(url, location.href);
         if (["https:", "http:"].includes(candidate.protocol)) safe = candidate.href;
       } catch { /* Render invalid or local links as plain text. */ }
-      if (safe) {
+      if (safe && /^(?:localhost|127\.0\.0\.1|\[::1\])$/.test(new URL(safe).hostname) && new URL(safe).port) {
+        const preview = document.createElement("button");
+        preview.type = "button";
+        preview.className = "desktop-link";
+        preview.textContent = (parsed?.[2] || url) + " · Preview";
+        preview.onclick = () => openDesktopPage(safe);
+        target.append(preview);
+      } else if (safe && parsed) {
         const link = document.createElement("a");
         link.href = safe;
         link.target = "_blank";
@@ -4980,6 +5323,13 @@ async function refreshSnapshot() {
   }
 }
 
+const failedTools = new Set();
+let lastIssue;
+function updateErrorShortcut() {
+  const count = failedTools.size + Number(!$("agent-health").classList.contains("hidden"));
+  $("jump-error").classList.toggle("hidden", !state.threadId || count === 0);
+  $("jump-error").textContent = count > 1 ? "Errors " + count : "Error";
+}
 const imageEntries = new Map();
 const visibleThumbnails = new Set();
 let thumbnailWorkers = 0;
@@ -4991,13 +5341,20 @@ function mergeImages(page, start, prepend = false) {
       if (index >= start || index < state.renderedEntryStart) imageEntries.delete(index);
     }
   }
-  if (state.capabilities.includes("thread.image") && Array.isArray(page.entries_meta) && page.entries_meta.length === page.entries_markdown.length) {
+  if (!prepend) {
+    for (const index of failedTools) {
+      if (index >= start || index < state.renderedEntryStart) failedTools.delete(index);
+    }
+  }
+  if (Array.isArray(page.entries_meta) && page.entries_meta.length === page.entries_markdown.length) {
     page.entries_meta.forEach((meta, offset) => {
-      if (!Array.isArray(meta?.image_ids)) return;
+      if (meta?.kind === "tool" && meta.status === "failed") failedTools.add(start + offset);
+      if (!state.capabilities.includes("thread.image") || !Array.isArray(meta?.image_ids)) return;
       const ids = [...new Set(meta.image_ids.filter(id => typeof id === "string" && /^\d{1,20}$/.test(id)))];
       if (ids.length) imageEntries.set(start + offset, ids);
     });
   }
+  updateErrorShortcut();
   if (activeImage?.image_id && !imageEntries.get(activeImage.entry_index)?.includes(activeImage.image_id)) {
     $("image-viewer").close();
   }
@@ -5077,6 +5434,10 @@ function discardTiles(root) {
 }
 
 function resetImages() {
+  if ($("desktop-page").open) $("desktop-page").close();
+  lastIssue = null;
+  failedTools.clear();
+  updateErrorShortcut();
   imageEntries.clear();
   delete $("gallery-grid").dataset.key;
   clearViewer();
@@ -5639,6 +6000,36 @@ async function rewindImage() {
   }
 }
 
+function confirmedSend(result, pending) {
+  if (!result.known || result.thread_id !== pending.threadId ||
+      typeof result.native_request_id !== "string" || !result.native_request_id.endsWith(`:${pending.id}`)) return false;
+  return result.submission_accepted === true ||
+    ["removed", "local_completed", "desktop_review_required"].includes(result.outcome) ||
+    (result.outcome === "queued" && Number.isInteger(result.queue_entry_id) && result.queue_entry_id >= 0);
+}
+function removeSentDraft(pending) {
+  // On reload only the receipt survived. Never erase a draft on a text guess.
+  if (typeof pending.text !== "string") return;
+  const active = state.threadId === pending.threadId;
+  const key = promptDraftKey(pending.threadId);
+  if (active && $("prompt").value.trim() === pending.text) {
+    $("prompt").value = "";
+    $("prompt").style.height = "auto";
+    safeStore.remove(key);
+  } else if (!active && safeStore.read(key)?.trim() === pending.text) safeStore.remove(key);
+  const files = active ? {paths: state.contextPaths, uploads: state.uploads} : attachmentDrafts.get(pending.threadId);
+  if (!files) return;
+  files.paths = files.paths.filter(path => !pending.contextPaths.includes(path));
+  files.uploads = files.uploads.filter(upload => !pending.uploads.includes(upload));
+  if (active) {
+    state.contextPaths = files.paths;
+    state.uploads = files.uploads;
+    renderAttachmentStrip();
+  } else if (!files.paths.length && !files.uploads.length) {
+    attachmentDrafts.delete(pending.threadId);
+    renderThreads();
+  }
+}
 async function reconcilePending() {
   if (!state.pending || !state.token) return;
   const pending = state.pending;
@@ -5650,7 +6041,8 @@ async function reconcilePending() {
     instance_id: pending.instanceId, epoch: pending.epoch, original_request_id: pending.id,
   });
   if (state.pending !== pending) return;
-  if (result.known) {
+  if (confirmedSend(result, pending)) {
+    removeSentDraft(pending);
     settledDelivery("Zed recorded the original request. The conversation will show its progress.");
     if (state.threadId === pending.threadId) await refreshSnapshot();
   } else {
@@ -5722,7 +6114,21 @@ async function sendPrompt(event) {
   event.preventDefault();
   if (state.settingsBusy === "saving" || state.readOnly || !state.threadId || !state.token || state.pending) return;
   const text = $("prompt").value.trim();
-  if (!text) return;
+  if (!updatePromptLimit()) return;
+  if (!text) {
+    if (state.contextPaths.length || !state.uploads.length || !state.uploads.every(file => file.mime_type.startsWith("image/"))) {
+      if (state.uploads.length || state.contextPaths.length) notice("Add a message to send these files.");
+      return;
+    }
+    if (!state.capabilities.includes("thread.attachments.image_only")) {
+      notice("Add a caption or update desktop Zed to send photos on their own.");
+      return;
+    }
+  }
+  if (state.uploads.some(file => file.mime_type.startsWith("image/")) && state.threadSettings?.supports_images === false) {
+    notice("Choose a model that accepts images before sending this photo.");
+    return;
+  }
   let localConfirmed = false;
   if (text.startsWith("/")) {
     const name = text.slice(1).split(/\s/, 1)[0];
@@ -5757,7 +6163,7 @@ async function sendPrompt(event) {
 }
 async function sendPending() {
   const pending = state.pending;
-  if (state.readOnly || !pending?.text || pending.threadId !== state.threadId || pending.instanceId !== state.instanceId || pending.epoch !== state.epoch) return;
+  if (state.readOnly || typeof pending?.text !== "string" || pending.threadId !== state.threadId || pending.instanceId !== state.instanceId || pending.epoch !== state.epoch) return;
   try {
     const result = await rpc("thread.send", {
       instance_id: pending.instanceId, epoch: pending.epoch,
@@ -5767,16 +6173,15 @@ async function sendPending() {
       ...(pending.uploads?.length ? { uploads: pending.uploads } : {}),
     }, pending.id);
     if (state.pending !== pending) return;
-    if (state.threadId === pending.threadId) {
-      if ($("prompt").value.trim() === pending.text) {
-        $("prompt").value = "";
-        safeStore.remove(promptDraftKey());
-        $("prompt").style.height = "auto";
+    if (!["queued", "removed", "local_completed", "desktop_review_required"].includes(result.outcome)) {
+      delivery("Checking whether desktop Zed accepted this message…");
+      try { await reconcilePending(); }
+      catch {
+        if (state.pending === pending) delivery("Delivery unconfirmed. Check the conversation before continuing.", true);
       }
-      state.contextPaths = state.contextPaths.filter(path => !pending.contextPaths.includes(path));
-      state.uploads = state.uploads.filter(upload => !pending.uploads.includes(upload));
-      renderAttachmentStrip();
+      return;
     }
+    removeSentDraft(pending);
     if (result.outcome === "local_completed" || result.outcome === "desktop_review_required") {
       settledDelivery(result.outcome === "desktop_review_required" ? "Complete the feedback form in desktop Zed." : "Desktop action completed.");
       if (pending.text === "/remote-control") { closeEventStream(); await loadThreads(); showMobileView("sessions"); return; }
@@ -5860,6 +6265,10 @@ $("refresh").addEventListener("click", () => {
 $("target-select").addEventListener("change", () => {
   const targetId = $("target-select").value;
   if (!targetId || targetId === state.targetId) return;
+  if (!canSwitchWorkspace()) {
+    $("target-select").value = state.targetId;
+    return;
+  }
   resetTargetSession();
   history.replaceState(null, "", location.pathname);
   state.targetId = targetId;
@@ -5893,6 +6302,7 @@ $("thread-list").addEventListener("keydown", (event) => {
   else rows[Math.min(index + (event.key === "ArrowUp" ? -1 : 1), rows.length - 1)].focus();
 });
 document.addEventListener("keydown", (event) => {
+  if (!$("workspace-home").hidden) return;
   if (event.key.toLowerCase() !== "k" || !(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey ||
       document.body.classList.contains("pairing") || document.querySelector("dialog[open]") ||
       !$("code-review").classList.contains("hidden")) return;
@@ -6040,7 +6450,7 @@ function resizePrompt() {
 }
 window.addEventListener("resize", resizePrompt);
 $("prompt").addEventListener("input", () => {
-  updatePromptStarters();
+  updateComposerAction();
   if (state.threadId) safeStore.write(promptDraftKey(), $("prompt").value);
   resizePrompt();
   closeComposerTools();
@@ -6201,6 +6611,26 @@ window.visualViewport?.addEventListener("resize", positionComposerActions);
 $("action-commands").addEventListener("click", () => {
   $("action-search").value = "/"; filterComposerActions(); $("action-search").focus(); positionComposerActions();
 });
+$("jump-changes").onclick = () => openContextPanel("changes");
+let lastApproval;
+$("jump-approval").onclick = () => {
+  const rows = [...$("approvals").querySelectorAll("article")];
+  lastApproval = rows[(rows.indexOf(lastApproval)+1) % rows.length];
+  if (lastApproval) focusIssue(lastApproval);
+};
+$("jump-error").onclick = () => {
+  const rows = [...failedTools].sort((a,b) => b-a);
+  if (!$("agent-health").classList.contains("hidden")) rows.unshift("agent");
+  if (!rows.length) return;
+  lastIssue = rows[(rows.indexOf(lastIssue)+1) % rows.length];
+  if (lastIssue === "agent") focusIssue($("agent-health"));
+  else jumpToSearchEntry(state.threadId,lastIssue);
+};
+function focusIssue(node) {
+  node.tabIndex = -1;
+  node.focus({ preventScroll:true });
+  node.scrollIntoView({ block:"center" });
+}
 $("action-changes").addEventListener("click", () => { closeComposerTools(); openContextPanel("changes"); });
 $("action-terminal").addEventListener("click", () => { closeComposerTools(); openContextPanel("terminal"); });
 $("action-settings").addEventListener("click", () => { closeComposerTools(); $("agent-picker-settings").click(); });
@@ -6216,6 +6646,13 @@ $("action-upload").addEventListener("click", () => {
     return;
   }
   $("upload-file").click();
+});
+$("prompt").addEventListener("paste", event => {
+  if (!state.capabilities.includes("thread.attachments") || state.readOnly || !state.live) return;
+  const photos = Array.from(event.clipboardData?.files || []).filter(file => file.type.startsWith("image/"));
+  if (!photos.length) return;
+  event.preventDefault();
+  addUploads(photos).catch(error => notice(error.message));
 });
 $("upload-file").addEventListener("change", (event) => addUploads(event.target.files).catch((error) => notice(error.message)));
 $("show-context").addEventListener("click", () => {
@@ -6354,7 +6791,11 @@ $("back-sessions").addEventListener("click", () => {
   (current || $("session-search")).focus({ preventScroll: true });
   current?.scrollIntoView({ block: "nearest" });
 });
-$("close-context").addEventListener("click", () => { closeContextPanel(); $("show-actions").focus({ preventScroll: true }); });
+$("close-context").addEventListener("click", () => {
+  closeContextPanel();
+  const trigger = $(workspaceTrigger);
+  (trigger.offsetWidth && !trigger.disabled ? trigger : $("show-actions")).focus({ preventScroll: true });
+});
 document.querySelector(".context-tabs").addEventListener("keydown", event => {
   const index = workspaceTabs.findIndex(tab => event.target.id === `context-${tab}-tab`);
   if (index < 0 || !["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
@@ -6518,12 +6959,14 @@ $("prompt").addEventListener("keydown", (event) => {
   }
 });
 async function signOut() {
+  choseSessionFilter = false;
+  clearAttachmentDrafts();
   try { await disableNotifications(false); } catch { /* Revoking the paired device remains authoritative. */ }
   closeEventStream();
   safeStore.remove(tokenKey());
   safeStore.remove(pendingKey());
   safeStore.remove(selectedThreadKey());
-  state.token = null;
+  state.token = null; disconnectMachines(); $("workspace-editor").close();
   resetActivity();
   $("monitor").close();
   state.pending = null;
@@ -6555,6 +6998,7 @@ async function signOut() {
   closeContextPanel();
   requireManualGatewayVerification();
   document.body.classList.remove("thread-open", "mobile-sessions", "mobile-connections", "mobile-settings", "no-session");
+  hideWorkspaceHome();
   document.body.classList.add("pairing");
   $("show-sessions").inert = true;
   closeAgentPicker();
@@ -6605,6 +7049,23 @@ settingsNavigation.addEventListener("keydown", event => {
 });
 let settingsReturnToChat = false;
 let settingsTrigger = "composer-settings";
+$("chat-find").onclick = () => {
+  $("chat-find").focus({ preventScroll: true });
+  openMessageSearch();
+};
+$("chat-terminal").onclick = () => openContextPanel("terminal", "chat-terminal");
+$("chat-tools").onclick = () => {
+  if ($("context-panel").classList.contains("hidden")) openContextPanel("files", "chat-tools");
+  else closeContextPanel();
+};
+$("chat-link").onclick = () => {
+  closeComposerTools();
+  showMobileView("settings");
+  settingsReturnToChat = true;
+  settingsTrigger = "chat-link";
+  $("settings-back").textContent = "Back to chat";
+  selectSettingsCategory("connection",true);
+};
 $("quick-settings").addEventListener("click", () => {
   closeComposerTools();
   showMobileView("settings");
@@ -6625,6 +7086,11 @@ $("open-settings").addEventListener("click", () => {
   $("settings-tab-session").focus({ preventScroll: true });
 });
 $("settings-back").addEventListener("click", () => {
+  if (settingsTrigger === "home-open") {
+    showMobileView("sessions");
+    showWorkspaceHome();
+    return;
+  }
   const returnToChat = settingsReturnToChat && state.threadId;
   const trigger = settingsTrigger;
   showMobileView("sessions");
@@ -6670,7 +7136,12 @@ function resumeLiveUpdates() {
 }
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "hidden") closeEventStream("paused");
-  else resumeLiveUpdates();
+  else {
+    resumeLiveUpdates();
+    if (state.token && state.notificationConfig?.last_test === "scheduled") {
+      refreshNotifications().catch(() => renderNotificationState("unavailable"));
+    }
+  }
 });
 window.addEventListener("pageshow", resumeLiveUpdates);
 window.addEventListener("focus", resumeLiveUpdates);
@@ -6843,6 +7314,233 @@ window.addEventListener("keydown", (event) => {
   if (event.key === "Escape" && !$("code-review").classList.contains("hidden")) closeCodeReview();
 });
 updateSidebarToggle();
+// Each tab authenticates its own gateway. The port carries counts only, never
+// bearer credentials, project names, session IDs or instructions to act.
+const machineTabs = new Map();
+let sharingCounts = null;
+const requestedMonitor = new URLSearchParams(location.search).get("monitor");
+function machineOrigin(input) {
+  try {
+    const url = new URL(input);
+    if (url.protocol !== "https:" || url.username || url.password || url.pathname !== "/" ||
+        url.search || url.hash || url.origin === location.origin) return null;
+    return url.origin;
+  } catch { return null; }
+}
+function redrawMachines() {
+  if (state.token && !$("workspace-home").hidden) renderMonitor();
+}
+function removeMachine(origin) {
+  const entry = machineTabs.get(origin);
+  entry?.port?.postMessage("stop");
+  entry?.port?.close();
+  machineTabs.delete(origin);
+  redrawMachines();
+}
+function stopSharingCounts() {
+  if (!sharingCounts) return;
+  clearInterval(sharingCounts.timer);
+  sharingCounts.port.postMessage("stop");
+  sharingCounts.port.close();
+  sharingCounts = null;
+  $("stop-machine-share").hidden = true;
+}
+function disconnectMachines() {
+  state.host = null;
+  stopSharingCounts();
+  for (const origin of [...machineTabs.keys()]) removeMachine(origin);
+}
+function addMachine(input) {
+  const origin = machineOrigin(input);
+  if (!origin) return "Enter another gateway’s trusted HTTPS origin without a path or pairing code.";
+  if (machineTabs.size >= 12 && !machineTabs.has(origin)) return "Remove a machine first.";
+  const tab = window.open(origin + "/?monitor=" + encodeURIComponent(location.origin), "_blank");
+  if (!tab) return "Allow this gateway to open the second tab.";
+  removeMachine(origin);
+  machineTabs.set(origin, {tab, status:"Confirm in the other tab"});
+  redrawMachines();
+  return "";
+}
+window.addEventListener("message", event => {
+  if (event.data !== "zedlink-counts-offer" || !state.token || event.ports.length !== 1) return;
+  const entry = machineTabs.get(event.origin);
+  if (!entry || event.source !== entry.tab || entry.port) return;
+  const port = entry.port = event.ports[0];
+  port.onmessage = ({data}) => {
+    if (data === "stop") { removeMachine(event.origin); return; }
+    if (data === "offline") entry.status = "Unavailable";
+    else if (Array.isArray(data) && data.length === 3 && data.every(n=>Number.isSafeInteger(n) && n>=0 && n<=100000)) {
+      entry.status = data[0] + " online · " + data[1] + " running · " + data[2] + " need attention";
+    } else return;
+    entry.checked = Date.now();
+    redrawMachines();
+  };
+  port.postMessage("accepted");
+});
+setInterval(() => {
+  for (const [origin, entry] of machineTabs) {
+    if (entry.tab.closed) removeMachine(origin);
+    else if (entry.checked && Date.now()-entry.checked > 30000) {
+      entry.checked = 0;
+      entry.status = "Stale · Open tab to refresh";
+      redrawMachines();
+    }
+  }
+}, 5000);
+window.addEventListener("pagehide", disconnectMachines);
+let offeredMonitor = false;
+function offerMachineCounts() {
+  if (offeredMonitor || !window.opener || !state.token || !requestedMonitor ||
+      machineOrigin(requestedMonitor) !== requestedMonitor || location.protocol !== "https:") return;
+  offeredMonitor = true;
+  const recipient = window.opener;
+  window.opener = null;
+  const dialog = $("machine-share");
+  $("machine-recipient").textContent = requestedMonitor;
+  $("machine-decline").onclick = () => dialog.close("deny");
+  $("machine-allow").onclick = () => dialog.close("allow");
+  dialog.onclose = () => {
+    if (dialog.returnValue !== "allow" || recipient.closed || !state.token) return;
+    const {port1:port, port2} = new MessageChannel();
+    const share = {port, busy:false, token:state.token, timer:null};
+    sharingCounts = share;
+    const publish = async () => {
+      if (sharingCounts !== share) return;
+      if (recipient.closed || share.token !== state.token) { stopSharingCounts(); return; }
+      if (share.busy) return;
+      share.busy = true;
+      try {
+        const registry = await rpc("instance.list", {include_sessions:true});
+        if (sharingCounts !== share || share.token !== state.token) return;
+        const live = registry.targets.filter(t=>t.available && !t.stale);
+        if (live.some(t=>!Array.isArray(t.threads))) throw new Error("Incomplete overview");
+        const sessions = live.flatMap(t=>t.threads.map(sessionActivity));
+        port.postMessage([live.length, sessions.filter(s=>s.running).length, sessions.filter(s=>s.attention).length]);
+      } catch { if (sharingCounts === share) port.postMessage("offline"); }
+      finally { share.busy = false; }
+    };
+    port.onmessage = ({data}) => {
+      if (sharingCounts !== share) return;
+      if (data === "stop") stopSharingCounts();
+      else if (data === "accepted" && !share.timer) {
+        share.timer = setInterval(publish, 10000);
+        void publish();
+      }
+    };
+    $("stop-machine-share").hidden = false;
+    $("stop-machine-share").onclick = stopSharingCounts;
+    recipient.postMessage("zedlink-counts-offer", requestedMonitor, [port2]);
+  };
+  dialog.showModal();
+}
+const landingParameters = new URLSearchParams(location.search);
+let firstLanding = !["thread","event","target"].some(key=>landingParameters.has(key))
+  && landingParameters.get("view") !== "chat";
+try { if (sessionStorage.getItem("zedlink.openChat") === "1") firstLanding = false; } catch {}
+
+function hideWorkspaceHome() {
+  if ($("workspace-home").hidden) return;
+  $("workspace-home").hidden = true;
+  for (const node of document.querySelectorAll("body > .topbar,body > main,body > .mobile-tabs,body > .skip")) node.inert = false;
+  window.ZedLinkHome?.render(null);
+}
+function showWorkspaceHome() {
+  if (!state.token || !window.ZedLinkHome || document.body.classList.contains("pairing")) return;
+  closeContextPanel();
+  closeComposerTools();
+  closeAgentPicker();
+  for (const node of document.querySelectorAll("body > .topbar,body > main,body > .mobile-tabs,body > .skip")) node.inert = true;
+  const home = $("workspace-home");
+  home.hidden = false;
+  renderMonitor();
+  home.scrollTop = 0;
+  home.focus({preventScroll:true});
+  try { sessionStorage.removeItem("zedlink.openChat"); } catch {}
+}
+function enterChats() {
+  hideWorkspaceHome();
+  showMobileView("sessions");
+  try { sessionStorage.setItem("zedlink.openChat","1"); } catch {}
+}
+function openHomeAction(action) {
+  enterChats();
+  if (["settings","connection","alerts"].includes(action)) {
+    showMobileView("settings");
+    settingsTrigger = "home-open";
+    $("settings-back").textContent = "Back home";
+    selectSettingsCategory(action === "alerts" ? "notifications" : action === "settings" ? "session" : "connection", true);
+  } else if (action === "inbox") {
+    $("open-monitor").click();
+    if (!$("activity-open").hidden) toggleActivity(true);
+  } else if (action === "new") {
+    if (document.body.classList.contains("sidebar-collapsed")) $("show-sessions").click();
+    $("new-session").click();
+  } else if (state.threadId) {
+    openSessionFromHistory(state.threadId);
+    if (["files","changes","terminal"].includes(action)) openContextPanel(action);
+  }
+}
+function desktopIdentity(target) {
+  if (!target?.available || target.stale) return "";
+  const system = new Map([["linux", "Linux"], ["windows", "Windows"], ["macos", "macOS"], ["freebsd", "FreeBSD"]]).get(target.desktop_os);
+  const name = typeof target.desktop_name === "string" ? target.desktop_name.slice(0, 64) : "";
+  if (!system && !name) return "";
+  return [name, system, target.remote_workspace ? "Remote project" : ""].filter(Boolean).join(" · ");
+}
+function renderWorkspaceHome(projects) {
+  const rows = [];
+  const ordered = rankedWorkspaces().map(target => {
+    const {current, available, sessions} = projects.find(item=>item.target.target_id===target.target_id);
+    for (const {thread,activity} of sessions) {
+      const agent = normalizeAgent(thread.agent);
+      rows.push({
+        id:thread.thread_id, project:target.target_id, workspace:target.label,
+        title: thread.title || "Untitled Agent thread", agent:agent.name, image:agentImage(agent),
+        label:activity.label, current:currentSession(thread), running:!!activity.running, attention:!!activity.attention,
+        open:()=>{
+          enterChats();
+          if (current) openSessionFromHistory(thread.thread_id);
+          else switchProjectSession({...target,thread_id:thread.thread_id});
+        }
+      });
+    }
+    return {id:target.target_id, name:target.label, online:!!available, favorite:target.favorite, selected:current,
+      choose:()=>{
+        enterChats();
+        $("target-select").value = target.target_id;
+        $("target-select").dispatchEvent(new Event("change"));
+      }};
+  });
+  const score = row => row.attention ? 0 : row.running ? 1 : row.current ? 2 : 3;
+  const selected = ordered.find(item=>item.selected);
+  const host = state.host;
+  const wake = host?.wake;
+  window.ZedLinkHome.render({
+    light:document.body.dataset.readingTheme === "paper", toggleTheme:toggleGatewayTheme,
+    resources:[desktopIdentity(state.targets.find(target => target.target_id === selected?.id)),
+      Number.isFinite(host?.memory_percent) ? host.memory_percent + "% memory used" : "",
+      Number.isFinite(host?.load_1m) ? "1 min load " + host.load_1m : ""].filter(Boolean).join(" · "),
+    wake:wake && !state.readOnly ? {name:wake.name, send:async () => {
+      if (!confirm("Send a Wake-on-LAN packet for " + wake.name + " from this gateway?")) return;
+      try {
+        await rpc("machine.wake", {id:wake.id});
+        alert("Packet sent. Check the other machine to confirm startup.");
+      } catch { alert("Wake unconfirmed. Check the machine before trying again. Requests are limited to one per minute."); }
+    }} : undefined,
+    machines:Array.from(machineTabs, ([origin, item])=>({
+      origin, status:item.status, focus:()=>item.tab.focus(), remove:()=>removeMachine(origin)
+    })), addMachine,
+    projects:ordered, rows:rows.sort((a,b)=>score(a)-score(b)), name:selected?.name || state.projectLabel || "Projects",
+    ready:!!selected?.online, readOnly:state.readOnly, canCreate:!$("new-session").disabled,
+    canUseTools:!!selected?.online && !!state.threadId, terminal:state.capabilities.includes("terminal.list"),
+    files:state.capabilities.includes("project.files"), changes:state.capabilities.includes("changes.snapshot"),
+    webPush:!!state.notificationConfig?.enabled && !["failed","expired"].includes(state.notificationConfig.last_test), demo:document.title.includes("Mock Preview"), action:openHomeAction
+  });
+}
+$("home-open").onclick = showWorkspaceHome;
+$("workspace-home").onkeydown = event => {
+  if (event.key === "Escape" && !event.target.matches("input")) openHomeAction("chat");
+};
 loadGateway();
 
 $("file-preview-back").addEventListener("click", () => {
@@ -6853,7 +7551,7 @@ $("file-preview-back").addEventListener("click", () => {
 });
 
 function terminalRecoveryKey() { return `zedlink.terminal.${state.gatewayId}.${state.targetId}.${state.instanceId}.${state.epoch}.${state.threadId}`; }
-function promptDraftKey() { return `zedlink.draft.${state.gatewayId}.${state.targetId}.${state.threadId}`; }
+function promptDraftKey(id = state.threadId) { return `zedlink.draft.${state.gatewayId}.${state.targetId}.${id}`; }
 let terminalWrap = safeStore.read("zedlink.terminalWrap") === null ? matchMedia("(max-width: 760px)").matches : safeStore.read("zedlink.terminalWrap") === "true";
 function renderTerminalWrap() {
   $("terminal-output").classList.toggle("wrap-output", terminalWrap);
@@ -7061,3 +7759,82 @@ $("action-agent-history").addEventListener("click", () => {
   if (!state.subagents.length) { const empty = document.createElement("p"); empty.textContent = "No parallel agents in this conversation yet."; dialog.append(empty); }
   dialog.showModal();
 });
+
+// Each page frame is single-use. A lost reply never triggers another form submission.
+function openDesktopPage(url) {
+  const dialog = $("desktop-page"), image = $("page-image"), actions = $("page-actions");
+  const scope = searchIdentity();
+  let objectURL;
+  const current = () => dialog.open && scope === searchIdentity() && dialog.onclose === clear;
+  function clear() {
+    actions.replaceChildren();
+    image.hidden = true;
+    image.removeAttribute("src");
+    if (objectURL) URL.revokeObjectURL(objectURL);
+    $("page-status").textContent = "";
+    $("page-refresh").onclick = dialog.onclose = null;
+    delete dialog.dataset.scope;
+  }
+  dialog.dataset.scope = scope;
+  dialog.onclose = clear;
+  $("page-close").onclick = () => dialog.close();
+  $("page-refresh").onclick = () => load();
+  dialog.showModal();
+  async function load(command = {}) {
+    if (!current() || $("page-refresh").disabled) return;
+    $("page-refresh").disabled = true;
+    actions.replaceChildren();
+    $("page-status").textContent = "Checking desktop…";
+    try {
+      const result = await rpc("page.preview", { ...baseThreadParams(), url, interactive:true, ...command });
+      if (!current()) return;
+      if (result.mime_type !== "image/jpeg" || !result.data || result.data.length > 1000000) throw new Error();
+      const bytes = Uint8Array.from(atob(result.data), c => c.charCodeAt(0));
+      if (objectURL) URL.revokeObjectURL(objectURL);
+      objectURL = URL.createObjectURL(new Blob([bytes], {type:"image/jpeg"}));
+      image.src = objectURL;
+      image.hidden = false;
+      $("page-status").textContent = result.interactive
+        ? new URL(url).host + result.path + " · Actions run on the desktop. Use test data only."
+        : "Read-only · " + url;
+      if (!result.interactive) return;
+      const send = params => load({ frame:result.frame, ...params });
+      function button(container, label, handler) {
+        const b = document.createElement("button");
+        b.type = "button";
+        b.textContent = label;
+        b.onclick = handler;
+        container.append(b);
+      }
+      const nav = document.createElement("nav");
+      actions.append(nav);
+      for (const [label,action] of [["Back","back"],["Home","home"]]) button(nav,label,() => send({action}));
+      for (const direction of [-1,1]) button(nav,direction < 0 ? "Up" : "Down",() => send({action:"scroll",direction}));
+      result.controls.forEach(({kind,label,options},index) => {
+        if (kind === "text" || kind === "select") {
+          const row = document.createElement("div");
+          const input = document.createElement(kind === "text" ? "input" : "select");
+          input.setAttribute("aria-label",label);
+          input.autocomplete = "off";
+          if (kind === "text") { input.placeholder = label; input.maxLength = 1024; }
+          else options.forEach(option => input.add(new Option(option)));
+          row.append(input);
+          button(row,"Set " + label,() => send(kind === "text" ? {action:kind,index,value:input.value} : {action:kind,index,option:input.selectedIndex}));
+          actions.append(row);
+        } else button(actions, label + (kind === "link" ? " →" : ""),() => send({action:"click",index}));
+      });
+    } catch (error) {
+      if (current()) {
+        image.hidden = true;
+        $("page-status").textContent = command.action
+          ? "Action unconfirmed. Refresh to check the page before trying again."
+          : error.code === "PREVIEW_IN_USE" ? "Another device or session is using this preview."
+          : "Share this exact address from the desktop using tools/share_localhost.py, then refresh.";
+      }
+    } finally {
+      if (current()) $("page-refresh").disabled = false;
+    }
+  }
+  $("page-refresh").disabled = false;
+  load();
+}

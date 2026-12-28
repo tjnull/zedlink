@@ -71,6 +71,10 @@ with ExitStack() as resources:
     viewport(1440,1000,False)
     call("Page.navigate",dict(url=url))
     until(lambda: js("!!document.querySelector('.reply-copy')"))
+    until(lambda: js("!!document.querySelector('#home-chat')"))
+    js("document.getElementById('home-chat').click()")
+    assert js("!document.getElementById('main').inert")
+
 
     inventory = json.loads((ROOT / "gateway/web/icons/agents/sources.json").read_text())
     js("window.artworkCheck = null; Promise.all(" + json.dumps(list(inventory)) + """.map(async id => {

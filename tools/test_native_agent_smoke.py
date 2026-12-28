@@ -71,6 +71,8 @@ def browser_round_trip(fixture, socket_path, identity, reasoning, check_clipboar
             wait.until(lambda driver: driver.find_element(By.ID, 'gateway-id').text == info['gateway_id'])
             browser.find_element(By.ID, 'pair-code').send_keys(code)
             browser.find_element(By.ID, 'pair-button').click()
+            wait.until(lambda driver: driver.find_element(By.ID, 'home-chat').is_displayed())
+            browser.find_element(By.ID, 'home-chat').click()
             wait.until(lambda driver: driver.find_element(By.ID, 'prompt').is_enabled())
             wait.until(lambda driver: driver.find_element(By.ID, 'show-actions').is_enabled())
             before = rpc(socket_path, 'thread.snapshot', identity)['entries_markdown']
@@ -124,6 +126,208 @@ def browser_round_trip(fixture, socket_path, identity, reasoning, check_clipboar
             except subprocess.TimeoutExpired: gateway.kill(); gateway.wait()
 
 
+def image_round_trip(paired, scope):
+    import base64
+    import io
+    import random
+    from PIL import Image
+
+    jpeg = io.BytesIO()
+    # Exercise the iOS long-edge limit and a base64 request larger than 1 MiB.
+    pixels = random.Random(76).randbytes(1600 * 900 * 3)
+    Image.frombytes("RGB", (1600, 900), pixels).save(jpeg, format="JPEG", quality=72)
+    assert 768 * 1024 < jpeg.tell() <= 1024 * 1024
+    upload = {"name": "image.jpg", "mime_type": "image/jpeg",
+              "data": base64.b64encode(jpeg.getvalue()).decode()}
+    assert "thread.attachments.image_only" in paired("instance.info", {})["capabilities"]
+    assert paired("thread.settings", scope)["supports_images"]
+    for invalid in ([], [{**upload, "data": ""}], [{**upload, "mime_type": "text/plain", "data": "YQ=="}]):
+        try:
+            paired("thread.send", {**scope, "text": "", "uploads": invalid})
+        except RuntimeError as error:
+            assert "INVALID_REQUEST" in str(error)
+        else:
+            raise AssertionError("Empty prompt was accepted")
+    # The fixture model sees both pictures in history on the second call.
+    model.MAX_BODY = 4 * 1024 * 1024
+    for caption in ("", "Inspect this image"):
+        before = model.COUNTERS["image"]
+        request = str(uuid.uuid4())
+        params = {**scope, "text": caption, "uploads": [upload]}
+        first = paired("thread.send", params, request)
+        assert paired("thread.send", params, request) == first
+        def received():
+            snapshot = paired("thread.snapshot", scope)
+            return snapshot if model.COUNTERS["image"] > before and snapshot["status"] == "Idle" else None
+        result = until(received)
+        assert model.COUNTERS["image"] == before + 1
+        assert "Fixture received image." in result["entries_markdown"][-1]
+        images = [(i, row["image_ids"]) for i, row in enumerate(result["entries_meta"]) if row and row.get("image_ids")]
+        assert len(images) == (2 if caption else 1)
+        index, ids = images[-1]
+        receipt = paired("request.status", {**scope, "original_request_id": request})
+        assert receipt["known"] and receipt["thread_id"] == scope["thread_id"]
+        assert receipt["submission_accepted"] is True
+        assert receipt["native_request_id"].endswith(":" + request) and receipt["entry_index"] == index
+        target, = paired("instance.list")["targets"]
+        resume = {**scope, "pending_request_id": request}
+        assert paired("session.resume", resume, target=target["target_id"])["pending_status"] == receipt
+        unknown = paired("session.resume", {**resume, "pending_request_id": str(uuid.uuid4())},
+                         target=target["target_id"])["pending_status"]
+        assert unknown["known"] is False and unknown["outcome"] == "unknown"
+        assert model.COUNTERS["image"] == before + 1
+        returned = paired("thread.image", {**scope, "entry_index": index, "image_id": ids[0]})
+        assert base64.b64decode(returned["data"]) == jpeg.getvalue()
+    print("PASS: image-only and captioned JPEG cross paired HTTPS to native Zed and loopback model once each, with transcript retrieval")
+
+
+def browser_workspace(paired, path):
+    from selenium import webdriver
+    from selenium.webdriver.common.by import By
+    from selenium.webdriver.firefox.options import Options
+    from selenium.webdriver.firefox.service import Service
+    from selenium.webdriver.support.ui import WebDriverWait
+    from test_gateway_transport import admin
+
+    options = Options()
+    options.add_argument("-headless")
+    options.accept_insecure_certs = True  # Disposable localhost certificate only.
+    options.set_preference("network.proxy.type", 0)
+    with webdriver.Firefox(service=Service("/usr/bin/geckodriver"), options=options) as browser:
+        wait = WebDriverWait(browser, 14)
+        browser.set_window_size(1440, 980)
+        browser.get(paired.origin + "/#gateway=" + paired.gateway_id)
+
+        def visible(selector):
+            return wait.until(lambda d: (el := d.find_element(By.CSS_SELECTOR, selector))
+                              and el.is_displayed() and el.is_enabled() and el, selector)
+
+        wait.until(lambda d: d.find_element(By.ID, "gateway-id").text == paired.gateway_id)
+        visible("#pair-code").send_keys(admin(paired.state, "pair-short-code")["code"])
+        visible("#pair-button").click()
+        visible("#home-chat").click()
+        visible(".thread-item.active")
+        if not browser.find_element(By.ID, "file-list").is_displayed():
+            visible("#chat-tools").click()
+        visible('#file-list [data-path="zfolder"]').click()
+        visible('#file-list [data-path="zfolder/example.rs"]').click()
+        visible("#edit-file").click()
+        field = visible("#workspace-input")
+        assert field.get_attribute("value") == path.read_text()
+        field.clear()
+        field.send_keys("browser edit")
+        visible("#workspace-submit").click()
+        wait.until(lambda d: path.read_text() == "browser edit" and
+                   "browser edit" in d.find_element(By.ID, "file-preview-content").text)
+        visible("#context-changes-tab").click()
+        visible("#git-actions button:nth-child(2)").click()
+        visible("#workspace-input").send_keys("browser-branch")
+        visible("#workspace-submit").click()
+        wait.until(lambda d: not d.find_element(By.ID, "workspace-editor").is_displayed())
+        print("PASS Firefox pairing, file edit, refreshed preview and branch creation")
+
+
+def workspace_round_trip(paired, scope, project, probe):
+    from zedlink_manager import set_workspace_access
+    data = dict(state_dir=str(probe.parent), project_root=str(project),
+                targets=[{"id": "sample", "probe": str(probe / "zedlink.sock")}])
+    path = "zfolder/example.rs"
+    content = 'fn main() { println!("saved by mobile"); }\n'
+    file = paired("project.file", {**scope, "path": path})
+    draft = dict(scope, path=path, content=content, revision=file["revision"])
+
+    def reject(method, params, expected, request=None):
+        try:
+            paired(method, params, request)
+        except RuntimeError as error:
+            assert expected in str(error), str(error)
+        else:
+            raise AssertionError(method + " should have been denied")
+
+    def run(method, params):
+        request = str(uuid.uuid4())
+        def check():
+            result = paired(method, params, request)
+            return result["outcome"] == "succeeded"
+        until(check)
+        assert check(), "duplicate receipt changed"
+        return request
+
+    def git(*args):
+        return subprocess.check_output(["git", "-C", project, *args], text=True).strip()
+
+    reject("project.save", draft, "UNSUPPORTED_CAPABILITY")
+    reject("changes.git", scope, "UNSUPPORTED_CAPABILITY")
+    set_workspace_access(data, "sample", {"edit", "git"})
+    reject("changes.sync", scope, "UNSUPPORTED_CAPABILITY")
+    assert {"project.save", "changes.git"} <= set(paired("instance.info")["capabilities"])
+    paired.set_access("view")
+    mutations = {"project.save", "changes.git", "changes.sync", "machine.wake"}
+    assert mutations.isdisjoint(paired("instance.info")["capabilities"])
+    for mutation in mutations:
+        reject(mutation, draft, "DEVICE_READ_ONLY")
+    paired.set_access("control")
+    print("PASS viewer capabilities and denial of all four mutations over HTTPS")
+    for unsafe in ("../outside.txt", "escape.txt", ".env"):
+        reject("project.save", dict(draft, path=unsafe), "FILE_UNAVAILABLE")
+    request = run("project.save", draft)
+    assert (project / path).read_text() == content
+    reject("project.save", dict(draft, content="conflict"), "REQUEST_CONFLICT", request)
+    try:
+        run("project.save", dict(draft, content="stale"))
+    except RuntimeError as error:
+        assert "OPERATION_FAILED" in str(error)
+    else:
+        raise AssertionError("Stale save succeeded")
+    assert (project / path).read_text() == content
+    print("PASS paired HTTPS edit, desktop save, revision conflict, replay, permission and path checks")
+
+    def repo():
+        return paired("changes.snapshot", scope)
+    def revision():
+        return repo()["repository"]["revision"]
+    def entry():
+        return next((e for e in repo()["entries"] if e["path"] == path), {})
+    until(lambda: entry().get("staging") == "unstaged")
+    run("changes.stage", dict(scope, paths=[path], revision=revision()))
+    until(lambda: entry().get("staging") == "staged")
+    old = git("rev-parse", "HEAD")
+    run("changes.git", dict(scope, revision=revision(), action="commit", value="Fixture edit", branch="main"))
+    assert git("rev-list","--count","HEAD") == "2"
+    until(lambda: repo()["repository"]["head"] != old)
+    run("changes.git", dict(scope, revision=revision(), action="branch", value="mobile-check", branch="main"))
+    until(lambda: repo()["repository"]["branch"] == "mobile-check")
+    run("changes.git", dict(scope, revision=revision(), action="switch", value="main", branch="mobile-check"))
+    until(lambda: repo()["repository"]["branch"] == "main")
+    (project / path).write_text("stash fixture\n")
+    until(lambda: entry().get("staging") == "unstaged")
+    run("changes.git", dict(scope, revision=revision(), action="stash", value="", branch="main"))
+    until(lambda: not entry())
+    assert (project / path).read_text() == content
+    run("changes.git", dict(scope, revision=revision(), action="apply", value="", branch="main"))
+    assert (project / path).read_text() == "stash fixture\n"
+    until(lambda: entry().get("staging") == "unstaged")
+    set_workspace_access(data, "sample", {"sync"})
+    reject("project.save", draft, "UNSUPPORTED_CAPABILITY")
+    def sync(action):
+        # Wait for Zed to finish its repository rescan after the previous action.
+        def stable_revision():
+            current = revision()
+            time.sleep(.5)
+            return current if current == revision() else None
+        run("changes.sync", dict(scope, revision=until(stable_revision), action=action, value="origin", branch="main"))
+    sync("push")
+    assert git("rev-parse", "refs/remotes/origin/main") == git("rev-parse", "HEAD")
+    sync("pull")
+    if os.environ.get("ZEDLINK_TEST_BROWSER_WORKSPACE") == "1":
+        set_workspace_access(data, "sample", {"edit", "git"})
+        browser_workspace(paired, project / path)
+        assert git("branch", "--show-current") == "browser-branch"
+    set_workspace_access(data, "sample", set())
+    reject("changes.sync", scope, "UNSUPPORTED_CAPABILITY")
+    print("PASS Zed staged commit, create/switch branch, stash/apply, push/pull local bare origin and revoke")
+
+
 def main():
     if not os.environ.get('DISPLAY') and not os.environ.get('WAYLAND_DISPLAY'):
         raise SystemExit('NOT RUN: a graphical session is required')
@@ -140,6 +344,14 @@ def main():
     (project / 'escape.txt').symlink_to(fixture / 'outside.txt')
     (profile / 'config').mkdir(parents=True)
     probe.mkdir(mode=0o700)
+    workspace_test = os.environ.get("ZEDLINK_TEST_WORKSPACE") == "1"
+    if workspace_test:
+        for args in (["init", "-q", "-b", "main"], ["config", "user.name", "ZedLink Fixture"],
+                     ["config", "user.email", "fixture@example.invalid"], ["config", "commit.gpgSign", "false"],
+                     ["add", "zfolder/example.rs"], ["commit", "-qm", "Fixture baseline"],
+                     ["init", "-q", "--bare", str(fixture / "origin.git")],
+                     ["remote", "add", "origin", str(fixture / "origin.git")]):
+            subprocess.run(["git", "-C", project, *args], check=True)
     model.FIXTURE_ROOT = project
     server = ThreadingHTTPServer(('127.0.0.1', 0), model.Handler)
     worker = threading.Thread(target=server.serve_forever, daemon=True)
@@ -152,7 +364,7 @@ def main():
                   'default_profile': 'write', 'tool_permissions': {'default': 'confirm'}},
         'language_models': {'openai': {'api_url': url + '/v1', 'available_models': [{
             'name': 'zedlink-fixture', 'max_tokens': 131072, 'max_output_tokens': 2048,
-            'capabilities': {'chat_completions': True, 'images': False},
+            'capabilities': {'chat_completions': True, 'images': os.environ.get('ZEDLINK_TEST_IMAGES') == '1'},
         }]}},
     }))
     environment = {**os.environ, 'ZED_RELEASE_CHANNEL': 'dev', 'OPENAI_API_KEY': 'disposable-fixture',
@@ -173,11 +385,11 @@ def main():
             info = until(ready_info)
             base = {'instance_id': info['instance_id'], 'epoch': info['epoch']}
             time.sleep(1)
-            request_id = str(uuid.uuid4())
+            creation_id = str(uuid.uuid4())
             def create():
                 nonlocal base
                 try:
-                    result = rpc(socket_path, 'thread.create', {**base, 'title': 'Disposable agent smoke'}, request_id)
+                    result = rpc(socket_path, 'thread.create', {**base, 'title': 'Disposable agent smoke'}, creation_id)
                 except RuntimeError as error:
                     if 'INSTANCE_UNAVAILABLE' not in str(error):
                         raise
@@ -186,6 +398,10 @@ def main():
                     return None
                 return result.get('thread_id')
             thread_id = until(create)
+            def desktop_selection():
+                rows = rpc(socket_path, 'thread.list', base)['threads']
+                return [row['thread_id'] for row in rows if row['desktop_selected']]
+            assert desktop_selection() == [thread_id]
             identity = {**base, 'thread_id': thread_id}
             renamed_title = 'Renamed disposable agent smoke'
             assert rpc(socket_path, 'thread.rename', {**identity, 'title': renamed_title})['outcome'] == 'requested'
@@ -314,6 +530,19 @@ def main():
                 assert sentinel.exists() == (decision == 'approve_once'), 'Native decision was not respected'
             assert sentinel.read_text() == 'approved'
             print('PASS: isolated native Zed stream/replay, cancellation and deny/allow tool authorization')
+            second_id = str(uuid.uuid4())
+            second = until(lambda: rpc(socket_path, 'thread.create', base, second_id).get('thread_id'))
+            assert second != thread_id and desktop_selection() == [second]
+            assert create() == thread_id and desktop_selection() == [second]
+            rows = rpc(socket_path, 'thread.list', base)['threads']
+            assert sorted(row['thread_id'] for row in rows) == sorted([thread_id, second])
+            print('PASS: native creation selects the new thread once and replay preserves desktop selection')
+            if os.environ.get('ZEDLINK_TEST_IMAGES') == '1':
+                from test_acp_chat_review import paired_gateway
+                with paired_gateway(fixture, socket_path) as paired:
+                    image_round_trip(paired, {**base, 'thread_id': second})
+                    if workspace_test:
+                        workspace_round_trip(paired, identity, project, probe)
     finally:
         if process:
             process.terminate()

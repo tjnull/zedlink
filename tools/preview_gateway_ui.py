@@ -48,6 +48,9 @@ def preview_server(backend_port, context, gateway_id, state_dir):
     backend = f"https://localhost:{backend_port}"
 
     class PreviewHandler(BaseHTTPRequestHandler):
+        # Firefox requires HTTP/1.1 for the WebSocket upgrade response.
+        protocol_version = "HTTP/1.1"
+
         def log_message(self, *_args):
             # Request paths may contain pairing material or conversation text.
             pass
@@ -153,7 +156,10 @@ def preview_server(backend_port, context, gateway_id, state_dir):
                     subprotocols=protocols, open_timeout=5, close_timeout=2,
                 )
             except Exception:
-                self.respond(502, b"Mock live-update stream unavailable")
+                try:
+                    self.respond(502, b"Mock live-update stream unavailable")
+                except (BrokenPipeError, ConnectionResetError):
+                    self.close_connection = True
                 return
             with upstream:
                 # The fixed RFC 6455 GUID is split so the repository's identity scan
@@ -162,6 +168,7 @@ def preview_server(backend_port, context, gateway_id, state_dir):
                 accept = base64.b64encode(hashlib.sha1(
                     (key + websocket_guid).encode()
                 ).digest()).decode()
+                self.close_connection = True
                 self.send_response(101)
                 self.send_header("Upgrade", "websocket")
                 self.send_header("Connection", "Upgrade")
@@ -220,11 +227,11 @@ def main():
         probe.subagents = []
         probe.entries = [
             "## User\n\nReview the ZedLink gateway interface for everyday use.\n\n",
-            "## Assistant\n\nThe preview opens in **OLED black**. Choose Graphite, Slate, or Paper in Settings. "
-            "The session rail now includes search, status counts, pinning, and keyboard navigation.\n\n"
+            "## Assistant\n\nSwitch between **OLED black** and **Light** on Home or in Settings under Appearance. "
+            "Use **Current**, **Running** and **Shared** to find the right session.\n\n"
             "### Try the interface\n\n"
             "- Search for either disposable session, then clear the filter.\n"
-            "- Choose **+ → Workspace** to inspect the mock workspace and terminal.\n"
+            "- Open the workspace from the chat header to inspect files or review changes.\n"
             "- Send a prompt; the local fixture will return a canned reply.\n\n"
             "No real Zed thread, model, project, or permission is connected.\n\n",
             "## User\n\nShow me a TypeScript example that keeps pinned sessions at the top.\n\n",

@@ -98,7 +98,12 @@ impl Provider {
         Ok(token)
     }
 
-    pub async fn send(&self, registration: &Registration, notice: &Notice) -> Result<PushOutcome> {
+    pub async fn send(
+        &self,
+        registration: &Registration,
+        notice: &Notice,
+        gateway: &str,
+    ) -> Result<PushOutcome> {
         let access = self.access_token().await?;
         let request = isahc::Request::post(format!(
             "https://fcm.googleapis.com/v1/projects/{}/messages:send",
@@ -108,7 +113,7 @@ impl Provider {
         .header("content-type", "application/json")
         .body(
             json!({"message": {
-                "token": registration.token, "notification":{"title":"ZedLink", "body":notice.kind.body()}, "data":{"zedlink_event":notice.id},
+                "token": registration.token, "notification":{"title":"ZedLink", "body":notice.kind.body()}, "data":{"zedlink_event":notice.id,"zedlink_gateway":gateway},
                 "android":{"priority":"high","ttl":"120s"}
             }})
             .to_string(),

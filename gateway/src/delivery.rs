@@ -176,7 +176,7 @@ impl Gateway {
                 Destination::Firebase(row) => {
                     let Some(provider) = &self.0.fcm else { return };
                     provider
-                        .send(row, notice)
+                        .send(row, notice, &gateway)
                         .await
                         .unwrap_or(PushOutcome::Failed)
                 }

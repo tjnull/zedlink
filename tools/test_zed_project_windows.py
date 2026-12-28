@@ -5,6 +5,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import uuid
 from unittest.mock import patch
 
 from test_acp_project_targets import command, desktop, manager, start_agent, until, xdo
@@ -63,6 +64,16 @@ def exercise(root):
         assert not rpc(primary, "thread.list", {})["threads"]
         assert len(share(default_window, primary)) == len(rows) == 1
         print("PASS single Zed process with two windows, separate live instances and explicit sharing")
+        assert rows[0]["desktop_selected"] is True
+        scope = {key: primary_info[key] for key in ("instance_id", "epoch")}
+        request_id = str(uuid.uuid4())
+        xdo("windowfocus", "--sync", window)
+        created = until(lambda: rpc(primary, "thread.create", scope, request_id).get("thread_id"))
+        selected = [row["thread_id"] for row in rpc(primary, "thread.list", {})["threads"]
+                    if row["desktop_selected"]]
+        assert selected == [created]
+        assert rpc(secondary, "thread.list", {})["threads"] == rows
+        print("PASS remote creation selects only the requested project's Agent panel")
         xdo("windowfocus", "--sync", default_window)
         xdo("key", "ctrl+shift+w")
         until(lambda: not reachable(primary), timeout=12)

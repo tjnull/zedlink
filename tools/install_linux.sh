@@ -1,6 +1,20 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# The existing task entry point is shared with macOS.
+case "$(uname -s)" in
+  Darwin)
+    xcrun --find clang >/dev/null
+    xcrun --find metal >/dev/null
+    if [[ -z "${LK_CUSTOM_WEBRTC:-}" || ! -d "$LK_CUSTOM_WEBRTC/include" || ! -d "$LK_CUSTOM_WEBRTC/lib" ]]; then
+      printf 'Set LK_CUSTOM_WEBRTC to an existing macOS SDK matching %s.\n' "$(uname -m)" >&2
+      exit 1
+    fi
+    ;;
+  Linux) ;;
+  *) printf 'This installer supports Unix Zed hosts on Linux and macOS.\n' >&2; exit 1 ;;
+esac
+
 project_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 source_root="$project_root/zed-source"
 patch="$project_root/patches/zed-native-agent-remote-control.patch"
@@ -51,5 +65,5 @@ if [[ -z "${LK_CUSTOM_WEBRTC:-}" ]]; then
 fi
 
 CARGO_BUILD_JOBS=1 CARGO_INCREMENTAL=0 RUSTUP_TOOLCHAIN="$zed_toolchain" cargo build --manifest-path "$source_root/Cargo.toml" -p zed --locked -j 1
-RUSTUP_TOOLCHAIN=stable cargo build --manifest-path "$project_root/gateway/Cargo.toml"
+RUSTUP_TOOLCHAIN=stable cargo build --manifest-path "$project_root/gateway/Cargo.toml" --locked -j 1
 printf 'Built patched Zed and ZedLink gateway. Open ZedLink: Configure in Zed.\n'

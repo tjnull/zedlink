@@ -71,6 +71,10 @@ with ExitStack() as resources:
     viewport(1440,1000,False)
     call("Page.navigate",dict(url=url))
     until(lambda: js("!!document.querySelector('.reply-copy')"))
+    until(lambda: js("!!document.querySelector('#home-chat')"))
+    js("document.getElementById('home-chat').click()")
+    assert js("!document.getElementById('main').inert")
+
 
     until(lambda: js("state.live && state.threadSettings?.agent?.id==='zed-agent' && state.commands.length>0"))
     assert js("document.getElementById('composer-form').getBoundingClientRect().height<=66"), 'desktop composer still spacious'

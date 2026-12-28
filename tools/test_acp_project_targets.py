@@ -4,6 +4,7 @@ import base64
 import json
 import os
 from pathlib import Path
+import socket
 import ssl
 import struct
 import subprocess
@@ -158,6 +159,13 @@ def browser_switch(origin, gateway_state, gateway_id, other_id, start_turns, com
         browser.find_element(By.ID, "pair-code").send_keys(admin(gateway_state, "pair-short-code")["code"])
         browser.find_element(By.ID, "pair-button").click()
 
+        wait.until(lambda driver: driver.find_elements(By.ID, "home-chat"))
+        machine = socket.gethostname().split(".")[0][:64] + " · Linux"
+        wait.until(lambda driver: driver.execute_script(
+            "return document.querySelector('.wh-resources')?.textContent.includes(arguments[0])", machine))
+        print("PASS gateway home reports the paired desktop name and Linux")
+        browser.find_element(By.ID, "home-chat").click()
+
         def loaded(target, expected):
             wait.until(lambda driver: driver.execute_script(
                 "return document.getElementById('target-select').value === arguments[0] && "
@@ -304,6 +312,12 @@ def exercise(root):
     second = root / "another-folder"
     second.mkdir()
     (second / "screen.png").write_bytes(sample_png())
+    generated = "assets/screenshots/Generated preview.png"
+    (second / generated).parent.mkdir(parents=True)
+    (second / generated).write_bytes(sample_png())
+    (second / ".gitignore").write_text("/private-output/\n")
+    (second / "private-output").mkdir()
+    (second / "private-output/screen.png").write_bytes(sample_png())
     (second / ".hidden.png").write_bytes(sample_png())
     (second / "link.png").symlink_to("screen.png")
     (second / "oversize.png").write_bytes(b"x" * 2097153)
@@ -386,6 +400,9 @@ def exercise(root):
                 assert paired(first, "project.image", {**one, "path": "screen.png"})["error"]["code"] == "UNSUPPORTED_CAPABILITY"
                 assert [item["target_id"] for item in overview()] == [first["id"], other["id"]]
                 for item in overview():
+                    assert item["desktop_os"] == sys.platform
+                    assert item["desktop_name"] == socket.gethostname().split(".")[0][:64]
+                    assert item["remote_workspace"] is False
                     row, = item["threads"]
                     assert row["approval_count"] == row["input_count"] == 0
                     assert "entries_markdown" not in row and "agent_error" not in row
@@ -439,7 +456,10 @@ def exercise(root):
                     assert admin(state / "gateway", "access", device["device_id"], "control")["updated"]
                     project = paired(other, "project.image", {**two, "path": "screen.png"})["result"]
                     assert base64.b64decode(project["data"]) == sample_png()
-                    for name in [".hidden.png", "../screen.png", "link.png", "invalid.png", "oversize.png"]:
+                    linked = paired(other, "project.image", {**two, "path": generated})["result"]
+                    assert base64.b64decode(linked["data"]) == sample_png()
+                    for name in ["private-output/screen.png", ".hidden.png", "../screen.png", "link.png",
+                                 "invalid.png", "oversize.png"]:
                         assert "error" in paired(other, "project.image", {**two, "path": name})
                     print("PASS paired image bytes, thumbnails, history, project files and stale image rejection")
 

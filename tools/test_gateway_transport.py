@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Local gateway transport fixture; this does not test native Zed behavior."""
+import base64
 import json
 import html
 import os
@@ -515,7 +516,11 @@ class ProbeFixture:
                         result = {"outcome": "unknown"}
                 elif method == "request.status":
                     key = params["original_request_id"]
-                    result = {"known": key in self.seen_sends, "outcome": "unknown"}
+                    record = self.seen_sends.get(key)
+                    result = {"known": record is not None, "outcome": "unknown"}
+                    if record is not None:
+                        result.update(native_request_id=key, thread_id=json.loads(record)["thread_id"],
+                                      submission_accepted=True)
                 elif method == "thread.cancel":
                     if (params.get("instance_id"), params.get("epoch")) != ("fixture-instance", "fixture-epoch"):
                         error = {"code": "INSTANCE_UNAVAILABLE"}
@@ -810,6 +815,25 @@ def main():
                 {"endpoint": "https://127.0.0.1/private", "keys": {"p256dh": "AA", "auth": "AA"}}, token1,
             )
             assert status == 400 and invalid_subscription["error"] == "INVALID_SUBSCRIPTION"
+            # Schedule then revoke locally. Never contact a push provider in this test.
+            def push_call(method, payload):
+                return http(base, context, "/v1/notifications/" + method, "POST", payload, token1)
+            endpoint = {"endpoint": "https://fcm.googleapis.com/device"}
+            subscription = dict(endpoint, keys={
+                "p256dh": base64.urlsafe_b64encode(bytes([4] + [7] * 64)).decode().rstrip("="),
+                "auth": base64.urlsafe_b64encode(bytes([9] * 16)).decode().rstrip("="),
+            })
+            assert push_call("subscribe", subscription)[0] == 200
+            try:
+                assert push_call("test", dict(endpoint, delay_seconds=60))[0] == 400
+                delayed = dict(endpoint, delay_seconds=10)
+                assert push_call("test", delayed) == (202, {"scheduled": True})
+                assert push_call("test", delayed)[0] == 409
+                assert push_call("status", endpoint)[1]["last_test"] == "scheduled"
+            finally:
+                assert push_call("unsubscribe", endpoint)[0] == 200
+            assert push_call("status", endpoint)[1] == {"enabled": False, "last_test": None}
+            assert push_call("test", delayed)[0] == 409
             token_file = root / "device-one.json"
             token_file.write_text(json.dumps(device1))
             os.chmod(token_file, 0o600)
@@ -1033,6 +1057,8 @@ def main():
                 browser.execute_script("document.getElementById('expected-id').value=arguments[0]", info["gateway_id"])
                 browser.find_element(By.ID, "pair-button").click()
                 wait.until(lambda driver: driver.find_elements(By.CSS_SELECTOR, ".thread-item"))
+                wait.until(lambda driver: driver.find_elements(By.CSS_SELECTOR, "#home-chat"))
+                browser.find_element(By.ID, "home-chat").click()
                 try:
                     wait.until(lambda driver: driver.find_element(By.ID, "thread-title").get_attribute("textContent") == "Synthetic test thread")
                 except TimeoutException:
@@ -1044,6 +1070,21 @@ def main():
                         "target:document.getElementById('target-select').value}"
                     ))
                     raise
+                assert browser.execute_script("""
+                    const old = {thread_id:"older", desktop_selected:false, status:"Idle"};
+                    const current = {...old, thread_id:"current", desktop_selected:true};
+                    const busy = {...old, thread_id:"busy", current_turn_id:4};
+                    const approval = {...old, thread_id:"review", approval_count:1};
+                    return !currentSession(old) && currentSession(current) && currentSession(busy)
+                        && currentSession(approval) && currentSession({status:"Idle"})
+                        && preferredSession([old,current,busy],"older") === current
+                        && preferredSession([old,current,busy],"older","older") === old
+                        && !preferredSession([old],"older")
+                        && !confirmedSend({known:true, native_request_id:"dev:x", thread_id:"a", outcome:"unknown"},
+                                          {id:"x", threadId:"a"})
+                        && !confirmedSend({known:true, native_request_id:"dev:x", thread_id:"a", submission_accepted:true},
+                                          {id:"x", threadId:"b"});
+                """)
                 assert "Choose a session" not in browser.page_source
                 assert browser.find_element(By.ID, "thread-count").text == "1"
                 assert browser.find_element(By.ID, "ui-build").get_attribute("textContent") == re.search(r'const UI_BUILD = "([^"\n]+)";', (ROOT / "gateway/web/app.js").read_text()).group(1)
@@ -1054,6 +1095,54 @@ def main():
                                for option in Select(browser.find_element(By.ID, "target-select")).options]
                     raise AssertionError(f"target selector value {selected_target!r}; options {options!r}")
                 assert "Fixture Zed" in browser.find_element(By.ID, "connection-target").get_attribute("textContent")
+                assert browser.execute_script("""
+                    const star = document.getElementById("favorite-project");
+                    star.click();
+                    const selected = star.getAttribute("aria-pressed") === "true";
+                    star.click();
+                    const root = document.createElement("div");
+                    appendInline(root,"[Home](http://localhost:9876/) and http://127.0.0.1:9876/form");
+                    return selected && star.getAttribute("aria-pressed") === "false"
+                        && root.querySelectorAll("button.desktop-link").length === 2;
+                """)
+                # Mock only page.preview to exercise the actual web dialog under the
+                # gateway CSP. The separate Zed/Firefox fixture submits real forms.
+                assert browser.execute_async_script("""
+                    const done = arguments[0], original = window.fetch;
+                    const canvas = document.createElement("canvas");
+                    canvas.width = canvas.height = 8;
+                    const data = canvas.toDataURL("image/jpeg").split(",")[1];
+                    const calls = [];
+                    window.fetch = async (path, options) => {
+                        const req = path === "/v1/rpc" ? JSON.parse(options.body) : {};
+                        if (req.method !== "page.preview") return original(path, options);
+                        calls.push(req.params);
+                        return new Response(JSON.stringify({version:1, request_id:req.request_id,
+                            result:{interactive:true, frame:"f".repeat(32), path:"/", data, mime_type:"image/jpeg",
+                                controls:[{kind:"text",label:"Test field",options:[]}]}}));
+                    };
+                    const dialog = document.getElementById("desktop-page");
+                    const image = document.getElementById("page-image");
+                    const finish = result => {
+                        window.fetch = original;
+                        image.onload = image.onerror = null;
+                        clearTimeout(timer);
+                        dialog.close();
+                        done(result);
+                    };
+                    const timer = setTimeout(() => finish(false),5000);
+                    image.onerror = () => finish(false);
+                    image.onload = () => {
+                        if (calls.length === 2) {
+                            finish(image.naturalWidth === 8 && calls[1].action === "text" &&
+                                   calls[1].value === "fixture" && calls[1].frame === "f".repeat(32));
+                        } else {
+                            dialog.querySelector("input").value = "fixture";
+                            dialog.querySelector("#page-actions > div button").click();
+                        }
+                    };
+                    openDesktopPage("http://localhost:9876/");
+                """) is True
                 assert browser.execute_async_script("const done=arguments[0]; checkGatewayHTTPS().then(done)") is True
                 assert browser.find_element(By.ID, "notification-state")
                 assert browser.find_element(By.ID, "enable-notifications")
@@ -1083,6 +1172,13 @@ def main():
                 assert browser.find_element(By.ID, "thread-count").text == "2"
                 assert len(probe.created_requests) == 1
                 assert next(iter(probe.created_requests.values()))["agent_id"] == "codex-acp"
+                browser.find_element(By.CSS_SELECTOR, '#chat-filters [data-filter=Running]').click()
+                assert browser.find_element(By.CSS_SELECTOR, '#chat-filters [data-filter=Running]').get_attribute("aria-pressed") == "true"
+                browser.find_element(By.CSS_SELECTOR, '#chat-filters [data-filter=All]').click()
+                browser.find_element(By.ID, "chat-tools").click()
+                assert browser.find_element(By.ID, "context-panel").is_displayed()
+                browser.find_element(By.ID, "close-context").click()
+                assert browser.switch_to.active_element.get_attribute("id") == "chat-tools"
                 assert browser.find_element(By.CSS_SELECTOR, '#session-filters [data-filter="All"] .filter-count').get_attribute("textContent") == "2"
                 assert len(browser.find_elements(By.CSS_SELECTOR, '.thread-item[aria-current="page"]')) == 1
                 browser.execute_script("const prompt=document.getElementById('prompt'); prompt.focus(); prompt.dispatchEvent(new KeyboardEvent('keydown',{key:'k',ctrlKey:true,bubbles:true}))")
@@ -1252,7 +1348,7 @@ def main():
                 browser.find_element(By.ID, "settings-tab-appearance").click()
                 theme = Select(browser.find_element(By.ID, "reading-theme"))
                 assert theme.first_selected_option.get_attribute("value") == "oled"
-                for name, color in [("graphite", "rgb(24, 24, 24)"), ("paper", "rgb(250, 249, 247)"), ("slate", "rgb(35, 45, 58)")]:
+                for name, color in [("midnight", "rgb(13, 15, 24)"), ("oled", "rgb(0, 0, 0)"), ("graphite", "rgb(24, 24, 24)"), ("paper", "rgb(255, 255, 255)"), ("slate", "rgb(35, 45, 58)")]:
                     theme.select_by_value(name)
                     assert browser.execute_script("return getComputedStyle(document.querySelector('.workspace')).backgroundColor") == color
                 browser.refresh()
@@ -1428,6 +1524,19 @@ def main():
                 assert not browser.find_elements(By.CSS_SELECTOR, "#messages img:not(.message-label > .agent-artwork)")
                 assert browser.execute_script("return window.syntheticXss || 0") == 0
                 prompt = browser.find_element(By.ID, "prompt")
+                assert browser.execute_script("""
+                    const field = document.getElementById("prompt");
+                    field.value = "🙂".repeat(751);
+                    field.dispatchEvent(new Event("input"));
+                    const blocked = document.getElementById("send").disabled &&
+                        document.getElementById("prompt-limit").textContent.includes("4 UTF-8 bytes");
+                    field.value = "🙂".repeat(750);
+                    field.dispatchEvent(new Event("input"));
+                    const allowed = !document.getElementById("send").disabled;
+                    field.value = "";
+                    field.dispatchEvent(new Event("input"));
+                    return blocked && allowed;
+                """)
                 prompt.send_keys("Browser fixture prompt", Keys.ENTER, "Second line")
                 assert prompt.get_attribute("value") == "Browser fixture prompt\nSecond line"
                 assert probe.accepted == accepted_before_browser
@@ -1655,6 +1764,7 @@ def main():
                 wait.until(lambda driver: driver.find_element(By.ID, "agent-health").is_displayed())
                 assert browser.find_element(By.ID, "agent-health").find_element(By.XPATH, "..").get_attribute("id") == "messages"
                 assert browser.find_element(By.ID, "agent-health-title").text == "Image input unavailable"
+                assert browser.find_element(By.ID, "jump-error").is_displayed()
                 assert "supported vision checkpoint" in browser.find_element(By.ID, "agent-health-message").text
                 assert "CONVERSATION ITEMS WILL BE REMOVED" in browser.find_element(By.ID, "agent-health-recovery").text
                 assert browser.find_element(By.ID, "rewind-image").is_displayed()
@@ -1738,7 +1848,7 @@ def main():
                 assert layout["top"] == 0 and layout["railBottom"] == layout["footerTop"] and layout["footerRight"] == layout["chatLeft"], layout
                 composer = browser.execute_script("const box=document.getElementById('composer-form').getBoundingClientRect(); const workspace=document.querySelector('.workspace').getBoundingClientRect(); const add=document.getElementById('show-actions').getBoundingClientRect(); const send=document.getElementById('send').getBoundingClientRect(); return {width:box.width,height:box.height,radius:getComputedStyle(document.getElementById('composer-form')).borderRadius,addWidth:add.width,sendWidth:send.width,centerDelta:Math.abs((box.left+box.width/2)-(workspace.left+workspace.width/2))}")
                 assert composer["width"] == 800 and 54 <= composer["height"] <= 66, composer
-                assert float(composer["radius"].split()[0].removesuffix("px")) == 8 and composer["addWidth"] == 44 and composer["sendWidth"] == 44 and composer["centerDelta"] <= 1, composer
+                assert float(composer["radius"].split()[0].removesuffix("px")) == 3 and composer["addWidth"] == 44 and composer["sendWidth"] == 44 and composer["centerDelta"] <= 1, composer
                 browser.find_element(By.ID, "show-sessions").click()
                 collapsed = browser.execute_script("return {sidebarHidden:getComputedStyle(document.querySelector('.sidebar')).visibility==='hidden', workspaceWidth:document.querySelector('.workspace').getBoundingClientRect().width, width:innerWidth}")
                 assert collapsed["sidebarHidden"] and collapsed["workspaceWidth"] >= collapsed["width"] - 60, collapsed
@@ -1822,7 +1932,7 @@ def main():
                 assert browser.find_element(By.ID, "file-browser").is_displayed()
                 browser.find_element(By.ID, "close-context").click()
                 mobile_composer = browser.execute_script("const box=document.getElementById('composer-form').getBoundingClientRect(); return {width:box.width,height:box.height,radius:getComputedStyle(document.getElementById('composer-form')).borderRadius,viewport:innerWidth}")
-                assert mobile_composer["width"] <= mobile_composer["viewport"] - 16 and 80 <= mobile_composer["height"] <= 98 and float(mobile_composer["radius"].split()[0].removesuffix("px")) == 8, mobile_composer
+                assert mobile_composer["width"] <= mobile_composer["viewport"] - 16 and 80 <= mobile_composer["height"] <= 98 and float(mobile_composer["radius"].split()[0].removesuffix("px")) == 3, mobile_composer
                 browser.find_element(By.ID, "show-actions").click()
                 browser.find_element(By.ID, "show-context").click()
                 browser.find_element(By.ID, "context-terminal-tab").click()
@@ -2058,9 +2168,30 @@ def main():
                     "const done=arguments[0]; loadThreads().then(() => selectThread('fixture-second')).then(() => done('ok'), error => done(String(error)))"
                 ) == "ok"
                 wait.until(lambda driver: driver.find_element(By.ID, "thread-title").get_attribute("textContent") == "Second synthetic thread")
-                assert browser.execute_async_script(
-                    "const done=arguments[0]; selectThread('fixture-thread').then(() => done('ok'), error => done(String(error)))"
-                ) == "ok"
+                wait.until(lambda driver: driver.find_element(By.ID, "show-actions").is_enabled())
+                assert browser.execute_async_script("""
+                    const done = arguments[0];
+                    const canvas = document.createElement("canvas");
+                    canvas.width = canvas.height = 8;
+                    canvas.toBlob(async blob => {
+                        await addUploads([new File([blob], "draft.png", {type:"image/png"})]);
+                        const img = document.querySelector("#attachment-strip img");
+                        if (!img) return done(false);
+                        img.decode().then(() => done(img.naturalWidth === 8), () => done(false));
+                    });
+                """)
+                assert browser.execute_async_script("""
+                    const done = arguments[0];
+                    (async () => {
+                        await selectThread("fixture-thread");
+                        if (document.querySelector("#attachment-strip img")) return false;
+                        await selectThread("fixture-second");
+                        if (!document.getElementById("attachment-strip").textContent.includes("draft.png")) return false;
+                        document.querySelector("#attachment-strip button").click();
+                        await selectThread("fixture-thread");
+                        return !document.querySelector("#attachment-strip img");
+                    })().then(done, () => done(false));
+                """)
                 wait.until(lambda driver: driver.find_element(By.ID, "thread-title").get_attribute("textContent") == "Synthetic test thread")
                 browser.find_element(By.ID, "open-settings").click()
                 wait.until(lambda driver: driver.find_element(By.ID, "settings-panel").is_displayed())

@@ -1,7 +1,10 @@
 mod agent_artwork;
 mod delivery;
 mod fcm;
+mod host;
+mod live_activity;
 mod notices;
+mod page_preview;
 
 use notices::{MAX_NOTICES, Notice, NoticeKind, Observation, ThreadScope, unix_seconds};
 
@@ -77,17 +80,23 @@ struct Inner {
     persisted: Mutex<Persisted>,
     visible_notice_scopes: Mutex<HashMap<ThreadScope, String>>,
     push_failures: Mutex<HashMap<Uuid, u64>>,
+    activities: Mutex<HashMap<Uuid, tokio::task::JoinHandle<()>>>,
+    web_tests: Mutex<HashMap<Uuid, WebPushTest>>,
+    apns_tests: Mutex<HashMap<Uuid, (Uuid, &'static str)>>,
     pairing: Mutex<Option<Pairing>>,
     pairing_updates: broadcast::Sender<PairingUpdate>,
     probe_limit: Arc<Semaphore>,
     websocket_limit: Arc<Semaphore>,
     diagram_limit: Arc<Semaphore>,
+    preview_limit: Semaphore,
+    last_wake: Mutex<Option<Instant>>,
     shutdown: Arc<Notify>,
     push_client: IsahcWebPushClient,
     apns: Option<ApnsProvider>,
     fcm: Option<fcm::Provider>,
 }
 struct ApnsProvider {
+    topic: String,
     team_id: String,
     key_id: String,
     key_pem: String,
@@ -186,6 +195,14 @@ struct UnsubscribeRequest {
 #[derive(Deserialize)]
 struct NotificationTestRequest {
     endpoint: String,
+    #[serde(default)]
+    delay_seconds: u8,
+}
+
+struct WebPushTest {
+    id: Uuid,
+    endpoint: String,
+    status: &'static str,
 }
 
 enum PushOutcome {
@@ -257,6 +274,10 @@ fn application(state: Gateway) -> Router {
             get(apns_status).post(apns_register).delete(apns_unregister),
         )
         .route("/v1/notifications/fcm", post(fcm::update))
+        .route(
+            "/v1/notifications/activity",
+            post(live_activity::follow).delete(live_activity::stop),
+        )
         .route("/v1/notifications/apns/test", post(apns_test))
         .layer(DefaultBodyLimit::max(MAX_RPC))
         .with_state(state)
@@ -384,6 +405,12 @@ async fn run_gateway(
 async fn main() -> Result<()> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
     match args.first().map(String::as_str) {
+        Some("check-apns") if args.len() == 1 => {
+            let provider = ApnsProvider::from_environment()?.context("APNs is not configured")?;
+            provider.provider_token()?;
+            println!("Local APNs signing check passed. Apple delivery has not been tested.");
+            Ok(())
+        }
         Some("serve") if args.len() == 6 => {
             let address: SocketAddr = args[1].parse().context("invalid listen address")?;
             let probe = PathBuf::from(&args[4]);
@@ -620,6 +647,16 @@ impl ApnsProvider {
         };
         let team_id = std::env::var("ZEDLINK_APNS_TEAM_ID").context("APNs team ID missing")?;
         let key_id = std::env::var("ZEDLINK_APNS_KEY_ID").context("APNs key ID missing")?;
+        let topic =
+            std::env::var("ZEDLINK_APNS_TOPIC").unwrap_or_else(|_| "dev.zedlink.app".into());
+        if topic.is_empty()
+            || topic.len() > 255
+            || !topic
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'.'))
+        {
+            bail!("invalid APNs bundle ID");
+        }
         if ![&team_id, &key_id].iter().all(|id| {
             id.len() == 10
                 && id
@@ -641,6 +678,7 @@ impl ApnsProvider {
             .build()
             .context("APNs HTTP/2 client unavailable")?;
         Ok(Some(Self {
+            topic,
             team_id,
             key_id,
             key_pem,
@@ -677,6 +715,22 @@ impl ApnsProvider {
         notice: Option<&Notice>,
         unread: Option<usize>,
     ) -> PushOutcome {
+        let (mut payload, expiration, collapse_id) = apns_payload(body, gateway_id, notice);
+        if let Some(count) = unread {
+            payload["aps"]["badge"] = json!(count);
+        }
+        self.deliver(registration, payload, expiration, collapse_id, false)
+            .await
+    }
+
+    async fn deliver(
+        &self,
+        registration: &ApnsDevice,
+        payload: Value,
+        expiration: u64,
+        collapse_id: Option<&str>,
+        activity: bool,
+    ) -> PushOutcome {
         if !valid_apns_token(&registration.token) {
             return PushOutcome::Failed;
         }
@@ -688,15 +742,27 @@ impl ApnsProvider {
         } else {
             "api.push.apple.com"
         };
-        let (mut payload, expiration, collapse_id) = apns_payload(body, gateway_id, notice);
-        if let Some(count) = unread {
-            payload["aps"]["badge"] = json!(count);
-        }
+        let topic = if activity {
+            format!("{}.push-type.liveactivity", self.topic)
+        } else {
+            self.topic.clone()
+        };
         let mut request =
             isahc::Request::post(format!("https://{host}/3/device/{}", registration.token))
                 .header("authorization", format!("bearer {token}"))
-                .header("apns-topic", "dev.zedlink.app")
-                .header("apns-push-type", "alert")
+                .header("apns-topic", topic)
+                .header(
+                    "apns-push-type",
+                    if activity { "liveactivity" } else { "alert" },
+                )
+                .header(
+                    "apns-priority",
+                    if activity && payload["aps"]["event"] != "end" {
+                        "5"
+                    } else {
+                        "10"
+                    },
+                )
                 .header("apns-expiration", expiration.to_string())
                 .header("content-type", "application/json");
         if let Some(id) = collapse_id {
@@ -919,11 +985,16 @@ impl Gateway {
             persisted: Mutex::new(persisted),
             visible_notice_scopes: Mutex::new(HashMap::new()),
             push_failures: Mutex::new(HashMap::new()),
+            activities: Mutex::new(HashMap::new()),
+            web_tests: Mutex::new(HashMap::new()),
+            apns_tests: Mutex::new(HashMap::new()),
             pairing: Mutex::new(None),
             pairing_updates,
             probe_limit: Arc::new(Semaphore::new(16)),
             websocket_limit: Arc::new(Semaphore::new(MAX_WEBSOCKETS)),
             diagram_limit: Arc::new(Semaphore::new(2)),
+            preview_limit: Semaphore::new(2),
+            last_wake: Mutex::new(None),
             shutdown: Arc::new(Notify::new()),
             push_client: IsahcWebPushClient::new().context("Web Push client unavailable")?,
             apns: ApnsProvider::from_environment()?,
@@ -1025,7 +1096,15 @@ impl Gateway {
             return item;
         }
         item["available"] = json!(true);
-        for field in ["instance_id", "epoch", "capabilities", "project"] {
+        for field in [
+            "instance_id",
+            "epoch",
+            "capabilities",
+            "project",
+            "desktop_name",
+            "desktop_os",
+            "remote_workspace",
+        ] {
             if let Some(value) = info.get(field) {
                 item[field] = value.clone();
             }
@@ -1048,6 +1127,7 @@ impl Gateway {
                         let mut summary = json!({});
                         for field in [
                             "thread_id",
+                            "desktop_selected",
                             "title",
                             "status",
                             "agent",
@@ -1241,6 +1321,11 @@ impl Gateway {
                 let revoked = persisted.devices.len() != before;
                 drop(persisted);
                 self.0.push_failures.lock().await.remove(&id);
+                self.0.web_tests.lock().await.remove(&id);
+                self.0.apns_tests.lock().await.remove(&id);
+                if let Some(task) = self.0.activities.lock().await.remove(&id) {
+                    task.abort();
+                }
                 json!({"revoked":revoked})
             }
             _ => json!({"error":"INVALID_REQUEST"}),
@@ -1998,6 +2083,12 @@ async fn notification_unsubscribe(
         );
     }
     *persisted = next;
+    state
+        .0
+        .web_tests
+        .lock()
+        .await
+        .retain(|id, test| *id != device_id || test.endpoint != request.endpoint);
     (StatusCode::OK, Json(json!({"enabled":false})))
 }
 
@@ -2028,7 +2119,18 @@ async fn notification_status(
         .any(|record| {
             record.device_id == device_id && record.subscription.endpoint == request.endpoint
         });
-    (StatusCode::OK, Json(json!({"enabled":enabled})))
+    let last_test = state
+        .0
+        .web_tests
+        .lock()
+        .await
+        .get(&device_id)
+        .filter(|test| enabled && test.endpoint == request.endpoint)
+        .map(|test| test.status);
+    (
+        StatusCode::OK,
+        Json(json!({"enabled":enabled, "last_test":last_test})),
+    )
 }
 
 async fn notification_test(
@@ -2059,6 +2161,81 @@ async fn notification_test(
             Json(json!({"error":"NOTIFICATIONS_DISABLED"})),
         );
     };
+    if request.delay_seconds == 10 {
+        let id = Uuid::new_v4();
+        {
+            let mut tests = state.0.web_tests.lock().await;
+            if tests
+                .get(&device_id)
+                .is_some_and(|test| test.status == "scheduled")
+            {
+                return (
+                    StatusCode::CONFLICT,
+                    Json(json!({"error":"PUSH_TEST_PENDING"})),
+                );
+            }
+            tests.insert(
+                device_id,
+                WebPushTest {
+                    id,
+                    endpoint: request.endpoint,
+                    status: "scheduled",
+                },
+            );
+        }
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            // Recheck ownership and keys after the delay. Revocation and
+            // unsubscribe also invalidate the task if the device re-pairs.
+            let present = state
+                .0
+                .persisted
+                .lock()
+                .await
+                .push_subscriptions
+                .contains(&subscription);
+            {
+                let mut tests = state.0.web_tests.lock().await;
+                if !tests.get(&device_id).is_some_and(|test| test.id == id) {
+                    return;
+                }
+                if !present {
+                    tests.remove(&device_id);
+                    return;
+                }
+            }
+            let result = match state
+                .send_push(
+                    &subscription,
+                    "Your ZedLink background test arrived.",
+                    None,
+                    None,
+                )
+                .await
+            {
+                PushOutcome::Sent => "accepted",
+                PushOutcome::Stale => "expired",
+                PushOutcome::Retry(_) | PushOutcome::Failed => "failed",
+            };
+            if let Some(test) = state
+                .0
+                .web_tests
+                .lock()
+                .await
+                .get_mut(&device_id)
+                .filter(|test| test.id == id)
+            {
+                test.status = result;
+            }
+        });
+        return (StatusCode::ACCEPTED, Json(json!({"scheduled":true})));
+    }
+    if request.delay_seconds != 0 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error":"INVALID_REQUEST"})),
+        );
+    }
     match state
         .send_push(
             &subscription,
@@ -2095,10 +2272,14 @@ async fn apns_status(State(state): State<Gateway>, headers: HeaderMap) -> impl I
         .apns_devices
         .iter()
         .any(|record| record.device_id == device_id);
-    (
-        StatusCode::OK,
-        Json(json!({"supported":state.0.apns.is_some(), "enabled":enabled})),
-    )
+    let mut status = json!({"supported":state.0.apns.is_some(), "enabled":enabled});
+    if let Some(provider) = &state.0.apns {
+        status["topic"] = json!(provider.topic);
+        if let Some((_, result)) = state.0.apns_tests.lock().await.get(&device_id) {
+            status["last_test"] = json!(result);
+        }
+    }
+    (StatusCode::OK, Json(status))
 }
 
 async fn apns_register(
@@ -2128,6 +2309,13 @@ async fn apns_register(
     }
     let token = request.token.to_ascii_lowercase();
     let mut persisted = state.0.persisted.lock().await;
+    if persisted.apns_devices.iter().any(|record| {
+        record.device_id == device_id
+            && record.token == token
+            && record.environment == request.environment
+    }) {
+        return (StatusCode::OK, Json(json!({"enabled":true})));
+    }
     let mut next = persisted.clone();
     next.apns_devices
         .retain(|record| record.device_id != device_id && record.token != token);
@@ -2143,6 +2331,7 @@ async fn apns_register(
         );
     }
     *persisted = next;
+    state.0.apns_tests.lock().await.remove(&device_id);
     (StatusCode::OK, Json(json!({"enabled":true})))
 }
 
@@ -2164,10 +2353,18 @@ async fn apns_unregister(State(state): State<Gateway>, headers: HeaderMap) -> im
         );
     }
     *persisted = next;
+    state.0.apns_tests.lock().await.remove(&device_id);
+    if let Some(task) = state.0.activities.lock().await.remove(&device_id) {
+        task.abort();
+    }
     (StatusCode::OK, Json(json!({"enabled":false})))
 }
 
-async fn apns_test(State(state): State<Gateway>, headers: HeaderMap) -> impl IntoResponse {
+async fn apns_test(
+    State(state): State<Gateway>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> impl IntoResponse {
     let Some(device_id) = state.authorize(&headers).await else {
         return (
             StatusCode::UNAUTHORIZED,
@@ -2196,6 +2393,69 @@ async fn apns_test(State(state): State<Gateway>, headers: HeaderMap) -> impl Int
         );
     };
     let gateway_id = state.0.persisted.lock().await.gateway_id.to_string();
+    if !body.is_empty() {
+        let options = serde_json::from_slice::<Value>(&body).unwrap_or(Value::Null);
+        if options == json!({"delay_seconds":10}) {
+            let id = Uuid::new_v4();
+            let mut tests = state.0.apns_tests.lock().await;
+            if tests
+                .get(&device_id)
+                .is_some_and(|(_, status)| *status == "scheduled")
+            {
+                return (StatusCode::CONFLICT, Json(json!({"error":"TEST_PENDING"})));
+            }
+            tests.insert(device_id, (id, "scheduled"));
+            drop(tests);
+            let gateway = state.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                // Disabling alerts, rotating the registration or revoking the device cancels this test.
+                let current = gateway
+                    .0
+                    .persisted
+                    .lock()
+                    .await
+                    .apns_devices
+                    .contains(&registration);
+                let mut tests = gateway.0.apns_tests.lock().await;
+                if tests.get(&device_id).map(|test| test.0) != Some(id) {
+                    return;
+                }
+                if !current {
+                    tests.remove(&device_id);
+                    return;
+                }
+                drop(tests);
+                let Some(provider) = &gateway.0.apns else {
+                    return;
+                };
+                let outcome = provider
+                    .send(
+                        &registration,
+                        "Background test from your ZedLink gateway.",
+                        &gateway_id,
+                        None,
+                        None,
+                    )
+                    .await;
+                let mut tests = gateway.0.apns_tests.lock().await;
+                if let Some(test) = tests.get_mut(&device_id).filter(|test| test.0 == id) {
+                    test.1 = match outcome {
+                        PushOutcome::Sent => "accepted",
+                        PushOutcome::Stale => "expired",
+                        _ => "failed",
+                    };
+                }
+            });
+            return (StatusCode::OK, Json(json!({"scheduled":true})));
+        }
+        if options != json!({}) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error":"INVALID_REQUEST"})),
+            );
+        }
+    }
     match provider
         .send(
             &registration,
@@ -2247,12 +2507,39 @@ fn apply_device_access(info: &mut Value, read_only: bool) {
         return;
     }
     info["read_only"] = json!(read_only);
+    if !read_only
+        && let Some(items) = info["capabilities"].as_array_mut()
+        && items.iter().any(|item| item == "project.image")
+    {
+        items.push(json!("page.preview"));
+    }
     if read_only && let Some(items) = info["capabilities"].as_array_mut() {
         items.retain(|item| {
             item.as_str().is_some_and(|name| {
                 viewer_method(name) || matches!(name, "thread.snapshot.delta" | "thread.subagents")
             })
         });
+    }
+}
+
+// Queue previews are shared, but only the originating controller gets a mutation handle.
+fn scope_queue_entries(result: &mut Value, device: &str, read_only: bool) {
+    let Some(entries) = result.get_mut("entries").and_then(Value::as_array_mut) else {
+        return;
+    };
+    let prefix = format!("{device}:");
+    for entry in entries.iter_mut().filter_map(Value::as_object_mut) {
+        entry.remove("original_request_id");
+        let native_id = entry.remove("native_request_id");
+        if !read_only
+            && let Some(id) = native_id
+                .as_ref()
+                .and_then(Value::as_str)
+                .and_then(|id| id.strip_prefix(&prefix))
+                .filter(|id| !id.is_empty() && id.len() <= 80)
+        {
+            entry.insert("original_request_id".into(), json!(id));
+        }
     }
 }
 
@@ -2294,10 +2581,12 @@ async fn rpc(State(state): State<Gateway>, headers: HeaderMap, body: Bytes) -> i
     if !matches!(
         method.as_str(),
         "instance.list"
+            | "machine.wake"
             | "notifications.inbox"
             | "notifications.update"
             | "session.resume"
             | "diagram.render"
+            | "page.preview"
             | "instance.info"
             | "thread.list"
             | "thread.create"
@@ -2315,6 +2604,8 @@ async fn rpc(State(state): State<Gateway>, headers: HeaderMap, body: Bytes) -> i
             | "elicitation.respond"
             | "thread.queue"
             | "thread.queue.clear"
+            | "thread.queue.remove"
+            | "thread.queue.prioritize"
             | "thread.edit_review"
             | "thread.edit_review.respond"
             | "terminal.list"
@@ -2341,6 +2632,9 @@ async fn rpc(State(state): State<Gateway>, headers: HeaderMap, body: Bytes) -> i
             | "project.search"
             | "changes.snapshot"
             | "changes.diff"
+            | "project.save"
+            | "changes.git"
+            | "changes.sync"
             | "changes.stage"
             | "changes.unstage"
             | "thread.send"
@@ -2396,6 +2690,16 @@ async fn rpc(State(state): State<Gateway>, headers: HeaderMap, body: Bytes) -> i
     if let Some(object) = request.as_object_mut() {
         object.remove("target_id");
     }
+    if method == "page.preview" {
+        return page_preview::render(
+            &state,
+            target_id.as_deref(),
+            &request["params"],
+            device_id,
+            &original_request_id,
+        )
+        .await;
+    }
     if method == "diagram.render" {
         if state.target(target_id.as_deref()).is_err() {
             return (
@@ -2444,11 +2748,23 @@ async fn rpc(State(state): State<Gateway>, headers: HeaderMap, body: Bytes) -> i
             })),
         );
     }
+    if method == "machine.wake" {
+        let mut last = state.0.last_wake.lock().await;
+        let mut response = json!({"version":1,"request_id":original_request_id});
+        match host::send(&state.0.directory, &request["params"], &mut last) {
+            Ok(()) => response["result"] = json!({"sent":true}),
+            Err(code) => response["error"] = json!({"code":code}),
+        }
+        return (StatusCode::OK, Json(response));
+    }
     if method == "instance.list" {
         let mut result = state
             .instance_list(request["params"]["include_sessions"] == true)
             .await;
         result["read_only"] = json!(read_only);
+        if let Some(policy) = host::policy(&state.0.directory) {
+            result["host"] = policy.summary(read_only);
+        }
         if let Some(targets) = result["targets"].as_array_mut() {
             for target in targets {
                 apply_device_access(target, read_only);
@@ -2665,11 +2981,28 @@ async fn rpc(State(state): State<Gateway>, headers: HeaderMap, body: Bytes) -> i
             | "task.run"
             | "debugger.launch"
             | "debugger.control"
+            | "project.save"
+            | "changes.git"
+            | "changes.sync"
             | "changes.stage"
             | "changes.unstage"
     ) {
         request["request_id"] = json!(format!("{device_id}:{original_request_id}"));
-    } else if method == "request.status" {
+    } else if matches!(
+        method.as_str(),
+        "request.status" | "thread.queue.remove" | "thread.queue.prioritize"
+    ) {
+        if method != "request.status"
+            && (request["params"]["queue_entry_id"].as_u64().is_none()
+                || request["params"]["thread_id"]
+                    .as_str()
+                    .is_none_or(str::is_empty))
+        {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error":"INVALID_REQUEST"})),
+            );
+        }
         let Some(original_send_id) = request["params"]["original_request_id"]
             .as_str()
             .filter(|id| !id.is_empty() && id.len() <= 80)
@@ -2685,6 +3018,11 @@ async fn rpc(State(state): State<Gateway>, headers: HeaderMap, body: Bytes) -> i
     match state.probe(target_id.as_deref(), &request).await {
         Ok(mut response) => {
             response["request_id"] = json!(original_request_id);
+            if method == "thread.queue"
+                && let Some(result) = response.get_mut("result")
+            {
+                scope_queue_entries(result, &device_id.to_string(), read_only);
+            }
             if method == "instance.info"
                 && let Some(result) = response.get_mut("result")
             {
@@ -2881,6 +3219,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn queue_receipts_are_private_to_the_originating_controller() {
+        let mut queue = json!({"entries":[
+            {"native_request_id":"a:own", "queue_entry_id":7},
+            {"native_request_id":"ab:foreign", "original_request_id":"forged"},
+            {"native_request_id":null}
+        ]});
+        let mut viewer = queue.clone();
+        scope_queue_entries(&mut viewer, "a", true);
+        assert_eq!(viewer["entries"], json!([{"queue_entry_id":7},{},{}]));
+        scope_queue_entries(&mut queue, "a", false);
+        assert_eq!(
+            queue["entries"],
+            json!([{"queue_entry_id":7,"original_request_id":"own"},{},{}])
+        );
+        assert!(!viewer_method("thread.queue.clear"));
+    }
+
+    #[test]
     fn viewer_capabilities_match_rpc_access() {
         let mut info = json!({"capabilities":["thread.send","thread.snapshot","thread.snapshot.delta","approval.respond","thread.approvals","future.action"]});
         apply_device_access(&mut info, true);
@@ -2896,6 +3252,7 @@ mod tests {
         assert!(!viewer_method("project.image"));
         assert!(!viewer_method("future.action"));
         assert!(!viewer_method("thread.queue.remove"));
+        assert!(!viewer_method("thread.queue.prioritize"));
     }
 
     #[test]
@@ -2953,6 +3310,7 @@ mod tests {
         assert!(!valid_apns_token("ab/../device"));
         assert!(!valid_apns_token(&"ab".repeat(257)));
         let provider = ApnsProvider {
+            topic: "dev.zedlink.app".into(),
             team_id: "ABCDEFGHIJ".into(),
             key_id: "KLMNOPQRST".into(),
             key_pem: ES256KeyPair::generate().to_pem()?,

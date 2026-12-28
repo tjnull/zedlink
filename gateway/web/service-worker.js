@@ -1,6 +1,6 @@
 "use strict";
 
-const SHELL_CACHE = "zedlink-shell-v105";
+const SHELL_CACHE = "zedlink-shell-v111";
 const SHELL = [
   "/",
   "/style.css",

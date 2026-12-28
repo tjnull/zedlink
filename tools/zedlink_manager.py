@@ -7,6 +7,8 @@ import fcntl
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import ipaddress
+import plistlib
+import shlex
 import json
 import os
 from pathlib import Path
@@ -146,6 +148,8 @@ def has_native_zedlink_settings(data: dict) -> bool:
 
 
 def desktop_launcher_path() -> Path:
+    if sys.platform == "darwin":
+        return Path.home() / "Applications/ZedLink — Patched Zed.command"
     base = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local/share"))
     return base / "applications" / DESKTOP_ENTRY_NAME
 
@@ -232,6 +236,11 @@ def install_desktop_launcher(path: Path | None = None) -> Path:
     if destination.exists() and DESKTOP_ENTRY_MARKER not in destination.read_text(encoding="utf-8"):
         raise ValueError(f"desktop entry already exists and is not managed by ZedLink: {destination}")
     launcher = ROOT / "tools/launch_patched_zed.py"
+    if sys.platform == "darwin":
+        command = shlex.join([sys.executable, str(launcher)])
+        write_private_text(destination, f"#!/bin/sh\n# {DESKTOP_ENTRY_MARKER}\nexec {command}\n")
+        destination.chmod(0o700)
+        return destination
     icon = ROOT / "gateway/web/icons/icon-512.png"
     contents = "\n".join((
         "[Desktop Entry]",
@@ -442,8 +451,14 @@ def tailscale_connection_checks(data: dict | None) -> dict:
     except (OSError, subprocess.SubprocessError, ValueError, KeyError):
         report("https", "fail", "HTTPS discovery failed; no pairing request was sent")
     try:
-        timer = subprocess.run(["systemctl", "--user", "is-enabled", "--quiet", RENEWAL_TIMER], timeout=5, capture_output=True).returncode == 0
-        active = subprocess.run(["systemctl", "--user", "is-active", "--quiet", RENEWAL_TIMER], timeout=5, capture_output=True).returncode == 0
+        if sys.platform == "darwin":
+            label, path, _ = mac_agent("renew-certificates")
+            timer = path.is_file()
+            active = subprocess.run(["launchctl", "print", f"gui/{os.getuid()}/{label}"],
+                                    timeout=5, capture_output=True).returncode == 0
+        else:
+            timer = subprocess.run(["systemctl", "--user", "is-enabled", "--quiet", RENEWAL_TIMER], timeout=5, capture_output=True).returncode == 0
+            active = subprocess.run(["systemctl", "--user", "is-active", "--quiet", RENEWAL_TIMER], timeout=5, capture_output=True).returncode == 0
         report("renewal", "pass" if timer and active else "warn",
                "Automatic renewal enabled and timer active" if timer and active else "Renewal timer enabled but inactive" if timer else "Automatic renewal not enabled")
     except (OSError, subprocess.SubprocessError): report("renewal", "unknown", "Renewal timer unavailable")
@@ -1032,6 +1047,51 @@ def write_private_text(path: Path, content: str) -> None:
             temporary.unlink()
 
 
+def mac_agent(action: str) -> tuple[str, Path, dict]:
+    if action not in ("renew-certificates", "start-gateway"):
+        raise ValueError("Unsupported login agent")
+    label = "dev.zedlink." + action
+    path = Path.home() / "Library/LaunchAgents" / (label + ".plist")
+    environment = {"PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"}
+    if "XDG_CONFIG_HOME" in os.environ:
+        environment["XDG_CONFIG_HOME"] = os.environ["XDG_CONFIG_HOME"]
+    settings = dict(Label=label, RunAtLoad=True, EnvironmentVariables=environment,
+                    ProgramArguments=[sys.executable, str(Path(__file__).resolve()), action],
+                    ZedLinkManaged=True)
+    if action == "renew-certificates":
+        settings["StartInterval"] = 86400
+    return label, path, settings
+
+
+def manage_mac_agent(action: str, operation: str) -> None:
+    if sys.platform != "darwin" or operation not in {"install", "remove", "status"}:
+        raise ValueError("Login agents require macOS")
+    label, path, settings = mac_agent(action)
+    domain = f"gui/{os.getuid()}"
+    service = f"{domain}/{label}"
+    loaded = subprocess.run(["launchctl", "print", service], capture_output=True).returncode == 0
+    if operation == "status":
+        print(f"{label} installed={path.is_file()} loaded={loaded}")
+        return
+    if path.is_symlink() or (loaded and not path.exists()):
+        raise ValueError(f"Refusing to change an unmanaged login agent: {label}")
+    if path.exists():
+        old = plistlib.loads(path.read_bytes())
+        if old.get("Label") != label or old.get("ZedLinkManaged") is not True:
+            raise ValueError(f"Refusing to change an unmanaged login agent: {path}")
+    if operation == "remove":
+        if loaded:
+            subprocess.run(["launchctl", "bootout", service], check=True)
+        path.unlink(missing_ok=True)
+        return
+    if loaded:
+        if settings != old:
+            raise ValueError("Remove the existing login agent before changing its installation.")
+        return
+    write_private_text(path, plistlib.dumps(settings).decode("utf-8"))
+    subprocess.run(["launchctl", "bootstrap", domain, str(path)], check=True)
+
+
 def install_certificate_renewal(data: dict) -> None:
     tailscale_routes = [route for route in data["routes"]
                         if route["enabled"] and route["provider"] == "tailscale"]
@@ -1042,6 +1102,9 @@ def install_certificate_renewal(data: dict) -> None:
         healthy, detail = certificate_health(Path(route["cert"]), Path(route["key"]), hostname, require_trust=True)
         if not healthy:
             raise ValueError(f"set up the {route['label']} certificate first: {detail}")
+    if sys.platform == "darwin":
+        manage_mac_agent("renew-certificates", "install")
+        return
     service_path, timer_path = renewal_unit_paths()
     manager = systemd_quote(str(Path(__file__).resolve()))
     python = systemd_quote(sys.executable)
@@ -1077,6 +1140,9 @@ WantedBy=timers.target
 
 
 def certificate_renewal_status(data: dict) -> None:
+    if sys.platform == "darwin":
+        manage_mac_agent("renew-certificates", "status")
+        return
     service_path, timer_path = renewal_unit_paths()
     enabled = subprocess.run(
         ["systemctl", "--user", "is-enabled", "--quiet", RENEWAL_TIMER]).returncode == 0
@@ -1096,6 +1162,9 @@ def certificate_renewal_status(data: dict) -> None:
 
 
 def remove_certificate_renewal() -> None:
+    if sys.platform == "darwin":
+        manage_mac_agent("renew-certificates", "remove")
+        return
     service_path, timer_path = renewal_unit_paths()
     subprocess.run(
         ["systemctl", "--user", "disable", "--now", RENEWAL_TIMER],
@@ -1620,6 +1689,8 @@ def update_automation(data: dict, action: str, identifier: str | None) -> None:
         elif action == "include-project":
             excluded.discard(root)
         elif action == "share-new":
+            if root.startswith("/.zedlink-remote-v1/"):
+                raise ValueError("Use /remote-control in each remote conversation.")
             if root in excluded or not policy["reconnect"]:
                 raise ValueError("Enable project reconnection before automatic sharing.")
             share_new.add(root)
@@ -1651,8 +1722,15 @@ def apply_projects(data: dict) -> None:
 
 
 def add_project(data: dict, project_root: str) -> None:
-    root = Path(project_root).expanduser().resolve(strict=True)
-    if not root.is_dir() or root == Path(root.anchor):
+    if project_root.startswith("/.zedlink-remote-v1/"):
+        state = Path(data["state_dir"])
+        if not re.fullmatch(r"/\.zedlink-remote-v1/remote-[a-zA-Z0-9_-]{0,32}-[0-9a-f]{24}", project_root) or \
+                project_root not in open_projects(state, read_automation(state)):
+            raise ValueError("Select a remote workspace currently advertised by patched Zed.")
+        root = Path(project_root)
+    else:
+        root = Path(project_root).expanduser().resolve(strict=True)
+    if not project_root.startswith("/.zedlink-remote-v1/") and (not root.is_dir() or root == Path(root.anchor)):
         raise ValueError("choose a project directory")
     identifier = "project-" + hashlib.sha256(os.fsencode(root)).hexdigest()[:16]
     target = {"id": identifier, "label": root.name, "project_root": str(root)}
@@ -1661,10 +1739,24 @@ def add_project(data: dict, project_root: str) -> None:
     apply_projects(updated)
 
 
+def set_workspace_access(data: dict, identifier: str, controls: set[str]) -> None:
+    target = next((target for target in data["targets"] if target["id"] == identifier), None)
+    root = project_path(data, target) if target else None
+    if not root or root.startswith("/.zedlink-remote-v1/") or controls - {"edit", "git", "sync"}:
+        raise ValueError("Choose a registered local project and one or more supported controls.")
+    parent = Path(target["probe"]).parent
+    private_directory(parent)
+    write_private_text(parent / "workspace-access.json", json.dumps({
+        "project_root": root, "edit": "edit" in controls, "git": "git" in controls, "sync": "sync" in controls,
+    }))
+
+
 def remove_project(data: dict, identifier: str) -> None:
     target = next((item for item in data["targets"] if item["id"] == identifier), None)
     if not target or not target.get("project_root"):
         raise ValueError("Choose a registered additional project. Refresh the list and try again.")
+    if not target["project_root"].startswith("/.zedlink-remote-v1/"):
+        set_workspace_access(data, identifier, set())
     updated = validate({**data, "targets": [item for item in data["targets"] if item["id"] != identifier]})
     policy = read_automation(Path(data["state_dir"]))
     for key in ("excluded", "share_new"):
@@ -1833,6 +1925,57 @@ def revoke_device(state: Path, identifier: str) -> None:
         raise ValueError("device is no longer paired")
 
 
+def memory_report(proc: Path = Path("/proc")) -> list[str]:
+    """Read Linux counters only. Never collect command lines, environment or project names."""
+    def counters(path: Path) -> dict[str, int]:
+        return {key: int(value) // 1024 for key, value in re.findall(
+            r"^(\w+):\s+(\d+) kB$", path.read_text(errors="replace"), re.MULTILINE)}
+
+    try:
+        system = counters(proc / "meminfo")
+        available, total = system["MemAvailable"], system["MemTotal"]
+        free_swap, swap = system["SwapFree"], system["SwapTotal"]
+        processes = list(proc.glob("[0-9]*"))
+    except (OSError, KeyError):
+        return ["INFO  Linux memory counters unavailable"]
+    lines = [f"INFO  RAM available {available}/{total} MiB, swap free {free_swap}/{swap} MiB"]
+    if total and available * 10 <= total and (not swap or free_swap * 10 <= swap):
+        lines.append("WARN  Low memory. Save work and pause heavy tasks before starting another build.")
+    for task in sorted(processes):
+        try:
+            if not task.name.isdecimal() or task.stat().st_uid != os.getuid():
+                continue
+            name = (task / "comm").read_text(errors="replace").strip()
+            if name not in {"zed", "zedlink-gateway"}:
+                continue
+            usage = counters(task / "status")
+            if "VmRSS" not in usage:
+                continue
+            lines.append(f"INFO  {name} PID {task.name} resident {usage['VmRSS']} MiB, "
+                         f"swap {usage.get('VmSwap', 0)} MiB, peak resident {usage.get('VmHWM', 0)} MiB")
+        except OSError:
+            continue  # Process exited or /proc visibility is restricted.
+    return lines
+
+
+def recent_zed_memory_events() -> list[str]:
+    # Ask the journal to select only nohang's victim records, never its command-line dumps.
+    pattern = rf"^ *PID: +[0-9]+, name: zed, state: .*EUID: {os.getuid()},"
+    try:
+        result = subprocess.run(
+            ["journalctl", "--no-pager", "--quiet", "-t", "nohang", "--since", "24 hours ago",
+             "-o", "short-iso", "-n", "3", "--grep", pattern],
+            capture_output=True, text=True, timeout=3)
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    events = []
+    for line in result.stdout.splitlines():
+        record = re.match(r"^([0-9T:+-]+) .* nohang\[\d+\]: +PID: +(\d+), name: zed, state:", line)
+        if record:
+            events.append(f"WARN  {record[1]} nohang selected Zed PID {record[2]} under memory pressure")
+    return events
+
+
 def diagnose(data: dict) -> None:
     state = Path(data["state_dir"])
     failures = 0
@@ -1843,6 +1986,9 @@ def diagnose(data: dict) -> None:
         if not ok:
             failures += 1
 
+    if sys.platform.startswith("linux"):
+        for line in memory_report() + recent_zed_memory_events():
+            print(line)
     report(Path(data["project_root"]).is_dir(), "Project", data["project_root"])
     report(state.is_dir() and not state.is_symlink() and state.stat().st_mode & 0o077 == 0,
            "Private state", "directory exists with private permissions")
@@ -2128,26 +2274,109 @@ def gateway_status(data: dict) -> dict:
     }
 
 
+APNS_FIELDS = ("KEY_FILE", "TEAM_ID", "KEY_ID", "TOPIC")
+
+
+def apns_environment(state: Path, settings: dict | None = None) -> dict:
+    environment = os.environ.copy()
+    if settings is None:
+        path = state / "apns.json"
+        # Explicit service configuration wins as a unit. Never mix two signing identities.
+        if "ZEDLINK_APNS_KEY_FILE" in environment or not path.exists():
+            return environment
+        if path.is_symlink() or not path.is_file() or path.stat().st_mode & 0o077:
+            raise ValueError("APNs settings must be a private file (0600)")
+        settings = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(settings, dict) or set(settings) != set(APNS_FIELDS) or not all(
+            isinstance(value, str) and value for value in settings.values()):
+        raise ValueError("Invalid APNs settings. Run configure-apns again.")
+    key = Path(settings["KEY_FILE"])
+    if not key.is_absolute() or key.is_symlink() or not key.is_file() or key.stat().st_mode & 0o077:
+        raise ValueError("Use a private Apple signing key file (0600) outside the project.")
+    if key.resolve().is_relative_to(ROOT.resolve()):
+        raise ValueError("Keep the Apple signing key outside the source tree.")
+    for name in APNS_FIELDS:
+        environment["ZEDLINK_APNS_" + name] = settings[name]
+    return environment
+
+
+def check_apns(environment: dict) -> None:
+    if not environment.get("ZEDLINK_APNS_KEY_FILE"):
+        raise ValueError("Apple Push is not configured. Run configure-apns first.")
+    if not GATEWAY.is_file():
+        raise ValueError("Build the gateway before checking APNs.")
+    result = subprocess.run([GATEWAY, "check-apns"], env=environment, capture_output=True)
+    if result.returncode:
+        raise ValueError("APNs signing check failed. Check the updated gateway, Apple .p8 key, team ID, key ID and app bundle ID.")
+
+
+def configure_host(state: Path) -> None:
+    """Change what a paired device can see and wake. No network traffic during setup."""
+    metrics = sys.platform.startswith("linux") and input(
+        "Show Linux memory use and one-minute load to paired devices? [y/N] ").strip().lower() == "y"
+    name = input("Name of a computer on this LAN to wake (blank disables Wake-on-LAN): ").strip()
+    target = None
+    if name:
+        if not name.isprintable() or len(name) > 48:
+            raise ValueError("Use a name up to 48 printable characters.")
+        value = input("Ethernet address of that computer (xx:xx:xx:xx:xx:xx): ").strip()
+        if not re.fullmatch(r"(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}", value):
+            raise ValueError("Expected six hexadecimal octets.")
+        mac = list(bytes.fromhex(value.replace(":", "")))
+        if mac[0] & 1 or not any(mac):
+            raise ValueError("Expected an individual Ethernet address.")
+        target = dict(name=name, id=str(uuid.uuid4()), mac=mac)
+    private_directory(state)
+    private_directory(state / "gateway")
+    write_private_text(state / "gateway/host.json", json.dumps(dict(metrics=metrics, wake=target)))
+    print("Saved host settings. Only control devices can request a wake packet.")
+
+
+def configure_apns(state: Path) -> None:
+    private_directory(state)
+    print("Use the Apple Push Notifications signing key for your iOS app. Enter a file path only.")
+    settings = {
+        "KEY_FILE": str(Path(input("Absolute path to the private .p8 file: ").strip()).expanduser()),
+        "TEAM_ID": input("Apple team ID: ").strip(),
+        "KEY_ID": input("Apple key ID: ").strip(),
+        "TOPIC": input("Signed app bundle ID [dev.zedlink.app]: ").strip() or "dev.zedlink.app",
+    }
+    check_apns(apns_environment(state, settings))
+    write_private_text(state / "apns.json", json.dumps(settings))
+    print("Local signing passed. Saved the key path and IDs only. Restart the gateway and test on the phone.")
+    if "ZEDLINK_APNS_KEY_FILE" in os.environ:
+        print("The existing APNs service environment takes precedence over saved settings.")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("quick-setup", "configure", "tailscale-setup",
+    parser.add_argument("action", choices=("configure-host", "install-login", "remove-login", "login-status", "quick-setup", "configure", "tailscale-setup",
                                            "tailscale-check", "tailscale-check-json", "tailscale-repair",
                                            "install-renewal", "renewal-status",
                                            "renew-certificates", "remove-renewal",
-                                           "manage-routes", "manage-targets", "add-project", "remove-project", *AUTOMATION_ACTIONS,
+                                           "manage-routes", "manage-targets", "workspace-access", "add-project", "remove-project", *AUTOMATION_ACTIONS,
                                            "check-routes", "status", "status-json", "start-zed",
-                                           "start-gateway", "restart-gateway", "stop-gateway",
+                                           "start-gateway", "restart-gateway", "stop-gateway", "configure-apns", "check-apns",
                                            "start-gateway-detached", "restart-gateway-detached",
                                            "install-launcher", "remove-launcher",
                                            "install-cli", "remove-cli",
                                            "pair", "pair-browser", "pair-terminal", "pair-primary", "pair-primary-terminal",
                                            "devices", "devices-json", "view-device", "control-device", "revoke",
-                                           "revoke-device", "diagnose", "repair",
+                                           "revoke-device", "diagnose", "memory", "repair",
                                            "save-connection", "select-connection",
                                            "detect-connection", "check-connection"))
     parser.add_argument("project_root", nargs="?")
     args = parser.parse_args()
     try:
+        if args.action in {"install-login", "remove-login", "login-status"}:
+            if args.action == "install-login":
+                validate(read_config())
+            manage_mac_agent("start-gateway", args.action.replace("-login", "").replace("login-", ""))
+            return
+        if args.action == "memory":
+            for line in memory_report() + recent_zed_memory_events():
+                print(line)
+            return
         if args.action == "configure":
             configure()
             return
@@ -2189,7 +2418,14 @@ def main() -> None:
             raise ValueError("setup is not configured; run 'ZedLink: Configure' first")
         data = validate(read_config())
         state = Path(data["state_dir"])
-        if args.action == "manage-routes":
+        if args.action == "configure-host":
+            configure_host(state)
+        elif args.action == "configure-apns":
+            configure_apns(state)
+        elif args.action == "check-apns":
+            check_apns(apns_environment(state))
+            print("Local APNs signing passed. Check delivery on the signed iPhone app.")
+        elif args.action == "manage-routes":
             manage_routes(data)
         elif args.action == "install-renewal":
             install_certificate_renewal(data)
@@ -2200,6 +2436,18 @@ def main() -> None:
             print(f"Renewed {renewed} Tailscale certificate(s).")
         elif args.action == "remove-renewal":
             remove_certificate_renewal()
+        elif args.action == "workspace-access":
+            with project_update(state):
+                data = validate(read_config())
+                for target in data["targets"]:
+                    print(f"{target['id']}  {target['label']}")
+                identifier = args.project_root or prompt_value("Target ID")
+                print("This applies to paired controllers on this project. Editing can change source files.")
+                print("Git runs local hooks. Sync can publish commits or merge from origin.")
+                value = prompt_value("Type edit, git, sync (comma separated), or off to revoke")
+                controls = set() if value == "off" else {item.strip() for item in value.split(",")}
+                set_workspace_access(data, identifier, controls)
+                print("Permissions saved. Reconnect to refresh the available controls.")
         elif args.action == "manage-targets":
             manage_targets(data)
         elif args.action in ("add-project", "remove-project", *AUTOMATION_ACTIONS):
@@ -2308,6 +2556,9 @@ def main() -> None:
                 raise ValueError("build gateway first (ZedLink: Install / build)")
             for directory in (state, state / "gateway"):
                 private_directory(directory)
+            environment = apns_environment(state)
+            if "ZEDLINK_APNS_KEY_FILE" in environment:
+                check_apns(environment)
             if args.action == "restart-gateway" and stop_gateway(state):
                 print("Stopped the existing ZedLink gateway.")
             status, _, paired = local_gateway_status(state)
@@ -2319,8 +2570,8 @@ def main() -> None:
                 raise ValueError("Local gateway status unknown. Check the admin socket before starting.")
             listener_file = write_listener_file(data)
             target_file = write_target_file(data)
-            os.execv(str(GATEWAY), [str(GATEWAY), "serve-targets", str(listener_file),
-                                    str(target_file), str(state / "gateway")])
+            os.execve(str(GATEWAY), [str(GATEWAY), "serve-targets", str(listener_file),
+                                     str(target_file), str(state / "gateway")], environment)
         elif args.action in ("start-gateway-detached", "restart-gateway-detached"):
             foreground_action = args.action.removesuffix("-detached")
             request_gateway_start(state, foreground_action)
