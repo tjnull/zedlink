@@ -22,6 +22,10 @@ The current iOS and Android source can display fenced Mermaid charts and layouts
 
 This source update needs an iOS 17+ phone, a paired watchOS 10+ Watch for the companion, and Xcode with both platform SDKs. Enable the App Group `group.dev.zedlink.app` on the phone and Share extension provisioning profiles. Sign the app and its three embedded products. The earlier simulator result above covers a previous version.
 
+[Mac compilation status for 1.0.26 (27)](iOS-Release-1.0.26.md): all four targets
+compile into native objects. Full Xcode tests, signed packaging and TestFlight
+delivery remain blocked in that execution session.
+
 | Feature | How to try it |
 | --- | --- |
 | [Live Activities](#lock-screen-progress) | Choose **Follow on Lock Screen** in each running conversation. Each turn gets a number. Stop individual activities from the conversation or Settings. |
@@ -312,7 +316,11 @@ To check mirroring:
 3. lock the iPhone and keep the paired watch unlocked and on your wrist; and
 4. check **Watch app → Notifications → ZedLink** if it remains on the phone.
 
-The operating system chooses whether an alert appears on iPhone or Watch. ZedLink does not include a dedicated watch app. Local alerts require incoming updates. Background push is optional and needs separate provider configuration and physical validation.
+The operating system chooses whether an alert appears on iPhone or Watch. The
+1.0.26 candidate also includes the optional summary companion described above;
+its device synchronization remains unverified. Local alerts require incoming
+updates. Background push is optional and needs separate provider configuration
+and physical validation.
 
 ### Optional background push
 
