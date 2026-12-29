@@ -745,7 +745,16 @@ struct AddConnectionView: View {
     @Environment(\.dismiss) private var dismiss
     @EnvironmentObject private var profiles: ProfileStore
     @EnvironmentObject private var session: SessionManager
-    @Binding var draft: ConnectionDraft
+    // Keep keyboard edits inside the sheet. Writing every character through the
+    // root TabView can render an older value back into the focused text field.
+    @Binding private var retainedDraft: ConnectionDraft
+    @State private var draft: ConnectionDraft
+
+    init(draft: Binding<ConnectionDraft>) {
+        _retainedDraft = draft
+        _draft = State(initialValue: draft.wrappedValue)
+    }
+
     private var name: String { get { draft.name } nonmutating set { draft.name = newValue } }
     private var route: RouteKind { get { draft.route } nonmutating set { draft.route = newValue } }
     private var endpoint: String { get { draft.endpoint } nonmutating set { draft.endpoint = newValue } }
@@ -876,6 +885,7 @@ struct AddConnectionView: View {
             }
             .navigationTitle(draft.editing ? "Edit connection" : "Add connection").navigationBarTitleDisplayMode(.inline)
             .interactiveDismissDisabled(busy)
+            .onDisappear { retainedDraft = draft }
             .onChange(of: endpoint) { _, _ in observedID = "" }
             .onChange(of: expectedID) { _, _ in
                 if !observedID.isEmpty { issue = identityIssue }

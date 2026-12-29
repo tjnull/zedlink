@@ -62,7 +62,10 @@ jobs:
             exit 0
           fi
           python3 tools/test_ios_companions.py "$app"
-          find "$app" -name extract.actionsdata -exec wc -c {} +
+          # Keep the compiled shortcut declarations for diagnosing Xcode's
+          # training logs alongside the simulator screenshots.
+          mkdir -p /tmp/zedlink-preview-metadata
+          cp "$app/Metadata.appintents/extract.actionsdata" /tmp/zedlink-preview-metadata/
       - name: Export UI test screenshots
         if: always()
         run: |
@@ -75,6 +78,7 @@ jobs:
         with:
           name: zedlink-ios-sessions-preview
           path: |
+            /tmp/zedlink-preview-metadata
             /tmp/zedlink-preview-attachments
             /tmp/zedlink-preview-tests.xcresult
           retention-days: 2

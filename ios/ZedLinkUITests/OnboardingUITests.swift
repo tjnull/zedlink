@@ -73,13 +73,13 @@ final class OnboardingUITests: XCTestCase {
         XCTAssertTrue(endpoint.waitForExistence(timeout: 5))
         let address = "https://demo.invalid"
         endpoint.tap()
-        // Send short sequences to the URL keyboard, then verify the initial draft
-        // independently of the value restored on reopening.
-        for part in ["https", "://", "demo", ".", "in", "va", "lid"] {
-            endpoint.typeText(part)
-        }
+        // Check both fast text entry and repeated punctuation on the URL keyboard.
+        endpoint.typeText("https")
+        for character in "://" { endpoint.typeText(String(character)) }
+        endpoint.typeText("demo.invalid")
         XCTAssertEqual(endpoint.value as? String, address)
         app.buttons["Close"].tap()
+        XCTAssertTrue(endpoint.waitForNonExistence(timeout: 5))
         app.tabBars.buttons["Settings"].tap()
         app.tabBars.buttons["Connections"].tap()
         app.buttons["add-connection"].tap()
