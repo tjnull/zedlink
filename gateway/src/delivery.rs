@@ -136,7 +136,8 @@ impl Gateway {
                     return;
                 };
                 let now = unix_seconds();
-                if now < notice.created
+                if !self.visible_to(&device.policy, &notice.scope.target)
+                    || now < notice.created
                     || now - notice.created >= notice.kind.push_lifetime()
                     || device.read.contains(&notice.id)
                     || !destination.registered(&state)
@@ -150,6 +151,7 @@ impl Gateway {
                     .iter()
                     .filter(|event| {
                         visible.contains_key(&event.scope)
+                            && self.visible_to(&device.policy, &event.scope.target)
                             && !event.expired(now)
                             && !device.read.contains(&event.id)
                     })
@@ -184,7 +186,9 @@ impl Gateway {
             if matches!(outcome, PushOutcome::Sent) {
                 return;
             }
-            *self.0.push_failures.lock().await.entry(id).or_default() += 1;
+            if outcome.retry_delay(attempt).is_none() {
+                *self.0.push_failures.lock().await.entry(id).or_default() += 1;
+            }
             match outcome {
                 PushOutcome::Stale => {
                     let mut state = self.0.persisted.lock().await;
@@ -216,6 +220,12 @@ mod tests {
     use super::*;
     #[test]
     fn retry_is_bounded_and_only_for_explicit_provider_rejections() {
+        assert_eq!(
+            provider_retry(Some("12")).retry_delay(0),
+            Some(Duration::from_secs(12))
+        );
+        assert_eq!(provider_retry(Some("45")).retry_delay(0), None);
+        assert_eq!(provider_retry(Some("unknown")).retry_delay(0), None);
         let rejection = PushOutcome::Retry(Duration::from_secs(10));
         assert_eq!(rejection.retry_delay(0), Some(Duration::from_secs(10)));
         assert_eq!(rejection.retry_delay(1), None);

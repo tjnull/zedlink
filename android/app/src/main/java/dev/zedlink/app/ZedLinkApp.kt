@@ -974,7 +974,13 @@ private fun Messages(snapshot: ThreadSnapshot, model: ZedLinkViewModel, searchOp
             val meta = snapshot.entryMeta.getOrNull(index)
             item(key = absoluteIndex) {
                 val question = model.state.elicitations.firstOrNull { it.id == meta?.elicitationId }
+                val call = meta?.callId
                 if (question != null) ElicitationCard(question, model)
+                else if (call != null && meta?.outputAvailable == true && "thread.tool_output" in model.state.capabilities) {
+                    androidx.compose.runtime.key(snapshot.instanceId, snapshot.epoch, snapshot.threadId, call) {
+                        ToolCard(NativeEntry.parse(markdown)) { model.toolOutput(snapshot, call) }
+                    }
+                }
                 else Message(NativeEntry.parse(markdown), activeThinking && index == snapshot.entries.lastIndex)
                 if (model.state.live && !model.state.readOnly) {
                     val scope = projectAccessScope(model.state)
@@ -1108,8 +1114,11 @@ private fun EditReviewCard(review: NativeEditReview, model: ZedLinkViewModel) {
     val enabled = model.state.live && review.matches(model.state.snapshot) && "thread.edit_review.respond" in model.state.capabilities
     Column(Modifier.fillMaxWidth().background(Surface).border(1.dp, Line).padding(14.dp)) {
         Text("REVIEW AGENT EDITS", style = monoLabel())
-        Text(review.summary, color = Muted)
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+        if (review.undoToken != null) {
+            TextButton(enabled = enabled, onClick = { model.resolveEditReview(review, "undo_reject") }) { Text("Undo rejection") }
+        }
+        if (review.changedFiles > 0) Text(review.summary, color = Muted)
+        if (review.changedFiles > 0) Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
             TextButton(enabled = enabled, onClick = { model.resolveEditReview(review, "reject_all") }) { Text("REJECT ALL") }
             Button(enabled = enabled, onClick = { model.resolveEditReview(review, "keep_all") }, shape = androidx.compose.ui.graphics.RectangleShape) { Text("KEEP ALL") }
         }
@@ -1191,7 +1200,7 @@ internal fun Message(entry: NativeEntry, thinkingLive: Boolean = false) {
 }
 
 @Composable
-private fun ToolCard(entry: NativeEntry) {
+private fun ToolCard(entry: NativeEntry, fetch: (suspend () -> String)? = null) {
     var expanded by rememberSaveable { mutableStateOf(false) }
     val (icon, tint) = when (entry.toolStatus) {
         "Completed" -> Icons.Default.CheckCircle to Green
@@ -1215,7 +1224,15 @@ private fun ToolCard(entry: NativeEntry) {
             }
             Icon(if (expanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore, null, tint = Muted)
         }
-        if (expanded) SelectionContainer { MarkdownLikeText(entry.body, Modifier.padding(vertical = 8.dp)) }
+        if (expanded && fetch != null) {
+            var output by remember(entry.toolStatus) { mutableStateOf("Loading output…") }
+            LaunchedEffect(entry.toolStatus) {
+                output = try { fetch().ifBlank { "No output yet" } }
+                    catch (cancel: kotlinx.coroutines.CancellationException) { throw cancel }
+                    catch (_: Exception) { "Output unavailable. Collapse and reopen to retry." }
+            }
+            SelectionContainer { Text(output, Modifier.padding(vertical = 8.dp), fontFamily = FontFamily.Monospace) }
+        } else if (expanded) SelectionContainer { MarkdownLikeText(entry.body, Modifier.padding(vertical = 8.dp)) }
     }
 }
 

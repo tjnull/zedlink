@@ -16,10 +16,10 @@ The mobile clients are source changes pending native validation. Two separate TL
 | Environment | Current status |
 | --- | --- |
 | Patched Zed on Linux | Local native and browser tests passed. |
-| Patched Zed on macOS | Experimental Unix build, launcher and login agents. No Mac build or live Mac session has been verified. |
-| Native Windows Zed | Unsupported. The bridge is compiled only for Unix and the gateway uses Unix domain sockets. |
+| Patched Zed on macOS | Experimental Unix build, launcher and login agents. [macOS 15 gateway tests passed](https://github.com/tjnull/zedlink/actions/runs/52230528724/job/161517083580). Full editor and device verification is pending. |
+| Native Windows Zed | Experimental AF_UNIX bridge. [Windows gateway tests passed](https://github.com/tjnull/zedlink/actions/runs/52230528724/job/161517084038). Windows editor build and runtime tests pending. |
 | Linux Zed inside WSL 2 | PowerShell launcher available. WSL and GUI operation still need a Windows test. |
-| SSH, WSL and container projects opened inside patched Zed | Experimental support for explicitly shared live conversations in single-root remote workspaces. Real remote hosts still need validation. |
+| SSH, WSL and container projects opened inside patched Zed | Experimental support for explicitly shared live conversations in single-root remote workspaces. A Linux editor connected over SSH to a disposable Fedora container. Separate machines, WSL and the Dev Container transport still need verification. |
 | Standard Zed without the patch | Cannot expose an existing native thread through this bridge. |
 
 ### macOS host
@@ -49,7 +49,19 @@ The launcher runs the Linux manager inside the selected distribution. Verify the
 
 ### Native Windows build status
 
-The gateway enables vendored OpenSSL on Windows for the Web Push dependency. An offline Linux cross-check for `x86_64-pc-windows-gnu` built the Windows libraries with MinGW and reached the gateway code. The build still fails on Unix sockets, socket file checks and Unix permission APIs. The Zed bridge itself is gated by `cfg(unix)`. A Windows port needs private per-user communication and equivalent checks on the gateway state, signing keys and admin endpoint. Keep the existing access checks in place while porting.
+The gateway built with vendored OpenSSL on Windows Server 2025. The hosted test initialized a private profile and verified local IPC, HTTPS pairing, role persistence across restart and revocation with the editor offline. The separate Zed editor cross-check stopped at an uncached FlatBuffers dependency. A Windows editor launch and phone round trip remain unverified.
+
+For native testing use PowerShell 7.2+, NTFS, a short private state path and Windows AF_UNIX support. With Windows builds at the standard debug paths, use a fresh test project and a trusted private TLS certificate. The launcher provisions one isolated profile and a single local project. Use a second console for management.
+
+```powershell
+./tools/Start-ZedLinkNative.ps1 Initialize -Project C:\TestProject -Bind 127.0.0.1:44679 -Certificate C:\Private\tls.crt -PrivateKey C:\Private\tls.key
+./tools/Start-ZedLinkNative.ps1 Start
+./tools/Start-ZedLinkNative.ps1 Devices
+./tools/Start-ZedLinkNative.ps1 Pair
+./tools/Start-ZedLinkNative.ps1 Stop
+```
+
+Loopback limits this example to the desktop. For a phone use an authorized private bind and matching trusted HTTPS hostname. Explicitly expose the intended session in Zed. The Unix desktop catalog and login manager are separate from the Windows launcher.
 
 ### Remote workspaces
 
@@ -82,3 +94,17 @@ App lock is optional on iOS and Android 11 or later. It requests biometrics or d
 Run `python3 tools/zedlink_manager.py configure-host` on an always-on gateway. The Linux memory percentage and one-minute load average are optional. Load average reflects queued and active work.
 
 To wake another computer on the same LAN, enter its name and Ethernet address at the desktop prompt. Only one target is supported per gateway. Leave the name blank to turn off wake requests. A paired controller can confirm the wake action under **Machines**. The gateway sends a fixed UDP broadcast on port 9, limited to one per minute per running gateway. The client supplies only the configured target ID. A successful send reports packet transmission. Hardware, LAN broadcast support and host power settings determine whether the destination starts. A sleeping gateway cannot wake itself.
+
+## Repeat the SSH workspace test on Linux
+
+With the patched editor, gateway, matching Zed checkout and existing build dependencies ready, use a machine with Docker, OpenSSH, Xvfb, xdotool, binutils and the Python test dependencies. The remote server must match the test host's CPU and runtime libraries. Run the build separately from other native builds.
+
+```sh
+cargo build --manifest-path zed-source/Cargo.toml -p zed -p remote_server --bin remote-server --locked -j 1 --features remote_server/debug-embed
+docker build -t zedlink-test-ssh:local - < tools/fixtures/ssh-host.Dockerfile
+TMPDIR=/var/tmp xvfb-run -a -s '-screen 0 1280x900x24' env WAYLAND_DISPLAY= ZEDLINK_ISOLATED_XVFB=1 python3 -u tools/test_container_host.py
+```
+
+The fixture creates a private Docker network and ephemeral SSH keys, opens a project via the paired gateway and checks the actual remote Zed thread. It uses a scripted inference backend. It closes the editor and removes the container, network and keys at the end. No published SSH port or persistent account is needed.
+
+For gateway-only verification on a native desktop, build the gateway with `cargo build --locked --manifest-path gateway/Cargo.toml` and run `python3 tools/test_native_gateway.py`. This separate check covers local IPC, TLS, pairing, restart and revocation with the editor offline.

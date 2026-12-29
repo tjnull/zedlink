@@ -71,6 +71,60 @@ To save a profile:
 
 The workstation check verifies its own route, certificate trust, listener, and gateway identity. Complete the final check on the phone by opening the same HTTPS origin there without a certificate warning.
 
+### Choosing and checking a provider
+
+For a first installation, run `python3 tools/zedlink_manager.py configure` and
+choose the provider. This creates an enabled primary listener. To add a second
+route, run `python3 tools/zedlink_manager.py manage-routes` and choose **a**.
+Additional listeners default to disabled. Use **t** to enable a prepared listener
+and restart the gateway. Use **p** to choose a new primary before removing the old one.
+
+| Provider | Workstation setup | Phone setup |
+| --- | --- | --- |
+| Tailscale | Connect the tailnet. Confirm the MagicDNS name and provision a matching certificate. | Connect Tailscale and check the hostname and TCP access policy. |
+| NetBird | Connect the peer. Check the detected address, [peer DNS](https://docs.netbird.io/manage/dns) and TCP access policy for the listener port. | Connect NetBird, choose **NetBird**, and test the certificate-valid HTTPS name. |
+| WireGuard | On Linux, discovery suggests a single eligible private interface address. If several addresses are available, enter the correct one manually. | Activate the tunnel, check [AllowedIPs](https://www.wireguard.com/quickstart/) and DNS, then choose **WireGuard**. |
+| ZeroTier | [CLI discovery](https://docs.zerotier.com/cli/) suggests an address only for one authorized private network with one eligible private IP. Otherwise enter it manually. | Authorize both devices on the same network and check DNS and flow rules. |
+| Twingate | Bind to the private IP your Connector can reach. Configure the [resource](https://www.twingate.com/docs/resources) and its TCP port. | Connect Twingate with an authorized account and test the resource hostname. |
+| Headscale | Verify the local Tailscale client uses your Headscale server. Supply your own certificate and DNS name. | Connect to the same server and verify DNS and trust. |
+| Local LAN HTTPS | Use a stable private LAN address. Allow the gateway port on the trusted LAN. | Join the LAN and check local network permission and Wi-Fi client isolation. |
+| Cloudflare Tunnel + Access | Bind to loopback. Use **g** for the direct Tunnel template or **w** for the [Worker and Tunnel templates](../deploy/cloudflare-worker/README.md). | Use a browser for interactive Access login, then pair ZedLink separately. Cloudflare terminates TLS and can read the traffic. |
+| SSH reverse tunnel | Use **g** for the VPS Caddyfile and reverse forward. Verify the VPS host key. Keep the forwarded port on VPS loopback. | Choose **SSH relay** and test the public HTTPS name and live updates. The VPS can read the traffic. |
+| Direct SSH forwarding | Use **g** for the [OpenSSH local forward](https://man.openbsd.org/ssh.1). Verify the workstation host key. | Choose **SSH local forward** only if an external forward is reachable from this device and the TLS name resolves to client loopback. A desktop browser is usually simpler. |
+| Custom private HTTPS | Enter the intended private address and trusted HTTPS origin. Check any proxy preserves WebSocket upgrades and subprotocols. | Choose **Custom HTTPS** and verify the expected gateway identity before pairing. |
+
+The manager never imports VPN keys. Use a certificate that covers the selected
+hostname or IP and a trust chain accepted by the phone. A Tailscale certificate
+for a different hostname will fail. For Cloudflare, the connector must trust the
+local certificate and the browser must trust the public hostname.
+
+Run `python3 tools/zedlink_manager.py check-routes` for a readable report or
+`python3 tools/zedlink_manager.py check-routes-json` for structured results.
+The check sends no device credentials. It compares discovery with the local
+gateway identity and tests proxy loopback TLS separately. The report includes
+elapsed time and warns when a served certificate has less than 14 days left.
+For proxy routes, check the public and local certificates separately. Timing
+reflects the workstation's path. Choose another profile explicitly to switch
+networks. ZedLink never switches a private route to a public endpoint on its own. A private CA installed
+only in cloudflared may need to be trusted by the workstation for that check.
+An Access login can block the public probe even when a signed-in browser works.
+For SSH local forwarding the workstation checks its own origin directly. Verify
+the client-side forward separately. Mobile route choices give setup instructions.
+Connect the external VPN or SSH client before testing.
+
+Use `python3 tools/zedlink_manager.py status` to distinguish an enabled profile
+from a bound listener. If one enabled listener starts, the gateway retries other
+occupied or unavailable addresses at intervals of up to 30 seconds. It keeps the
+configured address and port. Pairing through a waiting listener is unavailable.
+If no listener can bind, restore a configured address or free its port and start
+the gateway again. A disabled backup can wait for its certificate files.
+
+Only the Tailscale browser route has a recorded physical iPhone round trip.
+For each new route, check
+the gateway identity, pair, open an explicitly shared thread, and verify that
+a single prompt and its response appear in desktop Zed. Reconnect and confirm
+there is no duplicate turn.
+
 > [!WARNING]
 > Never disable TLS verification or silently fall back to a public endpoint. A self-signed certificate must be explicitly trusted on every client, or replaced with a certificate that client already trusts.
 
@@ -117,7 +171,35 @@ python3 tools/zedlink_manager.py view-device DEVICE_ID
 python3 tools/zedlink_manager.py control-device DEVICE_ID
 ```
 
-The setting applies to every configured target on this gateway. A viewer can read exposed conversations, history, agent settings, approval details, queues, and review information. The gateway blocks sends, changes, approval decisions, project browsing, terminal, debugger, clipboard and task operations. Refresh the client to update its controls. Revoking the device remains the way to end access. If you roll back to an older gateway without device roles, revoke view-only devices first.
+The role applies to all projects available to this device. A viewer can read exposed conversations, history, agent settings, approval details, queues, and review information. The gateway blocks sends, changes, approval decisions, project browsing, terminal, debugger, clipboard and task operations. Refresh the client to update its controls. Revoking the device remains the way to end access. If you roll back to an older gateway without device roles, revoke view-only devices first.
+
+### Limit a device to specific projects or a time window
+
+Pairing starts with access to all registered projects, without an expiration.
+Only pair a trusted device. A policy takes effect when you save it. To allow
+only the default project for the next hour, use the following commands.
+
+```sh
+python3 tools/zedlink_manager.py device-policy DEVICE_ID --targets only:default --lifetime 3600
+python3 tools/zedlink_manager.py devices
+python3 tools/zedlink_manager.py access-history
+```
+
+Each update replaces both limits and keeps the current role. Supply
+`only:ID,ID` with registered target IDs, `none` to hide all projects, or
+`all` to include future projects too. Use 1 to 31536000 seconds or `never`.
+A limited project list disables desktop project launching and machine wake.
+The gateway filters sessions, streams, alerts and mute rules by project.
+Expiration blocks further requests. Changing access leaves running Zed turns
+and previously downloaded content in place. Use `revoke-device DEVICE_ID`
+to invalidate the credential permanently.
+
+The gateway stores the last 128 device changes with time, device ID and action.
+Grants follow a project ID and its local bridge path. Revoke restricted devices
+before reusing that pair for a different directory or downgrading to a gateway
+without these controls. A project grant controls routing. Review enabled
+terminal, task and agent permissions separately because these run as the
+desktop user.
 
 ## Models and external agents
 
@@ -132,6 +214,10 @@ python3 tools/zedlink_manager.py status
 python3 tools/zedlink_manager.py diagnose
 python3 tools/zedlink_manager.py check-routes
 ```
+
+The diagnostic checks each registered bridge. One reachable project satisfies
+the bridge check. Review individual results for any other windows you expect
+to be online.
 
 If Zed exits unexpectedly on Linux, run `python3 tools/zedlink_manager.py memory`. This works without a connected editor, pairing or a configured project. It reads available RAM, free swap, each local Zed and gateway process's resident and swapped memory, and up to three recent Zed selections by `nohang` in the last 24 hours. Journal access and `nohang` vary by system. An empty event list does not rule out memory pressure.
 

@@ -30,7 +30,7 @@ def rewrite(markdown: str) -> str:
         return f"({REPOSITORY_BLOB}/{suffix})"
 
     return re.sub(
-        r"\(\.\./(AGENTS\.md|CONTRIBUTING\.md|LICENSE|README\.md|SECURITY\.md)\)",
+        r"\(\.\./(AGENTS\.md|CONTRIBUTING\.md|LICENSE|README\.md|SECURITY\.md|(?:tools|gateway|android|ios|deploy)/[^)\s]+)\)",
         main_repository_link,
         markdown,
     )

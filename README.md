@@ -95,15 +95,17 @@ The preview loops. For playback controls or reduced motion, use the MP4 download
 
 [Chapters and recording instructions](assets/recordings/README.md) · [Screenshots and capture notes](assets/screenshots/README.md)
 
+[Desktop host and signed updates](wiki/Desktop-Host.md) · [Client API and examples](wiki/Client-API.md)
+
 ## Platforms
 
 | Platform | What you can use today |
 | --- | --- |
 | **Linux + browser** | The best-tested setup. Use trusted HTTPS in a desktop or mobile browser. On iPhone, Safari’s **Add to Home Screen** also works. |
-| **[iOS](ios/)** | SwiftUI development client. The latest source adds a visible terminal draft, queue priorities, and [local model benchmarks](wiki/Mobile-Apps.md#benchmarks-on-iphone). These changes still need a signed device test. |
-| **[Android](android/)** | Compose development client. See the [mobile build guide](wiki/Mobile-Apps.md) for requirements and device testing. |
-| **[macOS host](wiki/Machines.md#macos-host)** | Experimental. Native build and live session verification are pending. |
-| **[Windows host](wiki/Machines.md#windows-with-a-linux-gui-distribution)** | The experimental WSL 2 launcher runs Linux Zed. Native Windows hosting is unsupported. |
+| **[iOS](ios/)** | SwiftUI development client. Browse registered projects, open tool output on demand and run [local model benchmarks](wiki/Mobile-Apps.md#benchmarks-on-iphone). Signed device testing is pending. |
+| **[Android](android/)** | Compose development client with project switching, compact tool output and delivery tracking. See the [mobile build guide](wiki/Mobile-Apps.md) for requirements and device testing. |
+| **[macOS host](wiki/Machines.md#macos-host)** | [Native gateway tests passed](https://github.com/tjnull/zedlink/actions/runs/52230528724/job/161517083580) on macOS 15. Live editor and device testing is pending. |
+| **[Windows host](wiki/Machines.md#windows-with-a-linux-gui-distribution)** | The experimental WSL 2 launcher runs Linux Zed. [Native gateway tests passed](https://github.com/tjnull/zedlink/actions/runs/52230528724/job/161517084038) on Windows Server 2025. The native editor and real device path remain experimental. |
 | **[Remote workspaces](wiki/Machines.md#remote-workspaces)** | Limited conversation controls for explicitly shared single-root SSH, container, and WSL projects. |
 
 Updating the gateway leaves installed mobile apps unchanged. Background push delivery requires a configured provider and device verification. [See what has been tested](wiki/Project-Status.md).

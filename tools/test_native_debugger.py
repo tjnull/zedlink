@@ -31,6 +31,7 @@ def run_adapter():
     fixture = Path(os.environ["ZEDLINK_DAP_FIXTURE_DIR"])
     log_path = fixture / "dap-commands.log"
     sequence = 1
+    pending_scopes = []
 
     def send(message):
         nonlocal sequence
@@ -74,7 +75,10 @@ def run_adapter():
                           "column": 1, "source": {"name": "fixture.c",
                           "path": str(fixture / "project" / "fixture.c")}}], "totalFrames": 1})
             elif command == "scopes":
-                response(request, {"scopes": []})
+                if os.environ.get("ZEDLINK_DELAY_SCOPES") == "1":
+                    pending_scopes.append(request)
+                else:
+                    response(request, {"scopes": []})
             elif command == "continue":
                 response(request, {"allThreadsContinued": True})
                 event("continued", {"threadId": 1, "allThreadsContinued": True})
@@ -94,6 +98,15 @@ def run_adapter():
                 return
             else:
                 response(request)
+            if command in ("pause", "next", "stepIn", "stepOut", "stepBack", "restart"):
+                for pending in pending_scopes:
+                    response(pending, {"scopes": [{"name": "stale", "variablesReference": 9001, "expensive": False}]})
+                    log.write("delayed-scopes\n")
+                    log.flush()
+                pending_scopes.clear()
+            if command == "variables" and request.get("arguments", {}).get("variablesReference") == 9001:
+                log.write("stale-variables\n")
+                log.flush()
 
 
 def rpc(socket_path, method, params, request_id=None):
@@ -181,6 +194,13 @@ def run_test(binary, keep):
             raise AssertionError(f"debugger never reached {state}: {latest}")
 
         session = session_in("stopped")
+        if os.environ.get("ZEDLINK_DELAY_SCOPES") == "1":
+            for _ in range(100):
+                if "scopes" in (fixture / "dap-commands.log").read_text().splitlines():
+                    break
+                time.sleep(0.05)
+            else:
+                raise AssertionError("adapter received no scopes request")
         session_id = session["session_id"]
         thread_id = session["threads"][0]["thread_id"]
         control = {**base, "session_id": session_id, "thread_id": thread_id}
@@ -208,6 +228,8 @@ def run_test(binary, keep):
         expected = {"initialize", "launch", "configurationDone", "continue", "pause", "next",
                     "stepIn", "stepOut", "stepBack", "restart", "terminate"}
         assert expected <= set(commands), commands
+        if os.environ.get("ZEDLINK_DELAY_SCOPES") == "1":
+            assert "delayed-scopes" in commands and "stale-variables" not in commands, commands
         print(json.dumps({"result": "PASS", "scenario": catalog[0]["label"],
                           "session_id": session_id, "thread_id": thread_id,
                           "commands": commands, "fixture": str(fixture) if keep else "removed"}))

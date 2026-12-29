@@ -37,6 +37,7 @@ type Action = "chat"|"settings"|"alerts"|"inbox"|"new"|"files"|"terminal"|"chang
 type Props = {
   light:boolean; toggleTheme:()=>void;
   resources: string;
+  catalog?: {id:string; name:string; kind:string; opened:number; open:()=>void}[];
   wake?: {name:string; send:()=>void};
   machines: {origin:string;status:string;focus:()=>void;remove:()=>void}[];
   addMachine:(origin:string)=>string;
@@ -139,6 +140,17 @@ function Home(p:Props) {
           {p.canUseTools&&<section><h2>Workspace</h2><div className="wh-tools">
             {tools.map(([action,icon,label,enabled])=><button key={action} disabled={!enabled} onClick={()=>p.action(action)}><Icon name={icon}/>{label}<Icon name="next"/></button>)}
           </div></section>}
+          {!!p.catalog?.length && <section>
+            <h2>Open on desktop</h2>
+            <div className="wh-tools">
+              {p.catalog.map(item=><button key={item.id} onClick={item.open}>
+                <Icon name="monitor"/><span>{item.name}<small style={{display:"block"}}>
+                  {item.kind === "ssh" ? "SSH" : item.kind === "container" ? "Dev Container" : "Local"}
+                  {item.opened > 0 ? " · Requested " + new Date(item.opened*1000).toLocaleDateString() : ""}
+                </small></span><Icon name="next"/>
+              </button>)}
+            </div>
+          </section>}
           <section className="wh-machines">
             <h2>Machines</h2>
             {p.resources && <p className="wh-resources">{p.resources}</p>}

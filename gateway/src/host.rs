@@ -5,7 +5,6 @@ use serde_json::{Value, json};
 use std::{
     fs,
     net::{Ipv4Addr, UdpSocket},
-    os::unix::fs::PermissionsExt,
     path::Path,
     time::{Duration, Instant},
 };
@@ -29,7 +28,7 @@ struct Destination {
 pub(super) fn policy(directory: &Path) -> Option<Policy> {
     let path = directory.join("host.json");
     let info = path.symlink_metadata().ok()?;
-    if !info.is_file() || info.permissions().mode() & 0o077 != 0 || info.len() > 2048 {
+    if !info.is_file() || !super::private(&path) || info.len() > 2048 {
         return None;
     }
     serde_json::from_slice(&fs::read(path).ok()?).ok()

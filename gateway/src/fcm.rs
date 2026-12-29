@@ -24,15 +24,22 @@ pub(super) struct Provider {
 const OAUTH: &str = "https://oauth2.googleapis.com/token";
 
 impl Provider {
-    pub fn from_environment() -> Result<Option<Self>> {
-        let Some(path) = std::env::var_os("ZEDLINK_FCM_ACCOUNT_FILE") else {
-            return Ok(None);
+    pub fn configured(directory: &Path) -> Result<Option<Self>> {
+        let path = match std::env::var_os("ZEDLINK_FCM_ACCOUNT_FILE") {
+            Some(path) => PathBuf::from(path),
+            None => {
+                let path = directory.join("fcm-account.json");
+                if !path.try_exists()? {
+                    return Ok(None);
+                }
+                path
+            }
         };
+        if !path.is_absolute() {
+            bail!("Use an absolute private account file");
+        }
         let metadata = fs::symlink_metadata(&path)?;
-        if !metadata.is_file()
-            || metadata.permissions().mode() & 0o077 != 0
-            || metadata.len() > 65536
-        {
+        if !metadata.is_file() || !private(&path) || metadata.len() > 65536 {
             bail!("FCM account file must be a private regular file");
         }
         let account: Account = serde_json::from_slice(&fs::read(path)?)?;
@@ -56,7 +63,7 @@ impl Provider {
         }))
     }
 
-    fn assertion(&self) -> Result<String> {
+    pub(super) fn assertion(&self) -> Result<String> {
         let mut claims = Claims::with_custom_claims(
             json!({"scope":"https://www.googleapis.com/auth/firebase.messaging"}),
             jwt_simple::prelude::Duration::from_mins(50),
@@ -122,11 +129,18 @@ impl Provider {
         if response.status().is_success() {
             return Ok(PushOutcome::Sent);
         }
-        if response.status().as_u16() == 503 {
-            return Ok(PushOutcome::Retry(Duration::from_secs(10)));
+        if matches!(response.status().as_u16(), 500 | 503) {
+            return Ok(provider_retry(
+                response
+                    .headers()
+                    .get("retry-after")
+                    .and_then(|v| v.to_str().ok()),
+            ));
         }
         if response.status().as_u16() == 401 {
+            // An explicit OAuth rejection can be retried with a fresh access token.
             *self.access.lock().await = None;
+            return Ok(PushOutcome::Retry(Duration::from_secs(1)));
         }
         let value: Value = serde_json::from_slice(&response.bytes().await?)?;
         Ok(Self::classify_failure(&value))

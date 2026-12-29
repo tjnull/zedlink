@@ -16,7 +16,14 @@ class GatewayException(message: String, val code: String? = null) : IOException(
 class GatewayClient(private val profile: ConnectionProfile, private val token: String?, private val targetId: String? = null) {
     private val origin = profile.endpoint.trimEnd('/')
 
-    suspend fun gatewayId(): String = request("/v1/gateway").getString("gateway_id")
+    suspend fun gatewayId(): String {
+        val info = request("/v1/gateway")
+        val id = info.optString("gateway_id")
+        if (info.opt("version") != 1 || runCatching { UUID.fromString(id).toString() }.getOrNull()?.equals(id, true) != true) {
+            throw GatewayException("Check the gateway address and protocol version. The response did not identify a ZedLink gateway.")
+        }
+        return id
+    }
 
     suspend fun verifyIdentity() {
         if (!gatewayId().equals(profile.gatewayId, ignoreCase = true)) throw GatewayException("Gateway identity changed. Pair this address again.")
@@ -112,6 +119,10 @@ class GatewayClient(private val profile: ConnectionProfile, private val token: S
             }
             phase = "response"
             val status = connection.responseCode
+            if (path == "/v1/gateway" && (status in 300..399 || status == 401 || status == 403 ||
+                    connection.contentType?.startsWith("text/html", ignoreCase = true) == true)) {
+                throw GatewayException("Gateway discovery was blocked or redirected. Check the address and proxy policy. If Cloudflare Access requires sign-in, use ZedLink in your browser.")
+            }
             if (status in 300..399) throw GatewayException("Gateway redirects are not allowed.")
             val stream = if (status in 200..299) connection.inputStream else connection.errorStream
             val bytes = stream?.use { input ->
@@ -139,12 +150,18 @@ class GatewayClient(private val profile: ConnectionProfile, private val token: S
     }
 
     companion object {
-        private val socketClient = OkHttpClient()
+        // Live updates authenticate in the WebSocket subprotocol header.
+        private val socketClient = OkHttpClient.Builder()
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .build()
 
         fun profileFromPairingLink(text: String): Pair<ConnectionProfile, String?> = ConnectionLinks.parse(text)
 
         private fun apiMessage(code: String): String = when (code) {
-            "UNAUTHENTICATED" -> "Device credential was revoked. Pair again."
+            "UNAUTHENTICATED" -> "Device access expired or was revoked. Check pairing on the workstation."
+            "DEVICE_TARGET_DENIED" -> "This project is outside this device’s access. Choose an authorized project."
+            "DEVICE_ACCESS_CHANGED", "DEVICE_READ_ONLY" -> "Device access changed. Refresh before continuing."
             "PAGE_NOT_SHARED" -> "Share this exact page with tools/share_localhost.py on the desktop, then retry."
             "PREVIEW_ACCESS_DENIED" -> "Check project access in Zed and confirm the thread is still shared."
             "INVALID_PREVIEW_URL" -> "Choose a localhost web address without credentials."

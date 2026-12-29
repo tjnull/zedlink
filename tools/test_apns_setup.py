@@ -6,6 +6,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import time
+import uuid
 from unittest.mock import patch
 
 import zedlink_manager as manager
@@ -27,6 +28,14 @@ def check_paired_registration(root, env):
 
     cert, key = generate_certificate(root)
     state = root / "gateway"
+    state.mkdir(mode=0o700, exist_ok=True)
+    account = state / "fcm-account.json"
+    account.touch(mode=0o600)
+    private = subprocess.check_output(["openssl", "genpkey", "-algorithm", "RSA",
+        "-pkeyopt", "rsa_keygen_bits:2048"], stderr=subprocess.DEVNULL).decode()
+    account.write_text(json.dumps(dict(project_id="test-project", client_email="test@example.invalid",
+                                      private_key=private)))
+    env = {k:v for k,v in env.items() if k != "ZEDLINK_FCM_ACCOUNT_FILE"}
     port = free_port()
     context = ssl.create_default_context(cafile=str(cert))
     origin = f"https://localhost:{port}"
@@ -40,9 +49,23 @@ def check_paired_registration(root, env):
         def request(suffix="", method="GET", data=None):
             return http(origin, context, path + suffix, method, data, device["token"])
 
+        def registrations():
+            status, reply = http(origin, context, "/v1/rpc", "POST",
+                dict(version=1, request_id=str(uuid.uuid4()), method="instance.list", params={}), device["token"])
+            assert status == 200
+            assert reply["result"]["push_providers"] == dict(apple=True, firebase=True)
+            return reply["result"]["push_registered"]
+        assert registrations() == dict(apple=False, firebase=False)
+        fcm = "/v1/notifications/fcm"
+        assert http(origin, context, fcm, "POST", dict(enabled=True,token="short"), device["token"])[0] == 400
+        assert http(origin, context, fcm, "POST", dict(enabled=True,token="test"*12), device["token"])[0] == 200
+        assert registrations() == dict(apple=False, firebase=True)
         assert request() == (200, {"supported": True, "enabled": False, "topic": "dev.fixture.app"})
         registration = {"environment": "sandbox", "token": "ab" * 32}
         assert request(method="POST", data=registration) == (200, {"enabled": True})
+        assert registrations() == dict(apple=True, firebase=True)
+        assert http(origin, context, fcm, "POST", dict(enabled=False),device["token"])[0] == 200
+        assert registrations() == dict(apple=True, firebase=False)
         activity = "/v1/notifications/activity"
         follow = {"scope": {"target": "default", "instance": "i", "epoch": "e", "thread": "s"},
                   "token": "12" * 32, "turn": 1}
@@ -56,6 +79,8 @@ def check_paired_registration(root, env):
         assert request(method="POST", data=registration)[0] == 200
         assert request()[1]["last_test"] == "scheduled"
         assert request(method="DELETE")[0] == 200
+        assert registrations() == dict(apple=False, firebase=False)
+        print("PASS APNs and Firebase provider discovery, registration and removal over paired HTTPS")
         time.sleep(10.2)
         assert request() == (200, {"supported": True, "enabled": False, "topic": "dev.fixture.app"})
     print("PASS paired HTTPS registration, delayed test deduplication and cancellation without sending")

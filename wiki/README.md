@@ -16,6 +16,8 @@ ZedLink is a self-hosted companion for Zed that lets you securely continue an ex
 
 Use [Troubleshooting](Troubleshooting.md) when a check fails. Read [Security](Security.md) before exposing a work project or pairing another device.
 
+[Desktop host and signed updates](Desktop-Host.md) · [Client API and examples](Client-API.md)
+
 ## What stays where
 
 ```text

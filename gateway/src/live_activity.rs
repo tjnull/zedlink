@@ -95,6 +95,12 @@ pub(super) async fn follow(
     if !valid_apns_token(&request.token) || state.target(Some(&request.scope.target)).is_err() {
         return fail(StatusCode::BAD_REQUEST, "INVALID_REQUEST");
     }
+    if !state
+        .permits_target(device, Some(&request.scope.target))
+        .await
+    {
+        return fail(StatusCode::FORBIDDEN, "DEVICE_TARGET_DENIED");
+    }
     let registration = state
         .0
         .persisted
@@ -144,12 +150,15 @@ async fn monitor(state: Gateway, registration: ApnsDevice, request: Follow) {
             .notice_probe(&request.scope.target, "thread.list", json!({}))
             .await;
         if !state
-            .0
-            .persisted
-            .lock()
+            .permits_target(registration.device_id, Some(&request.scope.target))
             .await
-            .apns_devices
-            .contains(&registration)
+            || !state
+                .0
+                .persisted
+                .lock()
+                .await
+                .apns_devices
+                .contains(&registration)
         {
             return;
         }

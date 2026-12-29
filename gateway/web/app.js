@@ -1,7 +1,7 @@
 "use strict";
 
 const $ = (id) => document.getElementById(id);
-const UI_BUILD = "2026.12.27.3";
+const UI_BUILD = "2026.12.27.4";
 const state = {
   gatewayId: null,
   token: null,
@@ -871,7 +871,9 @@ function focusLiveActivity() {
   target?.querySelector("details.thinking-block, .tool-details")?.setAttribute("open", "");
 }
 function apiError(code) {
-  if (code === "UNAUTHENTICATED") return "Browser credential revoked or missing. Pair again.";
+  if (code === "UNAUTHENTICATED") return "Browser credential expired, revoked or missing. Check pairing on the workstation.";
+  if (code === "DEVICE_TARGET_DENIED") return "This device cannot access that project. Choose an authorized project.";
+  if (code === "DEVICE_ACCESS_CHANGED" || code === "DEVICE_READ_ONLY") return "Device access changed. Refresh before continuing.";
   if (code === "THREAD_NOT_EXPOSED") return "This thread is no longer exposed in desktop Zed.";
   if (code === "INSTANCE_UNAVAILABLE") return "Desktop Zed is unavailable. Check that it is running.";
   if (code === "RESYNC_REQUIRED") return "Event history changed. Reloading the native snapshot.";
@@ -1413,7 +1415,7 @@ async function refreshOverview() {
       notice(offline.map(row => row.label).join(", ") + " went offline. Check the desktop Zed window.");
     }
     const previousRole = state.readOnly;
-    state.host = registry.host;
+    state.host = {...registry.host, catalog: registry.desktop_projects, providers: registry.push_providers};
     state.readOnly = !!registry.read_only;
     if (previousRole !== state.readOnly) {
       renderThreadSettings();
@@ -1446,7 +1448,7 @@ async function connect(destination = null) {
     if (!Array.isArray(registry.targets) || !registry.targets.length) {
       throw new Error("This gateway has no configured Zed targets.");
     }
-    state.host = registry.host;
+    state.host = {...registry.host, catalog: registry.desktop_projects, providers: registry.push_providers};
     state.readOnly = !!registry.read_only;
     state.targets = mergeOverview(registry.targets.filter(target => typeof target.target_id === "string" && typeof target.label === "string"));
     const eventID = new URLSearchParams(location.search).get("event");
@@ -1483,6 +1485,12 @@ async function connect(destination = null) {
     safeStore.write(targetKey(), state.targetId);
     renderTargets();
     renderThreads();
+    if (firstLanding && !destination && !state.readOnly && state.host.catalog?.length &&
+        !state.targets.some(target => target.available) && !state.pending && !pendingCreation() &&
+        !document.body.classList.contains("mobile-settings") && !document.querySelector("dialog[open]")) {
+      firstLanding = false;
+      showWorkspaceHome();
+    }
     const info = await rpc("instance.info");
     if (generation !== connectGeneration) return;
     if (destination && (destination.target_id !== selected.target_id || destination.instance_id !== info.instance_id || destination.epoch !== info.epoch)) {
@@ -4286,13 +4294,13 @@ function renderEditReview(review) {
   const control = $("edit-review");
   const panel = control.querySelector(".edit-review-menu");
   panel.replaceChildren();
-  const visible = !!review?.pending && state.capabilities.includes("thread.edit_review.respond");
+  const visible = !!(review?.pending || review?.undo_token) && state.capabilities.includes("thread.edit_review.respond");
   control.classList.toggle("hidden", !visible);
   if (!visible) {
     control.open = false;
     return;
   }
-  $("edit-review-count").textContent = String(review.changed_files);
+  $("edit-review-count").textContent = review.pending ? String(review.changed_files) : "Undo";
   control.querySelector("summary").setAttribute("aria-label", `Review edits in ${review.changed_files} file${review.changed_files === 1 ? "" : "s"}`);
   const card = document.createElement("article");
   card.className = "approval-card";
@@ -4302,11 +4310,27 @@ function renderEditReview(review) {
   detail.textContent = `${review.changed_files} file${review.changed_files === 1 ? "" : "s"} · +${review.lines_added} −${review.lines_removed}`;
   summary.append(title, detail);
   const actions = document.createElement("div"); actions.className = "approval-actions";
-  for (const [action, label, className] of [["reject_all", "Reject all", "quiet"], ["keep_all", "Keep all", "primary"]]) {
+  const choices = review.pending ? [["reject_all", "Reject all", "quiet"], ["keep_all", "Keep all", "primary"]] : [];
+  if (review.undo_token) {
+    choices.push(["undo_reject", "Undo rejection", "quiet"]);
+    if (!review.pending) {
+      title.textContent = "Rejected edits";
+      detail.textContent = "Restore the last rejected edits in open buffers.";
+      control.querySelector("summary").setAttribute("aria-label", "Undo rejected edits");
+    }
+  }
+  const scope = searchIdentity();
+  const params = {...baseThreadParams(), expected_last_sequence:state.sequence};
+  for (const [action, label, className] of choices) {
     const button = document.createElement("button"); button.type = "button"; button.textContent = label; button.className = className;
     button.addEventListener("click", async () => {
       if (action === "reject_all" && !confirm("Reject every unreviewed Agent edit in this session?")) return;
-      try { await rpc("thread.edit_review.respond", { ...baseThreadParams(), action, expected_last_sequence: state.sequence }); control.open = false; await refreshAuxiliaryState(); }
+      if (scope !== searchIdentity() || button.disabled) return;
+      button.disabled = true;
+      try {
+        await rpc("thread.edit_review.respond", { ...params, action, ...(action === "undo_reject" ? {undo_token:review.undo_token} : {}) });
+        if (scope === searchIdentity()) { control.open = false; await refreshAuxiliaryState(); }
+      }
       catch (error) { notice(error.message); }
     });
     actions.append(button);
@@ -5330,6 +5354,7 @@ function updateErrorShortcut() {
   $("jump-error").classList.toggle("hidden", !state.threadId || count === 0);
   $("jump-error").textContent = count > 1 ? "Errors " + count : "Error";
 }
+const outputEntries = new Map();
 const imageEntries = new Map();
 const visibleThumbnails = new Set();
 let thumbnailWorkers = 0;
@@ -5337,6 +5362,9 @@ let activeImage = null;
 
 function mergeImages(page, start, prepend = false) {
   if (!prepend) {
+    for (const index of outputEntries.keys()) {
+      if (index >= start || index < state.renderedEntryStart) outputEntries.delete(index);
+    }
     for (const index of imageEntries.keys()) {
       if (index >= start || index < state.renderedEntryStart) imageEntries.delete(index);
     }
@@ -5348,6 +5376,9 @@ function mergeImages(page, start, prepend = false) {
   }
   if (Array.isArray(page.entries_meta) && page.entries_meta.length === page.entries_markdown.length) {
     page.entries_meta.forEach((meta, offset) => {
+      if (meta?.output_available && meta.call_id && state.capabilities.includes("thread.tool_output")) {
+        outputEntries.set(start + offset, meta.call_id);
+      }
       if (meta?.kind === "tool" && meta.status === "failed") failedTools.add(start + offset);
       if (!state.capabilities.includes("thread.image") || !Array.isArray(meta?.image_ids)) return;
       const ids = [...new Set(meta.image_ids.filter(id => typeof id === "string" && /^\d{1,20}$/.test(id)))];
@@ -5438,6 +5469,7 @@ function resetImages() {
   lastIssue = null;
   failedTools.clear();
   updateErrorShortcut();
+  outputEntries.clear();
   imageEntries.clear();
   delete $("gallery-grid").dataset.key;
   clearViewer();
@@ -5586,8 +5618,33 @@ function renderTranscript() {
     const previous = container.children[offset];
     const images = imageEntries.get(absoluteIndex) || [];
     if (previous?.dataset.entryIndex === String(absoluteIndex)
-        && previous._zedlinkMarkdown === markdown && previous.dataset.images === images.join(",")) continue;
+        && previous.dataset.output === (outputEntries.get(absoluteIndex) || "") && previous._zedlinkMarkdown === markdown && previous.dataset.images === images.join(",")) continue;
     const article = makeEntry(markdown, absoluteIndex);
+    const call = outputEntries.get(absoluteIndex);
+    article.dataset.output = call || "";
+    if (call) {
+      const parent = article.querySelector(".tool-content") || article;
+      const load = document.createElement("button");
+      load.className = "quiet";
+      load.textContent = "Load tool output";
+      const scope = searchIdentity();
+      load.onclick = async () => {
+        if (scope !== searchIdentity() || load.disabled) return;
+        load.disabled = true;
+        load.textContent = "Loading…";
+        try {
+          const data = await rpc("thread.tool_output", {...baseThreadParams(), call_id:call});
+          if (!article.isConnected || scope !== searchIdentity() || call !== data.call_id) return;
+          const output = document.createElement("pre");
+          output.textContent = (data.text || "No text output") + (data.truncated ? "\n… More output in Zed" : "");
+          load.replaceWith(output);
+        } catch {
+          load.textContent = "Retry loading output";
+          load.disabled = false;
+        }
+      };
+      parent.append(load);
+    }
     const rewind = state.rewindPoints.find((item) => item.entry_index === absoluteIndex);
     if (rewind && state.capabilities.includes("thread.rewind") && state.threadStatus === "Idle") {
       const button = document.createElement("button");
@@ -5794,7 +5851,7 @@ async function loadEarlierConversation() {
   state.historyLoading = true;
   renderTranscript();
   try {
-    const result = await rpc("thread.history", { ...baseThreadParams(), before_entry_index: before });
+    const result = await rpc("thread.history", { ...baseThreadParams(), ...(state.capabilities.includes("thread.tool_output") ? {compact_tools:true} : {}), before_entry_index: before });
     if (searchIdentity() !== historyScope || state.renderedEntryStart !== before) return;
     identity(result);
     if (result.thread_id !== threadId || result.entry_end_index !== before
@@ -5824,6 +5881,7 @@ async function snapshot() {
   const threadId = state.threadId;
   const snapshotScope = [targetScope(), state.instanceId, state.epoch, threadId].join("|");
   const params = { thread_id: threadId };
+  if (state.capabilities.includes("thread.tool_output")) params.compact_tools = true;
   if (state.renderedThreadId === threadId && state.renderedEntries.length) params.tail_entry_count = 16;
   const result = await rpc("thread.snapshot", params);
   if (snapshotScope !== [targetScope(), state.instanceId, state.epoch, state.threadId].join("|")) return;
@@ -7520,6 +7578,16 @@ function renderWorkspaceHome(projects) {
     resources:[desktopIdentity(state.targets.find(target => target.target_id === selected?.id)),
       Number.isFinite(host?.memory_percent) ? host.memory_percent + "% memory used" : "",
       Number.isFinite(host?.load_1m) ? "1 min load " + host.load_1m : ""].filter(Boolean).join(" · "),
+    catalog:state.readOnly ? [] : (host?.catalog || []).map(item => ({...item, open:async () => {
+      if (host !== state.host || !confirm("Open " + item.name + " on the desktop? Complete any sign-in or trust prompt there.")) return;
+      try {
+        const result = await rpc("desktop.open", {id:item.id});
+        if (state.host?.catalog?.some(entry => entry.id === item.id)) {
+          alert(result.outcome === "requested" ? "Open requested. Share a conversation from Zed when the workspace is ready." : "Open not confirmed. Check Zed before retrying.");
+          await refreshOverview();
+        }
+      } catch (error) { alert(error.message); }
+    }})),
     wake:wake && !state.readOnly ? {name:wake.name, send:async () => {
       if (!confirm("Send a Wake-on-LAN packet for " + wake.name + " from this gateway?")) return;
       try {

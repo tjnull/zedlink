@@ -9,12 +9,16 @@ import subprocess
 import tempfile
 import time
 import ssl
+import urllib.error
 import urllib.request
 import uuid
 from unittest.mock import patch
+from websockets.sync.client import connect
+from websockets.exceptions import ConnectionClosed, InvalidStatus
 
 from test_gateway_transport import BINARY, ProbeFixture
 import zedlink_manager as manager
+from connection_support import endpoint_check
 
 
 def free_port() -> int:
@@ -55,7 +59,10 @@ def main() -> None:
         probe_dir.mkdir(mode=0o700)
         probe = ProbeFixture(probe_dir / "zedlink.sock")
         cert, key = generate_certificate(root)
-        first, second = free_port(), free_port()
+        occupied = socket.socket()
+        occupied.bind(("127.0.0.1", 0))
+        occupied.listen()
+        first, second = free_port(), occupied.getsockname()[1]
         legacy = {
             "project_root": str(project), "state_dir": str(state),
             "bind": f"127.0.0.1:{first}", "url": f"https://localhost:{first}",
@@ -89,6 +96,14 @@ def main() -> None:
         assert target_file.stat().st_mode & 0o077 == 0
         assert [entry["id"] for entry in json.loads(target_file.read_text())["targets"]] == ["default", "offline"]
 
+        # Simulate an unavailable second interface without changing the host network.
+        with socket.socket() as busy:
+            busy.bind(("127.0.0.1", first))
+            busy.listen()
+            failed = subprocess.run(
+                [str(BINARY), "serve-targets", str(listener_file), str(target_file), str(state / "gateway")],
+                capture_output=True, text=True, timeout=5)
+            assert failed.returncode != 0 and "no configured TLS address is available" in failed.stderr
         server = subprocess.Popen(
             [str(BINARY), "serve-targets", str(listener_file), str(target_file),
              str(state / "gateway")], stdout=subprocess.DEVNULL,
@@ -108,8 +123,24 @@ def main() -> None:
                 raise RuntimeError("multi-route gateway did not become ready")
             context = ssl.create_default_context(cafile=str(cert))
             opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler(context=context))
-            def https_post(path: str, payload: dict, token: str | None = None) -> dict:
-                request = urllib.request.Request(f"https://localhost:{first}{path}",
+            with opener.open(f"https://localhost:{first}/v1/gateway", timeout=5) as response:
+                assert json.load(response)["route_origins"] == [configured["routes"][0]["url"]]
+            with patch.dict(os.environ, {"SSL_CERT_FILE": str(cert)}):
+                active, waiting = manager.route_checks(configured)
+                assert active["host_ready"] and not waiting["host_ready"]
+                assert active["primary"] and waiting["enabled"] and not waiting["primary"]
+                assert waiting["checks"][0]["check"] == "listener"
+                with patch.object(manager, "primary_https_status", side_effect=AssertionError("unbound probe")):
+                    status = manager.gateway_status(dict(configured, primary_route_id="loopback-two"))
+                assert [row["bound"] for row in status["routes"]] == [True, False]
+                assert status["gateway"]["https_state"] == "unreachable"
+            blocked = subprocess.run(
+                ["python3", str(manager.ROOT / "tools/pair_phone.py"), configured["routes"][1]["url"],
+                 str(state / "gateway"), "--mode", "terminal", "--no-open"],
+                capture_output=True, timeout=5)
+            assert blocked.returncode != 0 and b"listener is unavailable" in blocked.stderr
+            def https_post(path: str, payload: dict, token: str | None = None, port: int = first) -> dict:
+                request = urllib.request.Request(f"https://localhost:{port}{path}",
                     data=json.dumps(payload).encode(), headers={"Content-Type": "application/json"})
                 if token: request.add_header("Authorization", "Bearer " + token)
                 with opener.open(request, timeout=5) as response:
@@ -123,14 +154,56 @@ def main() -> None:
                     "method": "instance.list", "params": {}}, paired["token"])
                 assert "result" in response and "error" not in response, "paired access lost"
             verify_paired_access()
+            sent = {"version": 1, "request_id": "cross-route-send", "method": "thread.send",
+                    "params": {"thread_id": "fixture-thread", "text": "harmless fixture"}}
+            assert https_post("/v1/rpc", sent, paired["token"])["result"]["outcome"] == "unknown"
+            assert probe.accepted == 1
+            occupied.close()
+            for _ in range(100):
+                if manager.admin(state, "devices")["listeners"][1]["bound"]:
+                    break
+                time.sleep(0.1)
+            else:
+                raise AssertionError("second listener did not recover")
             second_identity = request_identity(cert, second)
             assert first_identity == second_identity
+            lookup = {"version": 1, "request_id": "cross-route-lookup", "method": "request.status",
+                      "params": {"original_request_id": sent["request_id"]}}
+            pending = https_post("/v1/rpc", lookup, paired["token"], second)["result"]
+            assert pending["known"] and pending["outcome"] == "unknown"
+            # Exercise an explicit duplicate request. Clients must reconcile before any retry.
+            assert https_post("/v1/rpc", sent, paired["token"], second)["result"]["outcome"] == "unknown"
+            assert probe.accepted == 1
+            probe.sequence += 1
+            with connect(f"wss://localhost:{second}/v1/events?thread_id=fixture-thread",
+                         ssl=context, subprotocols=["zedlink-v1", "zedlink-token-" + paired["token"]],
+                         open_timeout=5, close_timeout=2) as stream:
+                assert stream.subprotocol == "zedlink-v1"
+                assert json.loads(stream.recv(timeout=5))["result"]["thread_id"] == "fixture-thread"
+                assert stream.ping().wait(timeout=3)
+            verify_paired_access()
+            with patch.dict(os.environ, {"SSL_CERT_FILE": str(cert)}):
+                for route in configured["routes"]:
+                    assert endpoint_check(route, first_identity)["host_ready"]
+                    assert not endpoint_check(route)["host_ready"]
+                    assert not endpoint_check(route, str(uuid.uuid4()))["host_ready"]
             first_info = json.loads(subprocess.check_output(
                 ["curl", "--silent", "--show-error", "--fail", "--noproxy", "*",
                  "--cacert", str(cert), f"https://localhost:{first}/v1/gateway"],
                 text=True, timeout=5))
             assert first_info["route_origins"] == sorted([
                 f"https://localhost:{first}", f"https://localhost:{second}"])
+            assert manager.bridge_status(list(reversed(configured["targets"]))) == [False, True]
+            # Use the real Worker handler with a local HTTPS gateway. The Access
+            # layer and Cloudflare's WebSocket runtime still require live tests.
+            challenge = json.loads(subprocess.check_output(
+                [str(BINARY), "admin", str(state / "gateway"), "pair-short-code"], text=True))
+            subprocess.run(["node", str(manager.ROOT / "tools/test_worker_gateway.mjs")],
+                           input=json.dumps({"origin": configured["routes"][1]["url"],
+                                             "gateway": first_identity, "code": challenge["code"]}),
+                           env={**os.environ, "NODE_EXTRA_CA_CERTS": str(cert)},
+                           text=True, check=True, timeout=15)
+            del challenge
             with patch.object(manager, "tailscale_preflight", return_value=("127.0.0.1", "localhost")), \
                  patch.object(manager, "tailscale_dns_preferences", return_value=(True, True)), \
                  patch.dict(os.environ, {"SSL_CERT_FILE": str(cert), "CURL_CA_BUNDLE": str(cert)}):
@@ -168,12 +241,78 @@ def main() -> None:
                 [str(BINARY), "admin", str(state / "gateway"), "devices"], text=True))
             assert retained["gateway_id"] == first_identity
             assert any(device["id"] == paired["device_id"] for device in retained["devices"])
+            device_id = paired["device_id"]
+            def set_policy(targets, lifetime="never"):
+                return manager.configure_device_policy(configured, device_id, targets, lifetime)
+
+            def denied(payload, status=403):
+                for port in (first, second):
+                    try:
+                        https_post("/v1/rpc", payload, paired["token"], port)
+                    except urllib.error.HTTPError as error:
+                        assert error.code == status
+                        error.close()
+                    else:
+                        raise AssertionError("request outside device policy was accepted")
+
+            def open_events():
+                return connect(f"wss://localhost:{second}/v1/events?thread_id=fixture-thread&target_id=default",
+                               ssl=context, subprotocols=["zedlink-v1", "zedlink-token-" + paired["token"]],
+                               open_timeout=5, close_timeout=2)
+            probe.sequence += 1
+            with open_events() as stream:
+                assert "result" in json.loads(stream.recv(timeout=5))
+                set_policy("only:offline")
+                try:
+                    while True:
+                        stream.recv(timeout=5)
+                except ConnectionClosed:
+                    pass
+            try:
+                with open_events():
+                    raise AssertionError("forbidden WebSocket opened")
+            except InvalidStatus as error:
+                assert error.response.status_code == 403
+            listing = dict(version=1, request_id="scope-list", method="instance.list", params={"include_sessions": True})
+            scoped = https_post("/v1/rpc", listing, paired["token"])["result"]
+            assert [item["target_id"] for item in scoped["targets"]] == ["offline"]
+            assert scoped["default_target_id"] == "offline" and "desktop_projects" not in scoped
+            for method in ("thread.send", "session.resume", "desktop.open", "machine.wake", "instance.info"):
+                denied(dict(sent, method=method, target_id="default"))
+            denied(sent)
+            assert probe.accepted == 1
+            set_policy("none")
+            assert not https_post("/v1/rpc", listing, paired["token"])["result"]["targets"]
+            set_policy("only:default")
+            assert https_post("/v1/rpc", lookup, paired["token"])["result"]["known"]
+            assert manager.admin(state, "access", device_id, "view")["updated"]
+            denied(sent)
+            assert manager.admin(state, "access", device_id, "control")["updated"]
+            expires = set_policy("only:default", "1")["expires_at"]
+            time.sleep(max(0, expires - time.time()) + 0.1)
+            denied(listing, 401)
+            set_policy("all")
+            verify_paired_access()
+            assert manager.admin(state, "revoke", paired["device_id"])["revoked"]
+            history = manager.admin(state, "access-history")["changes"]
+            assert all(set(row) == {"device_id", "at", "action"} for row in history)
+            assert [row["action"] for row in history if row["device_id"] == device_id] == [
+                "pair", "policy", "policy", "policy", "view", "control", "policy", "policy", "revoke"]
+            for port in (first, second):
+                try:
+                    https_post("/v1/rpc", lookup, paired["token"], port)
+                except urllib.error.HTTPError as error:
+                    assert error.code == 401
+                    error.close()
+                else:
+                    raise AssertionError("revoked device retained access through another route")
             stopped = subprocess.check_output(
                 [str(BINARY), "admin", str(state / "gateway"), "shutdown"],
                 text=True, timeout=5)
             assert json.loads(stopped)["stopping"] is True
             assert server.wait(timeout=5) == 0
         finally:
+            occupied.close()
             if server.poll() is None:
                 server.terminate()
                 server.communicate(timeout=3)
@@ -187,6 +326,26 @@ def main() -> None:
         template = manager.write_frontend_template(proxy, state)
         assert template and "originServerName: localhost" in template.read_text()
         assert "noTLSVerify" not in template.read_text()
+        original = template.read_bytes()
+        for bad in ("zedlink.example.test", "host:443", "https://invalid", "test\ninvalid"):
+            try:
+                manager.write_frontend_template(proxy, state, tunnel_host=bad)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("invalid Worker upstream was accepted")
+        worker = manager.write_frontend_template(proxy, state, tunnel_host="origin.example.test")
+        assert template.read_bytes() == original and worker.parent != template.parent
+        assert "hostname: origin.example.test" in worker.read_text()
+        assert "originServerName: localhost" in worker.read_text()
+        assert "noTLSVerify" not in worker.read_text()
+        config = json.loads((worker.parent / "wrangler.jsonc").read_text())
+        assert config["vars"] == {"ZEDLINK_PUBLIC_ORIGIN": proxy["url"],
+                                  "ZEDLINK_ORIGIN": "https://origin.example.test"}
+        assert not config["workers_dev"] and not config["preview_urls"]
+        for filename in ("worker.mjs", "wrangler.jsonc", "README.md"):
+            generated = worker.parent / filename
+            assert generated.is_file() and generated.stat().st_mode & 0o077 == 0
 
         invalid = dict(proxy, bind=f"192.168.1.5:{free_port()}")
         try:
@@ -196,7 +355,7 @@ def main() -> None:
         else:
             raise AssertionError("public frontend origin accepted a non-loopback bind")
 
-    print("PASS: route migration, HTTPS readiness/fingerprint, paired access after TLS reload, multi-target manifest, duplicate guard and graceful stop")
+    print("PASS: listener recovery, cross-route replay, revocation, WSS, HTTPS identity, TLS reload, multi-target manifest and shutdown")
 
 
 if __name__ == "__main__":
