@@ -3580,151 +3580,15 @@ struct NativeTerminalScreen: View {
     }
 
     private var content: some View {
-            VStack(spacing: 0) {
-                if !embedded { SessionIssueBanner() }
-                if session.terminals.count > 1 && !keyboardFocused {
-                    TerminalTabs()
-                }
-                HStack {
-                    Menu {
-                        ForEach(Array(session.terminals.enumerated()), id: \.element.id) { index, terminal in
-                            Button {
-                                keyboardFocused = false
-                                Task { await session.loadTerminal(terminal) }
-                            } label: {
-                                Label("\(index + 1). \(terminal.title)", systemImage: session.terminalSnapshot?.terminal.id == terminal.id ? "checkmark" : "terminal")
-                            }
-                        }
-                    } label: {
-                        HStack(spacing: 7) {
-                            Image(systemName: "terminal.fill").foregroundStyle(ZLTheme.focus)
-                            Text(session.terminalSnapshot?.terminal.title ?? "Choose terminal").lineLimit(1).font(.subheadline.bold())
-                            Image(systemName: "chevron.down").font(.caption)
-                        }.frame(minHeight: 44)
-                    }.disabled(sending || session.creatingTerminal)
-                    Button {
-                        keyboardFocused = false
-                        Task { await session.createTerminal() }
-                    } label: {
-                        if session.creatingTerminal { ProgressView() }
-                        else { Image(systemName: "plus").frame(width: 44, height: 44) }
-                    }.accessibilityLabel("New terminal")
-                        .disabled(session.creatingTerminal || session.state != .live || !session.capabilities.contains("terminal.create"))
-                    Menu {
-                        Picker("Text size", selection: $size) {
-                            ForEach([12, 15, 18, 21, 24], id: \.self) { value in
-                                Text("\(value) pt").tag(value)
-                            }
-                        }
-                        Toggle("Wrap output", isOn: $wrapOutput)
-                        Button("Find in output", systemImage: "magnifyingglass") {
-                            keyboardFocused = false
-                            searchOutput = true
-                        }.disabled(session.terminalSnapshot == nil)
-                        if session.capabilities.contains("task.catalog") {
-                            Menu("Run configured task") {
-                                ForEach(session.configuredTasks) { task in
-                                    Button(task.label) { Task { await session.runConfiguredTask(task) } }
-                                        .disabled(!session.capabilities.contains("task.run"))
-                                }
-                            }
-                        }
-                        Button("Remote clipboard") { showingClipboard = true }
-                        Button("Recover session") { Task { await session.refresh(); await session.loadProjectContext(page: .terminal) } }
-                    } label: { Image(systemName: "ellipsis").frame(width: 44, height: 44) }
-                    Spacer()
-                    if session.demoPreview { Text("Demo").font(.caption) }
-                    else if session.state != .live { Text("Offline").font(.caption).foregroundStyle(ZLTheme.warning) }
-                    else if session.readOnly || !session.capabilities.contains("terminal.input") { Text("Read only").font(.caption) }
-                    else {
-                        Image(systemName: session.terminalStreaming ? "waveform" : "clock.arrow.circlepath")
-                            .foregroundStyle(session.terminalStreaming ? ZLTheme.healthy : ZLTheme.muted)
-                            .accessibilityLabel(session.terminalStreaming ? "Streaming output" : "Periodic refresh")
-                    }
-                    if !followOutput { Button("Latest") { followOutput = true }.font(.caption) }
-                    if session.terminalSnapshot?.terminal.taskState == "running" && session.capabilities.contains("task.stop") {
-                        Button("Stop", role: .destructive) { Task { await session.stopTerminalTask() } }.font(.caption)
-                    }
-                }.padding(.horizontal, 12)
-                .frame(height: compactTyping ? 0 : nil).clipped()
-                .accessibilityHidden(compactTyping)
-                GeometryReader { geometry in
-                ScrollViewReader { reader in
-                ScrollView(wrapOutput ? .vertical : [.horizontal, .vertical]) {
-                    VStack(alignment: .leading, spacing: 0) {
-                    if session.terminalSnapshot == nil {
-                        ContentUnavailableView {
-                            Label("No terminal selected", systemImage: "terminal")
-                        } description: {
-                            Text(session.capabilities.contains("terminal.create") ? "Start a terminal in this Zed workspace." : "Open one in desktop Zed. Remote creation requires an updated bridge and terminal viewing/input permissions.")
-                        } actions: {
-                            if session.capabilities.contains("terminal.create") {
-                                Button(session.creatingTerminal ? "Starting terminal…" : "New terminal") { Task { await session.createTerminal() } }
-                                    .disabled(session.creatingTerminal || session.state != .live)
-                            }
-                        }
-                    }
-                    if let snapshot = session.terminalSnapshot {
-                        TerminalOutput(snapshot: snapshot, size: fontSize)
-                        .equatable().textSelection(.enabled)
-                        .fixedSize(horizontal: !wrapOutput, vertical: true)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading).padding(10)
-                    }
-                    Color.clear.frame(height: 1).id("terminal-bottom")
-                    }
-                }.background(Color.black).foregroundStyle(Color.white)
-                    .scrollDismissesKeyboard(.interactively)
-                    .simultaneousGesture(DragGesture().onChanged { _ in followOutput = false })
-                .onChange(of: session.terminalSnapshot?.content) { _, _ in if followOutput { reader.scrollTo("terminal-bottom", anchor: .bottom) } }
-                .onChange(of: followOutput) { _, follow in if follow { reader.scrollTo("terminal-bottom", anchor: .bottom) } }
-                .onChange(of: geometry.size, initial: true) { _, _ in
-                    if followOutput { reader.scrollTo("terminal-bottom", anchor: .bottom) }
-                }
-                }
-                .task(id: "\(session.terminalSnapshot?.terminal.id ?? ""):\(size):\(Int(geometry.size.width)):\(Int(geometry.size.height))") {
-                    do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
-                    let font = UIFont.monospacedSystemFont(ofSize: fontSize, weight: .regular)
-                    let cell = ("M" as NSString).size(withAttributes: [.font: font]).width
-                    let columns = min(max(Int((geometry.size.width - 20) / max(cell, 1)), 24), 120)
-                    let rows = min(max(Int((geometry.size.height - 20) / ceil(font.lineHeight)), 8), 80)
-                    await session.resizeTerminal(columns: columns, rows: rows)
-                }
-                }.frame(maxWidth: .infinity, maxHeight: .infinity).background(Color.black)
-            }
-            .safeAreaInset(edge: .bottom, spacing: 0) {
-                if session.capabilities.contains("terminal.input") && !session.readOnly {
-                    if session.terminalSnapshot != nil {
-                        let scope = session.terminalInputScope
-                        TerminalComposer(sending: $sending, focused: $keyboardFocused, input: draft(scope),
-                                         scope: scope, pointSize: fontSize)
-                            .id(scope)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .background(Color.black)
-                    }
-                } else { Text("Enable Send Terminal Input in desktop ZedLink settings.").font(.caption).padding(10) }
-            }
-            .sheet(isPresented: $searchOutput) {
-                TerminalSearch(output: session.terminalSnapshot?.content ?? "")
-                    .id(session.terminalInputScope)
-            }
+        terminalLayout
             .onChange(of: keyboardFocused) { _, focused in
                 if focused { followOutput = true }
             }
             .onChange(of: session.terminalInputScope, initial: true) { _, scope in
-                keyboardFocused = false
-                showingClipboard = false
-                followOutput = true
-                loadedScope = scope
-                let key = "zedlink.terminalDraft." + scope.joined(separator: ".")
-                input = session.terminalDrafts[scope] ?? UserDefaults.standard.string(forKey: key) ?? ""
-                if !input.isEmpty { session.terminalDrafts[scope] = input }
-                UserDefaults.standard.removeObject(forKey: key)
+                restoreDraft(scope)
             }
-            .sheet(isPresented: $showingClipboard) {
-                let binding = draft(session.terminalInputScope)
-                RemoteClipboardView { binding.wrappedValue = $0 }
-            }
-            .navigationTitle(embedded ? "Workspace" : "Terminal").navigationBarTitleDisplayMode(.inline)
+            .navigationTitle(embedded ? "Workspace" : "Terminal")
+            .navigationBarTitleDisplayMode(.inline)
             .toolbar(compactTyping ? .hidden : .automatic, for: .navigationBar)
             .toolbar {
                 if !embedded {
@@ -3738,15 +3602,206 @@ struct NativeTerminalScreen: View {
                     await session.loadTerminal(terminal)
                 }
             }
-            .task(id: session.terminalInputScope + session.operationScope + [
-                scenePhase == .active ? "active" : "inactive",
-                session.state == .live && !session.readOnly ? "live" : "offline"
-            ]) {
+            .task(id: streamScope) {
                 guard scenePhase == .active, !session.demoPreview else { return }
                 await session.followTerminal()
             }
     }
 
+    private var streamScope: [String] {
+        let phase = scenePhase == .active ? "active" : "inactive"
+        let access = session.state == .live && !session.readOnly ? "live" : "offline"
+        return session.terminalInputScope + session.operationScope + [phase, access]
+    }
+
+    private func restoreDraft(_ scope: [String]) {
+        keyboardFocused = false
+        showingClipboard = false
+        followOutput = true
+        loadedScope = scope
+        let key = "zedlink.terminalDraft." + scope.joined(separator: ".")
+        input = session.terminalDrafts[scope] ?? UserDefaults.standard.string(forKey: key) ?? ""
+        if !input.isEmpty { session.terminalDrafts[scope] = input }
+        UserDefaults.standard.removeObject(forKey: key)
+    }
+
+    private var terminalLayout: some View {
+        VStack(spacing: 0) {
+            if !embedded { SessionIssueBanner() }
+            if session.terminals.count > 1 && !keyboardFocused { TerminalTabs() }
+            if !compactTyping { terminalBar }
+            terminalViewport
+        }
+        .safeAreaInset(edge: .bottom, spacing: 0) { composer }
+        .sheet(isPresented: $searchOutput) {
+            TerminalSearch(output: session.terminalSnapshot?.content ?? "")
+                .id(session.terminalInputScope)
+        }
+        .sheet(isPresented: $showingClipboard) {
+            let binding = draft(session.terminalInputScope)
+            RemoteClipboardView { binding.wrappedValue = $0 }
+        }
+    }
+
+    @ViewBuilder private var composer: some View {
+        if session.capabilities.contains("terminal.input") && !session.readOnly {
+            if session.terminalSnapshot != nil {
+                let scope = session.terminalInputScope
+                TerminalComposer(sending: $sending, focused: $keyboardFocused, input: draft(scope),
+                                 scope: scope, pointSize: fontSize)
+                    .id(scope)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .background(Color.black)
+            }
+        } else { Text("Enable Send Terminal Input in desktop ZedLink settings.").font(.caption).padding(10) }
+    }
+
+    private var terminalBar: some View {
+        HStack {
+            terminalSelector
+            Button {
+                keyboardFocused = false
+                Task { await session.createTerminal() }
+            } label: {
+                if session.creatingTerminal { ProgressView() }
+                else { Image(systemName: "plus").frame(width: 44, height: 44) }
+            }.accessibilityLabel("New terminal")
+                .disabled(session.creatingTerminal || session.state != .live || !session.capabilities.contains("terminal.create"))
+            terminalOptions
+            Spacer()
+            if session.demoPreview { Text("Demo").font(.caption) }
+            else if session.state != .live { Text("Offline").font(.caption).foregroundStyle(ZLTheme.warning) }
+            else if session.readOnly || !session.capabilities.contains("terminal.input") { Text("Read only").font(.caption) }
+            else {
+                Image(systemName: session.terminalStreaming ? "waveform" : "clock.arrow.circlepath")
+                    .foregroundStyle(session.terminalStreaming ? ZLTheme.healthy : ZLTheme.muted)
+                    .accessibilityLabel(session.terminalStreaming ? "Streaming output" : "Periodic refresh")
+            }
+            if !followOutput { Button("Latest") { followOutput = true }.font(.caption) }
+            if session.terminalSnapshot?.terminal.taskState == "running" && session.capabilities.contains("task.stop") {
+                Button("Stop", role: .destructive) { Task { await session.stopTerminalTask() } }.font(.caption)
+            }
+        }
+        .padding(.horizontal, 12)
+    }
+
+    private var terminalSelector: some View {
+        Menu {
+            ForEach(Array(session.terminals.enumerated()), id: \.element.id) { index, terminal in
+                Button {
+                    keyboardFocused = false
+                    Task { await session.loadTerminal(terminal) }
+                } label: {
+                    Label("\(index + 1). \(terminal.title)", systemImage: session.terminalSnapshot?.terminal.id == terminal.id ? "checkmark" : "terminal")
+                }
+            }
+        } label: {
+            HStack(spacing: 7) {
+                Image(systemName: "terminal.fill").foregroundStyle(ZLTheme.focus)
+                Text(session.terminalSnapshot?.terminal.title ?? "Choose terminal").lineLimit(1).font(.subheadline.bold())
+                Image(systemName: "chevron.down").font(.caption)
+            }.frame(minHeight: 44)
+        }.disabled(sending || session.creatingTerminal)
+    }
+
+    private var terminalOptions: some View {
+        Menu {
+            Picker("Text size", selection: $size) {
+                ForEach([12, 15, 18, 21, 24], id: \.self) { value in
+                    Text("\(value) pt").tag(value)
+                }
+            }
+            Toggle("Wrap output", isOn: $wrapOutput)
+            Button("Find in output", systemImage: "magnifyingglass") {
+                keyboardFocused = false
+                searchOutput = true
+            }.disabled(session.terminalSnapshot == nil)
+            if session.capabilities.contains("task.catalog") {
+                Menu("Run configured task") {
+                    ForEach(session.configuredTasks) { task in
+                        Button(task.label) { Task { await session.runConfiguredTask(task) } }
+                            .disabled(!session.capabilities.contains("task.run"))
+                    }
+                }
+            }
+            Button("Remote clipboard") { showingClipboard = true }
+            Button("Recover session") { Task { await session.refresh(); await session.loadProjectContext(page: .terminal) } }
+        } label: { Image(systemName: "ellipsis").frame(width: 44, height: 44) }
+        .accessibilityLabel("Terminal options")
+    }
+
+    private struct Viewport: Equatable {
+        let scope: [String]
+        let size: CGSize
+        let fontSize: CGFloat
+    }
+
+    private var terminalViewport: some View {
+        GeometryReader { geometry in
+            let viewport = Viewport(scope: session.terminalInputScope, size: geometry.size, fontSize: fontSize)
+            outputScrollView(size: geometry.size)
+                .task(id: viewport) { await resize(viewport) }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color.black)
+    }
+
+    private func resize(_ viewport: Viewport) async {
+        do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
+        guard !Task.isCancelled, session.terminalInputScope == viewport.scope else { return }
+        let font = UIFont.monospacedSystemFont(ofSize: viewport.fontSize, weight: .regular)
+        let cell = ("M" as NSString).size(withAttributes: [.font: font]).width
+        let columns = min(max(Int((viewport.size.width - 20) / max(cell, 1)), 24), 120)
+        let rows = min(max(Int((viewport.size.height - 20) / ceil(font.lineHeight)), 8), 80)
+        await session.resizeTerminal(columns: columns, rows: rows)
+    }
+
+    private func outputScrollView(size: CGSize) -> some View {
+        let axes: Axis.Set = wrapOutput ? .vertical : [.horizontal, .vertical]
+        return ScrollViewReader { reader in
+            ScrollView(axes) {
+                VStack(alignment: .leading, spacing: 0) {
+                    terminalContents
+                    Color.clear.frame(height: 1).id("terminal-bottom")
+                }
+            }
+            .background(Color.black)
+            .foregroundStyle(Color.white)
+            .scrollDismissesKeyboard(.interactively)
+            .simultaneousGesture(DragGesture().onChanged { _ in followOutput = false })
+            .onChange(of: session.terminalSnapshot?.content) { _, _ in
+                if followOutput { reader.scrollTo("terminal-bottom", anchor: .bottom) }
+            }
+            .onChange(of: followOutput) { _, follow in
+                if follow { reader.scrollTo("terminal-bottom", anchor: .bottom) }
+            }
+            .onChange(of: size, initial: true) { _, _ in
+                if followOutput { reader.scrollTo("terminal-bottom", anchor: .bottom) }
+            }
+        }
+    }
+
+    @ViewBuilder private var terminalContents: some View {
+        if let snapshot = session.terminalSnapshot {
+            TerminalOutput(snapshot: snapshot, size: fontSize)
+                .equatable()
+                .textSelection(.enabled)
+                .fixedSize(horizontal: !wrapOutput, vertical: true)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                .padding(10)
+        } else {
+            ContentUnavailableView {
+                Label("No terminal selected", systemImage: "terminal")
+            } description: {
+                Text(session.capabilities.contains("terminal.create") ? "Start a terminal in this Zed workspace." : "Open one in desktop Zed. Remote creation requires an updated bridge and terminal viewing/input permissions.")
+            } actions: {
+                if session.capabilities.contains("terminal.create") {
+                    Button(session.creatingTerminal ? "Starting terminal…" : "New terminal") { Task { await session.createTerminal() } }
+                        .disabled(session.creatingTerminal || session.state != .live)
+                }
+            }
+        }
+    }
 }
 
 private struct TerminalOutput: View, Equatable {
