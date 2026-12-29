@@ -16,7 +16,14 @@ final class ZedLinkAPNsDelegate: NSObject, UIApplicationDelegate {
 }
 
 @MainActor final class ApprovalNotifications: NSObject, ObservableObject, UNUserNotificationCenterDelegate {
-    static let shared = ApprovalNotifications()
+    static let shared = ApprovalNotifications(defaults: .standard)
+    private let defaults: UserDefaults
+
+    init(defaults: UserDefaults) {
+        self.defaults = defaults
+        super.init()
+    }
+
     var handler: (([String: String], String) async -> Void)? {
         didSet { Task { await drainResponses() } }
     }
@@ -79,7 +86,7 @@ final class ZedLinkAPNsDelegate: NSObject, UIApplicationDelegate {
     private var registrationTimeout: Task<Void, Never>?
     private(set) var remoteToken: String?
     var onRemoteToken: (() -> Void)?
-    var enabled: Bool { UserDefaults.standard.bool(forKey: "zedlink.approvalNotifications") }
+    var enabled: Bool { defaults.bool(forKey: "zedlink.approvalNotifications") }
 
     func requestRemoteRegistration() {
         guard enabled, permitted else { return }
@@ -183,7 +190,7 @@ final class ZedLinkAPNsDelegate: NSObject, UIApplicationDelegate {
                 throw GatewayFailure.native("Notifications are blocked. Open iPhone notification settings and allow alerts for ZedLink.")
             }
             let allowed = try await center.requestAuthorization(options: [.alert, .sound, .badge])
-            UserDefaults.standard.set(allowed, forKey: "zedlink.approvalNotifications")
+            defaults.set(allowed, forKey: "zedlink.approvalNotifications")
             configure()
             await refreshStatus()
             return allowed
@@ -226,7 +233,7 @@ final class ZedLinkAPNsDelegate: NSObject, UIApplicationDelegate {
 
     func disable() {
         UNUserNotificationCenter.current().setBadgeCount(0) { _ in }
-        UserDefaults.standard.set(false, forKey: "zedlink.approvalNotifications")
+        defaults.set(false, forKey: "zedlink.approvalNotifications")
         registrationTimeout?.cancel()
         registrationTimeout = nil
         UIApplication.shared.unregisterForRemoteNotifications()

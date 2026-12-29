@@ -235,6 +235,7 @@ private struct ConnectionPreviewNotice: View {
 
 private struct ConnectionHeading: View {
     @EnvironmentObject private var session: SessionManager
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     let profile: ConnectionProfile
     let state: LinkState?
     var viewOnly = false
@@ -282,7 +283,8 @@ private struct ConnectionHeading: View {
                 .font(.subheadline.weight(.medium)).foregroundStyle(ZLTheme.focus)
             Text(verbatim: profile.endpoint)
                 .font(.footnote.monospaced()).foregroundStyle(ZLTheme.muted)
-                .lineLimit(detail ? nil : 1).truncationMode(.middle)
+                .lineLimit(detail || dynamicTypeSize.isAccessibilitySize ? nil : 1)
+                .truncationMode(.middle)
                 .fixedSize(horizontal: false, vertical: true)
         }
         .frame(maxWidth: .infinity, alignment: .leading)

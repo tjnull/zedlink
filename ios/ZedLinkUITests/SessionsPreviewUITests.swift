@@ -13,7 +13,6 @@ final class SessionsPreviewUITests: XCTestCase {
         XCTAssertTrue(app.navigationBars["Activity"].waitForExistence(timeout: 5))
         XCTAssertTrue(app.staticTexts["Orbit API · Hermes Agent"].firstMatch.exists)
         XCTAssertTrue(app.staticTexts["Orbit Notes · Claude Code"].firstMatch.exists)
-        XCTAssertTrue(app.buttons["inbox-notice-" + String(repeating: "a", count: 64)].exists)
         capture("Activity-inbox-demo", in: app)
         let search = app.searchFields.firstMatch
         search.tap()
@@ -25,6 +24,11 @@ final class SessionsPreviewUITests: XCTestCase {
         ).firstMatch
         XCTAssertTrue(dismissSearch.waitForExistence(timeout: 5))
         dismissSearch.tap()
+        // The chart and attention rows can push recent alerts out of the lazy list.
+        let notice = app.buttons["inbox-notice-" + String(repeating: "a", count: 64)]
+        for _ in 0..<4 where !notice.exists { app.swipeUp() }
+        XCTAssertTrue(notice.waitForExistence(timeout: 5))
+        capture("Activity-recent-alerts-demo", in: app)
         app.tabBars.buttons["Sessions"].tap()
         XCTAssertTrue(app.navigationBars["Sessions"].waitForExistence(timeout: 5))
     }
@@ -203,6 +207,8 @@ final class SessionsPreviewUITests: XCTestCase {
         app.launch()
         let row = app.buttons["thread-demo-nav"]
         XCTAssertTrue(row.waitForExistence(timeout: 10))
+        XCTAssertTrue(row.isEnabled)
+        if !row.isHittable { app.swipeUp() }
         row.tap()
         let field = app.textViews["composer"]
         XCTAssertTrue(field.waitForExistence(timeout: 5))

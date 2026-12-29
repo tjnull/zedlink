@@ -1,7 +1,16 @@
+import CryptoKit
 import XCTest
 @testable import ZedLink
 
 final class ConversationCacheTests: XCTestCase {
+    // Unsigned simulator apps have no Keychain access group. Exercise real sealing
+    // with a per-test key shared only by the cache instances in this test.
+    private let key = SymmetricKey(size: .bits256)
+
+    private func makeCache(_ url: URL) -> ConversationCache {
+        ConversationCache(storageURL: url, vault: LocalVault(testKey: key))
+    }
+
     func testMigratesLegacyCacheAndSkipsUnchangedWrite() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("zedlink-cache-test-\(UUID())")
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -14,7 +23,7 @@ final class ConversationCacheTests: XCTestCase {
                                       activityTruncated: false, pendingApprovals: [], rewindPoints: [], subagents: [])
         let original = try XCTUnwrap(CachedConversation(gatewayID: "gateway", targetID: "project", snapshot: snapshot))
         try JSONEncoder().encode([original]).write(to: file)
-        let cache = ConversationCache(storageURL: file)
+        let cache = makeCache(file)
         let migrated = await cache.read(gatewayID: "gateway", targetID: "project", threadID: "thread")
         XCTAssertEqual(migrated?.entries, original.entries)
         XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
@@ -26,7 +35,7 @@ final class ConversationCacheTests: XCTestCase {
         await cache.save(try XCTUnwrap(CachedConversation(gatewayID: "gateway", targetID: "project", snapshot: snapshot)))
         let unchanged = await cache.read(gatewayID: "gateway", targetID: "project", threadID: "thread")
         XCTAssertEqual(unchanged?.updatedAt, original.updatedAt)
-        let restored = await ConversationCache(storageURL: file).read(gatewayID: "gateway", targetID: "project", threadID: "thread")
+        let restored = await makeCache(file).read(gatewayID: "gateway", targetID: "project", threadID: "thread")
         XCTAssertEqual(restored?.entries, original.entries)
     }
 
@@ -34,7 +43,7 @@ final class ConversationCacheTests: XCTestCase {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("zedlink-cache-test-\(UUID())")
         defer { try? FileManager.default.removeItem(at: directory) }
         let file = directory.appendingPathComponent("conversations.json")
-        let cache = ConversationCache(storageURL: file)
+        let cache = makeCache(file)
         for index in 0..<25 {
             let snapshot = ThreadSnapshot(threadID: "thread-\(index)", title: "Fixture \(index)", status: "Idle", currentTurnID: nil,
                                           instanceID: "instance", epoch: "epoch", lastSequence: 1,
@@ -44,7 +53,7 @@ final class ConversationCacheTests: XCTestCase {
             let saved = try XCTUnwrap(CachedConversation(gatewayID: "gateway", targetID: "project", snapshot: snapshot))
             await cache.save(saved)
         }
-        let restored = await ConversationCache(storageURL: file).list(gatewayID: "gateway", targetID: "project")
+        let restored = await makeCache(file).list(gatewayID: "gateway", targetID: "project")
         XCTAssertEqual(restored.count, 24)
         XCTAssertFalse(restored.contains { $0.threadID == "thread-0" })
         XCTAssertTrue(restored.contains { $0.threadID == "thread-24" })
@@ -54,7 +63,7 @@ final class ConversationCacheTests: XCTestCase {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("zedlink-cache-test-\(UUID())")
         defer { try? FileManager.default.removeItem(at: directory) }
         let file = directory.appendingPathComponent("conversations.json")
-        let cache = ConversationCache(storageURL: file)
+        let cache = makeCache(file)
         for index in 0..<20 {
             let snapshot = ThreadSnapshot(threadID: "thread-\(index)", title: "Fixture \(index)", status: "Idle", currentTurnID: nil,
                                           instanceID: "instance", epoch: "epoch", lastSequence: 1,
@@ -64,7 +73,7 @@ final class ConversationCacheTests: XCTestCase {
                                           activityTruncated: false, pendingApprovals: [], rewindPoints: [], subagents: [])
             await cache.save(try XCTUnwrap(CachedConversation(gatewayID: "gateway", targetID: "project", snapshot: snapshot)))
         }
-        let restored = await ConversationCache(storageURL: file).list(gatewayID: "gateway", targetID: "project")
+        let restored = await makeCache(file).list(gatewayID: "gateway", targetID: "project")
         XCTAssertLessThan(restored.count, 20)
         XCTAssertTrue(restored.contains { $0.threadID == "thread-19" })
         XCTAssertFalse(restored.contains { $0.threadID == "thread-0" })
@@ -75,7 +84,7 @@ final class ConversationCacheTests: XCTestCase {
     func testOlderSaveCannotReplaceNewerConversation() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("zedlink-cache-test-\(UUID())")
         defer { try? FileManager.default.removeItem(at: directory) }
-        let cache = ConversationCache(storageURL: directory.appendingPathComponent("conversations.json"))
+        let cache = makeCache(directory.appendingPathComponent("conversations.json"))
         func snapshot(_ title: String) -> ThreadSnapshot {
             ThreadSnapshot(threadID: "thread", title: title, status: "Idle", currentTurnID: nil,
                            instanceID: "instance", epoch: "epoch", lastSequence: 1,
@@ -98,7 +107,7 @@ final class ConversationCacheTests: XCTestCase {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("zedlink-cache-test-\(UUID())")
         defer { try? FileManager.default.removeItem(at: directory) }
         let file = directory.appendingPathComponent("conversations.json")
-        let cache = ConversationCache(storageURL: file)
+        let cache = makeCache(file)
         let entries = (0..<140).map { "## Assistant\n\nEntry \($0)" }
         let snapshot = ThreadSnapshot(threadID: "thread", title: "Fixture", status: "Idle", currentTurnID: nil,
                                       instanceID: "instance", epoch: "epoch", lastSequence: 2,
@@ -113,13 +122,13 @@ final class ConversationCacheTests: XCTestCase {
         XCTAssertEqual(saved.displaySnapshot.entries.last, entries.last)
         XCTAssertEqual(saved.displaySnapshot(visibleCount: 128).entryStartIndex, 12)
         await cache.save(saved)
-        let restored = ConversationCache(storageURL: file)
+        let restored = makeCache(file)
         let page = await restored.read(gatewayID: "gateway", targetID: "project", threadID: "thread")
         XCTAssertEqual(page?.entries.last, entries.last)
         let otherTarget = await restored.list(gatewayID: "gateway", targetID: "other")
         XCTAssertTrue(otherTarget.isEmpty)
         await restored.remove(gatewayID: "gateway", targetID: "project", threadID: "thread")
-        let afterRemoval = await ConversationCache(storageURL: file).list(gatewayID: "gateway", targetID: "project")
+        let afterRemoval = await makeCache(file).list(gatewayID: "gateway", targetID: "project")
         XCTAssertTrue(afterRemoval.isEmpty)
     }
 }

@@ -475,7 +475,7 @@ struct SessionsView: View {
                 } label: { row }
                 .buttonStyle(.plain)
                 .accessibilityIdentifier("thread-" + item.thread.id)
-                .disabled(session.demoPreview && item.thread.id != "demo-docs")
+                .disabled(session.demoPreview && !["demo-docs", "demo-nav"].contains(item.thread.id))
             }
             Button { library.toggle(item.id) } label: {
                 Image(systemName: pinned ? "pin.fill" : "pin").font(.subheadline)

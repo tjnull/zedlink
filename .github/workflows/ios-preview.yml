@@ -52,7 +52,7 @@ jobs:
             -parallel-testing-enabled NO -only-testing:ZedLinkTests \
             -only-testing:ZedLinkUITests/OnboardingUITests \
             -only-testing:ZedLinkUITests/SessionsPreviewUITests CODE_SIGNING_ALLOWED=NO test \
-            | awk '/Test (Case|Suite)|Executed [0-9]+ tests|warning:|error:|TEST (SUCCEEDED|FAILED)/ {print; fflush()}'
+            | awk '/^ExtractAppIntentsMetadata |^AppIntentsSSUTraining |Test (Case|Suite)|Executed [0-9]+ tests|warning:|error:|TEST (SUCCEEDED|FAILED)/ {print; fflush()}'
       - name: Verify embedded Live Activity, Share extension and Watch app
         if: ${{ !cancelled() }}
         run: |
@@ -62,6 +62,7 @@ jobs:
             exit 0
           fi
           python3 tools/test_ios_companions.py "$app"
+          find "$app" -name extract.actionsdata -exec wc -c {} +
       - name: Export UI test screenshots
         if: always()
         run: |

@@ -2,8 +2,12 @@ import XCTest
 @testable import ZedLink
 
 @MainActor final class TurnNotificationReceiptsTests: XCTestCase {
-    func testApplePushSetupAndDeliveryAreDifferentStates() {
-        let notifications = ApprovalNotifications()
+    func testApplePushSetupAndDeliveryAreDifferentStates() throws {
+        let suite = "push-registration-" + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let notifications = ApprovalNotifications(defaults: defaults)
+        defaults.set(true, forKey: "zedlink.approvalNotifications")
         notifications.setNativePushStatus("Setup required", needsProvider: true)
         XCTAssertFalse(notifications.backgroundReady)
         XCTAssertTrue(notifications.needsProvider)
@@ -13,6 +17,14 @@ import XCTest
         notifications.remoteRegistrationFailed("Test failure")
         XCTAssertFalse(notifications.backgroundReady)
         XCTAssertTrue(notifications.nativePushStatus.contains("Test failure"))
+
+        defaults.set(false, forKey: "zedlink.approvalNotifications")
+        notifications.setNativePushStatus("Disabled")
+        notifications.remoteRegistrationFailed("Late failure")
+        notifications.receivedRemoteToken("Late token")
+        XCTAssertEqual(notifications.nativePushStatus, "Disabled")
+        XCTAssertNil(notifications.remoteToken)
+        XCTAssertFalse(notifications.backgroundReady)
     }
 
     func testInboxAndForegroundPushShareOneReceiptPerGateway() throws {
