@@ -1,8 +1,9 @@
-# ZedLink iOS 1.0.26 (27) compilation status
+# ZedLink iOS 1.0.26 (27) release status
 
-Checked December 29, 2026, 22:21 UTC on MacBook M2. **This candidate has not
-been uploaded to TestFlight.** Native object compilation passed for all four
-targets; a signed, installable build remains blocked by the execution environment.
+Updated December 29, 2026. **Build 27 has not been uploaded to TestFlight.**
+TJ's completed simulator run passed 111 tests and checked all three embedded
+products. Mac object compilation also passed for all four targets. Signed
+packaging remains blocked by local execution services and App Group provisioning.
 
 ## Source
 
@@ -18,6 +19,27 @@ project-search dismissal and Machines.swift compiler fixes are already in this s
 Use a matching preview gateway and patched Zed for integration acceptance.
 
 ## Verified checks
+
+### Existing GitHub simulator run
+
+[Run 52554225671](https://github.com/tjnull/zedlink/actions/runs/52554225671),
+job `preview`, completed successfully on December 29 at the exact application
+source `65b1e7c51bc9618f6002188f49517692f8a6e6a4`. The Mac agent read its job logs
+and retained the artifact before its two-day expiry; it did not dispatch a run.
+
+- 91 unit tests passed.
+- 20 selected UI tests passed: four onboarding and sixteen Sessions preview tests.
+- Zero failures in the selected tests.
+- Actual simulator `.app` checks passed for the embedded Live Activity, Share
+  extension and Watch app, all carrying build 27.
+
+The workflow selected those UI classes explicitly. The eleven paired-gateway
+`SessionWorkspaceUITests` were not selected; they must not be counted as passing
+or skipped. This run does not establish physical-device behavior or distribution
+signing. Its artifact SHA-256 is
+`31d694d16654b8a8006d939fb3cd35ebc5b653d2f6c4ff8174a053a96f8574cd`.
+
+### Local compilation
 
 Installed toolchain: Xcode 26.6, iPhoneOS SDK 26.5, watchOS SDK 26.5.
 
@@ -46,21 +68,62 @@ APNs condition. Existing `ApprovalNotifications.swift` Sendable warnings remain.
 | Share extension | `f65551980f71e5a9c355d78e01c021451678ec51c827cfb142de307984fd5832` |
 | Watch app | `096b15a39da3b1fb52f3926dfb3611d8a4f91ff8444049980a9166a99bec829a` |
 
-## Remaining build and release gates
+## Four-product release automation
+
+The new [packaging helper](../tools/package_ios_release.py) handles the phone,
+Activity extension, Share extension and Watch app. It creates an isolated snapshot
+with per-target Release signing settings and an export mapping for four profiles.
+The tracked project remains usable with automatic signing for other developers.
+
+Its preflight requires a clean commit, recorded passing test evidence, and no iOS
+source/configuration difference from the tested commit. It checks profile expiry,
+team, distribution certificate, production push and actual App Group grants.
+An enabled capability with no assigned group fails preflight.
+
+After archive/export, verification requires four device products, matching
+versions/builds, correct extension points and Watch companion, expected embedded
+profiles, strict code signatures, signing certificate and distribution entitlements.
+An IPA verification receipt is written only after these gates pass. The helper
+does not upload. Account-specific configuration, profiles and receipts stay outside
+the repository; see [packaging setup](iOS-Packaging.md).
+
+Six local packaging regression tests pass, including rejection of missing groups,
+wrong certificates, development/ad hoc profiles, stale Watch versions and simulator
+products. These tests validate the release checks; native archive/export has not run
+successfully in this executor.
+
+## Provisioning progress and remaining gates
+
+Apple API readback confirmed the new Share and Watch bundle IDs were missing.
+Both are now registered. The Watch App Store profile is created and installed;
+its CMS content signature and expected certificate/entitlements were checked.
+macOS trust/signing verification remains a separate uncompleted gate.
+
+The Share App ID has the App Groups capability enabled. **The group is not yet
+assigned**, and no incomplete Share profile was issued. The phone's existing
+production-push profile has no App Group grant. Its current profile was preserved
+until group assignment can be completed and replacement profiles obtained.
+
+Register/assign `group.dev.zedlink.app` to the phone and Share App IDs using the
+Developer portal or Xcode, then regenerate those two profiles. Enabling the
+capability alone does not assign a group. Apple's [capability instructions](https://developer.apple.com/help/account/identifiers/enable-app-capabilities)
+describe the assignment and affected profile regeneration.
+
+### Local execution blocker
 
 The full `xcodebuild build` aborts with SIGABRT (subprocess -6 / shell status 134)
 before target compilation. CoreSimulator service lookup is refused. The logs also
-report unavailable file-event/cache services. No simulator tests, linked application,
-asset packaging, signed archive/export, device installation, or TestFlight upload
-completed in this run. Source configuration checks do not verify embedded products
-in an actual `.app`. No hosted build was dispatched.
+report unavailable file-event/cache services. A fresh `xcodebuild -list` probe at
+23:42 UTC also aborted with -6; even project discovery is affected. No simulator
+tests, linked application, asset packaging, signed archive/export, device installation
+or TestFlight upload completed locally. The successful simulator evidence above
+comes from TJ's existing GitHub run.
 
 Resume in a Mac desktop execution session with working native services. Run the
-full unit/UI suite on isolated data and the existing companion verifier against
-the actual built app. Distribution provisioning must cover the new Watch and Share
-bundle IDs and `group.dev.zedlink.app` for both the phone and Share extension.
-Do not reuse the earlier two-bundle archive/export scripts unchanged. Verify all
-four signed products and their matching version/build before uploading.
+applicable unit/UI checks on isolated data and the existing companion verifier
+against the actual device app. Complete App Group assignment and both affected
+profiles, then use the four-product packaging path. Verify the signed IPA before
+uploading and read back Apple processing and exact tester-group access afterward.
 
 ## Apple status, checked 22:18 UTC
 

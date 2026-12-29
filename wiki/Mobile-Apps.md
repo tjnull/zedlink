@@ -22,9 +22,11 @@ The current iOS and Android source can display fenced Mermaid charts and layouts
 
 This source update needs an iOS 17+ phone, a paired watchOS 10+ Watch for the companion, and Xcode with both platform SDKs. Enable the App Group `group.dev.zedlink.app` on the phone and Share extension provisioning profiles. Sign the app and its three embedded products. The earlier simulator result above covers a previous version.
 
-[Mac compilation status for 1.0.26 (27)](iOS-Release-1.0.26.md): all four targets
-compile into native objects. Full Xcode tests, signed packaging and TestFlight
-delivery remain blocked in that execution session.
+[Release status for 1.0.26 (27)](iOS-Release-1.0.26.md): TJ's existing simulator
+run passed 91 unit and 20 selected UI tests and checked all three embedded
+products. Mac native object compilation also passed. Four-product packaging
+automation is prepared; App Group provisioning and local Xcode service access
+still block signed packaging and TestFlight delivery.
 
 | Feature | How to try it |
 | --- | --- |
