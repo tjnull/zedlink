@@ -2,7 +2,13 @@ import Foundation
 
 enum RouteKind: String, CaseIterable, Codable, Identifiable {
     case tailscale = "Tailscale"
+    case netBird = "NetBird"
     case wireGuard = "WireGuard"
+    case zeroTier = "ZeroTier"
+    case twingate = "Twingate"
+    case headscale = "Headscale"
+    case sshRelay = "SSH relay"
+    case sshLocal = "SSH local forward"
     case otherVPN = "Other VPN"
     case local = "Local HTTPS"
     case custom = "Custom HTTPS"
@@ -12,10 +18,16 @@ enum RouteKind: String, CaseIterable, Codable, Identifiable {
     var guidance: String {
         switch self {
         case .tailscale: "Connect your existing Tailscale app, then enter the workstation's verified HTTPS hostname."
-        case .wireGuard: "Connect your existing WireGuard tunnel and enter a hostname routed to the workstation."
+        case .netBird: "Connect both devices in NetBird. Check peer DNS and allow the gateway TCP port in your access policy."
+        case .wireGuard: "Activate your WireGuard tunnel. Check that AllowedIPs includes the workstation and DNS resolves the HTTPS hostname."
+        case .zeroTier: "Join the same private ZeroTier network as the workstation. Confirm both devices are authorized and the gateway port is allowed."
+        case .twingate: "Connect Twingate and use the resource hostname. Check that your account can access the gateway port through the Connector."
+        case .headscale: "Connect your Tailscale client to the same Headscale server. Check private DNS and certificate trust."
+        case .sshRelay: "Use the VPS HTTPS name. The VPS can read traffic. Check that the relay forwards WebSockets and verifies the gateway certificate."
+        case .sshLocal: "Requires an external SSH forward reachable from this phone. The certificate name must resolve to loopback on this device."
         case .otherVPN: "Connect a VPN that routes to the workstation, then enter its HTTPS address."
         case .local: "Join the same trusted local network and use a certificate valid for the entered hostname."
-        case .custom: "Enter the HTTPS address of a trusted reverse proxy that forwards ZedLink API requests."
+        case .custom: "Use a trusted HTTPS proxy with WebSocket support. If Cloudflare Access requires sign-in, open ZedLink in Safari."
         }
     }
 }
@@ -244,6 +256,7 @@ struct NativeEntryMeta: Equatable {
 
     var imageIDs: [String] = []
     var toolFailed = false
+    var outputAvailable = false
 
     static func page(_ raw: Any?, count: Int) -> [NativeEntryMeta?] {
         guard let rows = raw as? [[String: Any]], rows.count == count else {
@@ -254,7 +267,8 @@ struct NativeEntryMeta: Equatable {
                             callID: row["call_id"] as? String,
                             elicitationID: row["elicitation_id"] as? String,
                             imageIDs: (row["image_ids"] as? [String] ?? []).filter { UInt64($0) != nil },
-                            toolFailed: row["kind"] as? String == "tool" && row["status"] as? String == "failed")
+                            toolFailed: row["kind"] as? String == "tool" && row["status"] as? String == "failed",
+                            outputAvailable: row["output_available"] as? Bool == true)
         }
     }
 }
@@ -285,7 +299,24 @@ struct NativeQueueEntry: Identifiable, Equatable {
     }
 }
 
+struct DesktopWorkspace: Identifiable, Equatable {
+    let id: String
+    let name: String
+    let kind: String
+
+    static func projects(_ response: [String: Any]) -> [DesktopWorkspace] {
+        guard response["read_only"] as? Bool == false,
+              let rows = response["desktop_projects"] as? [[String: Any]] else { return [] }
+        return rows.compactMap { row in
+            guard let id = row["id"] as? String, UUID(uuidString: id) != nil,
+                  let name = row["name"] as? String, let kind = row["kind"] as? String else { return nil }
+            return DesktopWorkspace(id: id, name: name, kind: kind)
+        }
+    }
+}
+
 struct NativeEditReview: Equatable {
+    var undoToken: String? = nil
     let threadID: String
     let instanceID: String
     let epoch: String
@@ -518,6 +549,13 @@ struct PendingSend: Codable {
     var text: String?
     var contextPaths: [String] = []
     var attachments: [PromptAttachment] = []
+
+    func confirmedImmediateDelivery(_ result: [String: Any]) -> Bool {
+        guard !id.isEmpty, let nativeID = result["native_request_id"] as? String,
+              nativeID.hasSuffix(":" + id), let outcome = result["outcome"] as? String else { return false }
+        if outcome == "queued" { return (result["queue_entry_id"] as? Int ?? -1) >= 0 }
+        return ["removed", "local_completed", "desktop_review_required"].contains(outcome)
+    }
 
     func confirmedDelivery(_ status: [String: Any]) -> String? {
         guard status["known"] as? Bool == true, status["thread_id"] as? String == threadID,

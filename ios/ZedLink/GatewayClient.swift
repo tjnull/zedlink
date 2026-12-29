@@ -28,7 +28,9 @@ enum GatewayFailure: LocalizedError {
         case .status(let status): "Gateway returned HTTP \(status)."
         case .native(let code):
             switch code {
-            case "UNAUTHENTICATED": "Device pairing is missing or revoked."
+            case "UNAUTHENTICATED": "Device pairing is missing, expired or revoked."
+            case "DEVICE_TARGET_DENIED": "This project is outside this device’s access. Choose an authorized project."
+            case "DEVICE_ACCESS_CHANGED", "DEVICE_READ_ONLY": "Device access changed. Refresh before continuing."
             case "THREAD_NOT_EXPOSED": "This thread is no longer exposed in desktop Zed."
             case "INSTANCE_UNAVAILABLE": "Desktop Zed is unavailable."
             case "STALE_SETTINGS": "The choices changed in Zed. Check the updated list before choosing again."
@@ -134,6 +136,10 @@ struct GatewayClient {
             }
         }
         guard let http = response as? HTTPURLResponse else { throw GatewayFailure.invalidResponse }
+        if path == "/v1/gateway" && ((300..<400).contains(http.statusCode)
+            || [401, 403].contains(http.statusCode) || http.mimeType == "text/html") {
+            throw GatewayFailure.native("Gateway discovery was blocked or redirected. Check the address and proxy policy. If Cloudflare Access requires sign-in, use ZedLink in Safari.")
+        }
         if (300..<400).contains(http.statusCode) { throw GatewayFailure.redirected }
         guard data.count <= 4_194_304,
               let object = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
@@ -147,7 +153,8 @@ struct GatewayClient {
 
     func gatewayID() async throws -> String {
         let object = try await call("/v1/gateway", freshTransport: true)
-        guard object["version"] as? Int == 1, let id = object["gateway_id"] as? String else {
+        guard object["version"] as? Int == 1, let id = object["gateway_id"] as? String,
+              UUID(uuidString: id) != nil else {
             throw GatewayFailure.invalidResponse
         }
         return id

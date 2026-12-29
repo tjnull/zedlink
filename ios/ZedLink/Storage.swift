@@ -68,6 +68,55 @@ actor CredentialVault {
     }
 }
 
+enum DeliveryReceipts {
+    static func prefix(_ profile: ConnectionProfile) -> String {
+        "zedlink.receipts.\(profile.gatewayID.lowercased())."
+    }
+
+    private static func key(_ profile: ConnectionProfile, _ target: String) -> String {
+        prefix(profile) + target
+    }
+
+    static func load(_ profile: ConnectionProfile, _ target: String, defaults: UserDefaults = .standard) -> [PendingSend] {
+        guard let bytes = defaults.data(forKey: key(profile, target)) else { return [] }
+        return (try? JSONDecoder().decode([PendingSend].self, from: bytes)) ?? []
+    }
+
+    static func save(_ receipt: PendingSend, _ profile: ConnectionProfile, _ target: String,
+                     defaults: UserDefaults = .standard) {
+        var rows = load(profile, target, defaults: defaults)
+        guard !rows.contains(where: { $0.id == receipt.id }) else { return }
+        rows.append(receipt)
+        if let bytes = try? JSONEncoder().encode(rows) { defaults.set(bytes, forKey: key(profile, target)) }
+    }
+
+    static func remove(_ id: String, _ profile: ConnectionProfile, _ target: String,
+                       defaults: UserDefaults = .standard) {
+        let rows = load(profile, target, defaults: defaults).filter { $0.id != id }
+        if rows.isEmpty {
+            defaults.removeObject(forKey: key(profile, target))
+        } else if let bytes = try? JSONEncoder().encode(rows) {
+            defaults.set(bytes, forKey: key(profile, target))
+        }
+    }
+
+    static func migrate(_ profiles: [ConnectionProfile], defaults: UserDefaults = .standard) {
+        let keys = defaults.dictionaryRepresentation().keys
+        for profile in profiles {
+            let oldPrefix = "zedlink.pending.\(profile.id)."
+            for oldKey in keys where oldKey.hasPrefix(oldPrefix) {
+                guard let data = defaults.data(forKey: oldKey),
+                      let receipt = try? JSONDecoder().decode(PendingSend.self, from: data) else { continue }
+                let target = String(oldKey.dropFirst(oldPrefix.count))
+                save(receipt, profile, target, defaults: defaults)
+                if load(profile, target, defaults: defaults).contains(where: { $0.id == receipt.id }) {
+                    defaults.removeObject(forKey: oldKey)
+                }
+            }
+        }
+    }
+}
+
 @MainActor final class ProfileStore: ObservableObject {
     @Published private(set) var profiles: [ConnectionProfile] = []
     private let key = "zedlink.profiles.v1"
@@ -141,6 +190,7 @@ actor CredentialVault {
         if let data = UserDefaults.standard.data(forKey: key),
            let profiles = try? JSONDecoder().decode([ConnectionProfile].self, from: data) {
             self.profiles = profiles
+            DeliveryReceipts.migrate(profiles)
         }
     }
 
@@ -205,7 +255,7 @@ actor CredentialVault {
         let selection = "zedlink.selected.\(profile.gatewayID.lowercased())."
         for key in defaults.dictionaryRepresentation().keys {
             if key.hasPrefix("zedlink.draft.\(id).") || key.hasPrefix("zedlink.pending.\(id).") ||
-                (lastRoute && key.hasPrefix(selection)) {
+                (lastRoute && (key.hasPrefix(selection) || key.hasPrefix(DeliveryReceipts.prefix(profile)))) {
                 defaults.removeObject(forKey: key)
             }
         }
