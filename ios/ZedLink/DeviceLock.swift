@@ -5,6 +5,8 @@ import UIKit
 /// Protects foreground access. Notification previews and Live Activities have independent settings.
 @MainActor final class DeviceLock: ObservableObject {
     private static let key = "zedlink.requireOwner"
+    private static let approveKey = "zedlink.authenticateApprovals"
+    @Published private(set) var verifyGrants = UserDefaults.standard.bool(forKey: DeviceLock.approveKey)
     @Published private(set) var enabled: Bool
     @Published private(set) var locked: Bool
     @Published private(set) var busy = false
@@ -45,6 +47,33 @@ import UIKit
                 covers.append(cover)
             }
         }
+    }
+
+    func changeGrantVerification(_ enabled: Bool) {
+        guard !busy else { return }
+        let attempt = LAContext()
+        context = attempt
+        busy = true
+        message = ""
+        Task {
+            let allowed = try? await attempt.evaluatePolicy(.deviceOwnerAuthentication,
+                localizedReason: "Change verification for agent approvals")
+            guard context === attempt else { return }
+            context = nil
+            busy = false
+            guard allowed == true else { message = "Verification unchanged."; return }
+            UserDefaults.standard.set(enabled, forKey: Self.approveKey)
+            verifyGrants = enabled
+        }
+    }
+
+    static var requiresGrantVerification: Bool { UserDefaults.standard.bool(forKey: approveKey) }
+
+    static func verifyGrant() async -> Bool {
+        let attempt = LAContext()
+        let allowed = try? await attempt.evaluatePolicy(.deviceOwnerAuthentication,
+            localizedReason: "Confirm this agent permission in Zed")
+        return allowed == true && !Task.isCancelled
     }
 
     func authenticate(setting: Bool? = nil) {

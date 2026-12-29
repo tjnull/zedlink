@@ -179,7 +179,7 @@ struct GatewayClient {
         // Recheck before every authenticated call. A changed endpoint never receives the token.
         try await verifyIdentity()
         var envelope: [String: Any] = ["version": 1, "request_id": requestID, "method": method, "params": params]
-        if !["instance.list", "notifications.inbox", "notifications.update"].contains(method), let targetID { envelope["target_id"] = targetID }
+        if !["instance.list", "machine.metrics", "notifications.inbox", "notifications.update"].contains(method), let targetID { envelope["target_id"] = targetID }
         let object = try await call("/v1/rpc", payload: envelope, authorized: true)
         guard object["version"] as? Int == 1, object["request_id"] as? String == requestID else {
             throw GatewayFailure.invalidResponse
@@ -191,15 +191,25 @@ struct GatewayClient {
         return result
     }
 
-    func stopActivity() async throws {
-        try await verifyIdentity()
-        _ = try await call("/v1/notifications/activity", authorized: true, method: "DELETE")
+    func supportsMultipleActivities() async throws -> Bool {
+        let info = try await call("/v1/gateway", freshTransport: true)
+        guard info["gateway_id"] as? String == profile.gatewayID, info["version"] as? Int == 1 else {
+            throw GatewayFailure.changedIdentity
+        }
+        return (info["gateway_capabilities"] as? [String])?.contains("activity.multiple") == true
     }
 
-    func followActivity(token: String, scope: [String: String], turn: Int) async throws {
+    func stopActivity(subscription: UUID?) async throws {
         try await verifyIdentity()
-        let response = try await call("/v1/notifications/activity",
-            payload: ["token": token, "turn": turn, "scope": scope], authorized: true)
+        let payload: [String: Any]? = subscription.map { ["subscription": $0.uuidString] }
+        _ = try await call("/v1/notifications/activity", payload: payload, authorized: true, method: "DELETE")
+    }
+
+    func followActivity(token: String, scope: [String: String], turn: Int, subscription: UUID?) async throws {
+        try await verifyIdentity()
+        var payload: [String: Any] = ["token": token, "turn": turn, "scope": scope]
+        if let subscription { payload["subscription"] = subscription.uuidString }
+        let response = try await call("/v1/notifications/activity", payload: payload, authorized: true)
         guard response["enabled"] as? Bool == true else { throw GatewayFailure.native("TURN_UNAVAILABLE") }
     }
 
@@ -232,20 +242,39 @@ struct GatewayClient {
     }
 
     func eventStream(threadID: String, afterSequence: Int) throws -> AsyncThrowingStream<[String: Any], Error> {
+        try socketStream([
+            URLQueryItem(name: "thread_id", value: threadID),
+            URLQueryItem(name: "after_sequence", value: String(afterSequence)),
+        ])
+    }
+
+    func terminalStream(id: String, instance: String, epoch: String) async throws -> AsyncThrowingStream<[String: Any], Error> {
+        let gateway = try await call("/v1/gateway", freshTransport: true)
+        guard gateway["version"] as? Int == 1, gateway["gateway_id"] as? String == profile.gatewayID else {
+            throw GatewayFailure.changedIdentity
+        }
+        guard (gateway["gateway_capabilities"] as? [String])?.contains("terminal.stream") == true else {
+            throw GatewayFailure.native("Terminal streaming unavailable")
+        }
+        return try socketStream([
+            URLQueryItem(name: "terminal_id", value: id),
+            URLQueryItem(name: "instance_id", value: instance),
+            URLQueryItem(name: "epoch", value: epoch)
+        ], latestOnly: true)
+    }
+
+    private func socketStream(_ query: [URLQueryItem], latestOnly: Bool = false) throws -> AsyncThrowingStream<[String: Any], Error> {
         guard let token else { throw GatewayFailure.native("Pair this device first.") }
         guard var components = URLComponents(string: profile.endpoint), components.scheme == "https" else {
             throw GatewayFailure.native("ZedLink requires trusted HTTPS.")
         }
         components.scheme = "wss"
         components.path = "/v1/events"
-        components.queryItems = [
-            URLQueryItem(name: "thread_id", value: threadID),
-            URLQueryItem(name: "after_sequence", value: String(afterSequence)),
-        ] + (targetID.map { [URLQueryItem(name: "target_id", value: $0)] } ?? [])
+        components.queryItems = query + (targetID.map { [URLQueryItem(name: "target_id", value: $0)] } ?? [])
         guard let url = components.url else { throw GatewayFailure.invalidResponse }
         let task = Self.session.webSocketTask(with: url, protocols: ["zedlink-v1", "zedlink-token-\(token)"])
         task.maximumMessageSize = 4_194_304
-        return AsyncThrowingStream { continuation in
+        return AsyncThrowingStream(bufferingPolicy: latestOnly ? .bufferingNewest(1) : .unbounded) { continuation in
             task.resume()
             let heartbeat = Task {
                 while !Task.isCancelled {

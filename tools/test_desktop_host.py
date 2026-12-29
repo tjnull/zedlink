@@ -40,7 +40,21 @@ def exercise(root):
             assert argv[-1] == ("ssh://example.invalid/workspace" if name=="ssh" else str(folder))
             assert ("--dev-container" in argv) == (name == "container")
             assert not spawn.call_args.kwargs.get("shell")
-    print("PASS SSH and container launch arguments with mocked process")
+        for kind in desktop_host.SSH_KINDS:
+            roots = ["ssh://dev@[::1]:2222/workspace", "ssh://dev@[::1]:2222/project"]
+            desktop_host.validate_remote_roots(roots)
+            desktop_host.launch(data, kind, roots[0])
+            assert spawn.call_args.args[0][-1] == roots[0]
+            assert not spawn.call_args.kwargs.get("shell")
+        for invalid in (["ssh://dev@host/p", "ssh://dev@other/p"], ["ssh://dev:password@host/p"],
+                        ["ssh://-option/p"], ["ssh://host:99999/p"], ["ssh://host/../escape"],
+                        ["ssh://host/p", "ssh://host/p"], ["ssh://host/p", "--dev-container"]):
+            try:
+                desktop_host.validate_remote_roots(invalid)
+            except ValueError:
+                continue
+            raise AssertionError("Invalid SSH catalog entry accepted")
+    print("PASS SSH, WSL, VM and container launch arguments with mocked process")
     def control(action):
         subprocess.run([sys.executable, desktop_host.__file__, action],check=True)
     control("enable-login")

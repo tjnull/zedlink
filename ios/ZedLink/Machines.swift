@@ -5,6 +5,7 @@ struct MachineReport {
     var issue: String?
     var readOnly = false
     var checked = Date()
+    var elapsedMS: Int?
     var resources = ""
     var wakeID: String?
     var wakeName: String?
@@ -15,9 +16,11 @@ struct MachineReport {
         }
         do {
             let client = GatewayClient(profile: profile, token: token)
+            let started = ProcessInfo.processInfo.systemUptime
             let registry = try await client.rpc("instance.list", params: ["include_sessions": true])
             guard let rows = registry["targets"] as? [[String: Any]] else { throw GatewayFailure.invalidResponse }
             var report = MachineReport(targets: rows.compactMap(ZedTarget.parse), readOnly: registry["read_only"] as? Bool == true)
+            report.elapsedMS = Int(((ProcessInfo.processInfo.systemUptime - started) * 1000).rounded())
             if let host = registry["host"] as? [String: Any] {
                 var details: [String] = []
                 if let memory = host["memory_percent"] as? Int { details.append("\(memory)% memory used") }
@@ -53,7 +56,9 @@ struct MachinesSection: View {
     @EnvironmentObject private var profiles: ProfileStore
     @EnvironmentObject private var session: SessionManager
     @EnvironmentObject private var library: SessionLibrary
+    var dashboard = false
     @State private var reports: [UUID: MachineReport] = [:]
+    @State private var collapsed = Set<UUID>()
     @State private var query = ""
     @State private var opening = false
     @State private var editing = false
@@ -63,17 +68,31 @@ struct MachinesSection: View {
     }
     private var routes: [ConnectionProfile] { profiles.monitoredRoutes }
     private var results: [MachineSession] {
-        routes.flatMap { profile in
-            (reports[profile.id]?.targets ?? []).filter(\.hasLiveIdentity).flatMap { target in
+        let sessions: [MachineSession] = routes.flatMap { profile -> [MachineSession] in
+            let targets = (reports[profile.id]?.targets ?? []).filter(\.hasLiveIdentity)
+            return targets.flatMap { target -> [MachineSession] in
                 (target.sessions ?? []).map { MachineSession(profile: profile, target: target, thread: $0) }
             }
-        }.filter {
+        }
+        let search = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let matches = sessions.filter {
             !library.archived.contains($0.key) && !library.removed.contains($0.key) &&
-            $0.matches(query.trimmingCharacters(in: .whitespacesAndNewlines))
-        }.sorted { $0.activity.priority < $1.activity.priority }
+            $0.matches(search)
+        }
+        return matches.sorted { $0.activity.priority < $1.activity.priority }
     }
     var body: some View {
         Section {
+            if dashboard && !reports.isEmpty {
+                let active = results.map(\.activity)
+                MetricStrip(values: [
+                    ("Attention", active.filter(\.attention).count, ZLTheme.warning),
+                    ("Running", active.filter(\.running).count, ZLTheme.healthy),
+                    ("Machines", reports.values.filter { $0.issue == nil }.count, ZLTheme.focus)
+                ]).accessibilityIdentifier("machine-counts")
+                Text(query.isEmpty ? "Current sessions on responding machines" : "Matching sessions on responding machines")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
             DisclosureGroup("Monitor machines", isExpanded: $editing) {
                 Text("Pick one connection per computer. Live checks run on this screen. With alerts enabled, these routes also receive your Apple Push registration. Tap an alert to open its route. Disable alerts before removing a route to unregister it.")
                     .font(.footnote).foregroundStyle(.secondary)
@@ -87,10 +106,22 @@ struct MachinesSection: View {
             }
             ForEach(routes) { profile in
                 HStack {
+                    Button {
+                        if !collapsed.insert(profile.id).inserted { collapsed.remove(profile.id) }
+                    } label: {
+                        Image(systemName: collapsed.contains(profile.id) ? "chevron.right" : "chevron.down")
+                            .frame(width: 32, height: 44)
+                    }.buttonStyle(.borderless).accessibilityLabel("Toggle machine details")
                     Image(systemName: "desktopcomputer")
+                        .foregroundStyle(reports[profile.id].map { $0.issue == nil ? ZLTheme.healthy : ZLTheme.warning } ?? ZLTheme.muted)
                     VStack(alignment: .leading) {
                         Text(profile.name).font(.headline)
-                        if let report = reports[profile.id] {
+                        if collapsed.contains(profile.id) {
+                            Text(reports[profile.id].map(status) ?? "Checking…").font(.caption)
+                        } else if let report = reports[profile.id] {
+                            if let ms = report.elapsedMS {
+                                Text("Registry response · \(ms) ms").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                            }
                             ForEach(Array(Set(report.targets.compactMap(\.desktopDescription))).sorted(), id: \.self) { host in
                                 Text(host).font(.subheadline)
                             }
@@ -114,7 +145,7 @@ struct MachinesSection: View {
                     Text(query.isEmpty ? "No current sessions. Search to include idle sessions." : "No matching sessions.")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
-                ForEach(results) { row in
+                ForEach(results.filter { !collapsed.contains($0.profile.id) }) { row in
                     Button {
                         opening = true
                         Task {
@@ -193,5 +224,49 @@ private struct MachineWake: View {
                 }
             }
         if !message.isEmpty { Text(message).font(.caption2) }
+    }
+}
+
+struct SessionDashboard: View {
+    enum Action { case newSession, projects, activity, connections }
+    let canCreate: Bool
+    let open: (Action) -> Void
+    @EnvironmentObject private var session: SessionManager
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    HStack {
+                        Label(session.desktopDescription ?? session.profile?.name ?? "No connection", systemImage: "desktopcomputer")
+                            .font(.headline)
+                        Spacer()
+                        ConnectionStatusView(state: session.state)
+                    }
+                    MetricStrip(values: [
+                        ("Projects", session.targets.filter(\.hasLiveIdentity).count, ZLTheme.focus),
+                        ("Unread", session.unreadNotices.count, ZLTheme.warning),
+                        ("Unconfirmed", session.otherReceipts.count + (session.pending == nil || session.sending ? 0 : 1), ZLTheme.muted)
+                    ])
+                    if session.otherReceipts.count > 0 || (session.pending != nil && !session.sending) {
+                        Text("Review delivery in Sessions before resending anything.")
+                            .font(.footnote).foregroundStyle(ZLTheme.warning)
+                    }
+                    if session.demoPreview { Text("Demo preview · sample data") }
+                } header: { Text("Current connection") }
+                Section {
+                    if canCreate { Button("New session", systemImage: "square.and.pencil") { open(.newSession) } }
+                    if !session.targets.isEmpty { Button("All workspaces", systemImage: "folder") { open(.projects) } }
+                    Button("Review activity", systemImage: "bell") { open(.activity) }
+                    Button("Manage connections", systemImage: "link") { open(.connections) }
+                }
+                if !session.demoPreview { MachinesSection(dashboard: true) }
+            }
+            .zlGroupedList()
+            .navigationTitle("Home")
+            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
+            .onChange(of: session.notificationThreadID) { _, id in if id != nil { dismiss() } }
+        }
     }
 }

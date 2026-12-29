@@ -63,6 +63,24 @@ struct AlertPreferencesView: View {
 
     var body: some View {
         Form {
+            if session.supportsSnooze {
+                Section {
+                    TimelineView(.periodic(from: .now, by: 30)) { tick in
+                        if let until = preferences.pausedUntil(at: tick.date) {
+                            Label("Paused until \(until.formatted(date: .abbreviated, time: .shortened))", systemImage: "bell.slash")
+                            Button("Resume alerts") { preferences.snooze = nil }
+                        } else {
+                            Menu("Pause alerts", systemImage: "bell.badge") {
+                                Button("15 minutes") { preferences.pause(for: 15) }
+                                Button("1 hour") { preferences.pause(for: 60) }
+                                Button("8 hours") { preferences.pause(for: 480) }
+                            }
+                        }
+                    }
+                } footer: {
+                    Text("Tap Save to apply to this device on this gateway. Includes approval requests. Events stay in Activity.")
+                }
+            }
             Section {
                 Toggle("Requests and failures only", isOn: $preferences.attentionOnly)
                 hour("Quiet from", selection: $preferences.quietStart)

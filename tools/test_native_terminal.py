@@ -114,6 +114,20 @@ def main():
             styled_text = "".join(run["text"] for run in styled["styled_runs"])
             assert "📁" in styled_text and "\uf07b" in styled_text and "e\u0301" in styled_text and "界" in styled_text
             assert not styled["styles_truncated"]
+            from test_acp_chat_review import paired_gateway
+            with paired_gateway(fixture, socket_path) as gateway, gateway.events(params) as stream:
+                assert "COLOR_OK" in json.loads(stream.recv(timeout=5))["result"]["content"]
+                start = time.monotonic()
+                gateway("terminal.input", {**params, "input": "printf 'STREAM_%s\\n' OK\r"})
+                while time.monotonic() - start < 5:
+                    update = json.loads(stream.recv(timeout=5))["result"]
+                    assert all(update[key] == value for key, value in base.items())
+                    if "STREAM_OK" in update["content"]:
+                        break
+                else:
+                    raise AssertionError("Missing streamed terminal output")
+                assert "STREAM_OK" in rpc(socket_path, "terminal.snapshot", params)["content"]
+                print(f"PASS: paired TLS input to real Zed and WSS output in {time.monotonic() - start:.3f}s")
             send("exit\r")
             print("PASS: real isolated Zed terminal Enter, Tab completion, history, Ctrl C, input replay, colors, wide Unicode and shell icons")
         finally:

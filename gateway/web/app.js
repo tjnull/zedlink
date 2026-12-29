@@ -934,7 +934,7 @@ async function rpc(method, params = {}, requestId = crypto.randomUUID()) {
       method: "POST", cache: "no-store", redirect: "error", signal: controller.signal,
       headers: { "Content-Type": "application/json", "Authorization": `Bearer ${state.token}` },
       body: JSON.stringify({ version: 1, request_id: requestId, method, params,
-        ...(method !== "instance.list" && !method.startsWith("notifications.") && state.targetId ? { target_id: state.targetId } : {}) }),
+        ...(method !== "instance.list" && method !== "machine.metrics" && !method.startsWith("notifications.") && state.targetId ? { target_id: state.targetId } : {}) }),
     });
     data = await response.json();
     const recovered = state.gatewayReachable === false;
@@ -2286,7 +2286,7 @@ $("activity-options").addEventListener("toggle", () => {
 $("activity-form").addEventListener("submit", event => {
   event.preventDefault();
   const muted = [...$("activity-mutes").querySelectorAll("input:checked")].map(input => JSON.parse(input.value));
-  void saveActivity({preferences: {muted, attention_only: $("activity-important").checked,
+  void saveActivity({preferences: {...activityFeed?.preferences, muted, attention_only: $("activity-important").checked,
     quiet_start: Number($("quiet-start").value), quiet_end: Number($("quiet-end").value)}});
 });
 

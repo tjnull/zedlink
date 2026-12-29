@@ -53,6 +53,41 @@ def docker(*args, data=None):
     )
 
 
+def ssh_client(root, address, client, port=22):
+    config = root / "ssh_config"
+    config.write_text(f"""Host {address}
+    User tester
+    Port {port}
+    IdentityFile {client}
+    IdentitiesOnly yes
+    IdentityAgent none
+    StrictHostKeyChecking yes
+    UserKnownHostsFile {root}/known_hosts
+    GlobalKnownHostsFile /dev/null
+    BatchMode yes
+    ConnectTimeout {15 if port != 22 else 5}
+Host * !{address}
+    ProxyCommand /bin/false
+""")
+    for tool in ("ssh", "scp"):
+        wrapper = root / tool
+        wrapper.write_text(
+            "#!/bin/sh\nexec "
+            + shlex.join([shutil.which(tool), "-F", str(config)])
+            + ' "$@"\n'
+        )
+        wrapper.chmod(0o700)
+
+    def remote(*args):
+        return (
+            subprocess.check_output([root / "ssh", address, *args], timeout=25 if port != 22 else 10)
+            .decode()
+            .strip()
+        )
+
+    return remote
+
+
 @contextmanager
 def ssh_host(root):
     name = "zl-ssh-" + uuid.uuid4().hex[:12]
@@ -111,36 +146,7 @@ def ssh_host(root):
         )
         public = docker("exec", container, "cat", "/run/test_host_key.pub")
         (root / "known_hosts").write_text(address + " " + public + "\n")
-        config = root / "ssh_config"
-        config.write_text(f"""Host {address}
-    User tester
-    IdentityFile {client}
-    IdentitiesOnly yes
-    IdentityAgent none
-    StrictHostKeyChecking yes
-    UserKnownHostsFile {root}/known_hosts
-    GlobalKnownHostsFile /dev/null
-    BatchMode yes
-    ConnectTimeout 5
-Host * !{address}
-    ProxyCommand /bin/false
-""")
-        for tool in ("ssh", "scp"):
-            wrapper = root / tool
-            wrapper.write_text(
-                "#!/bin/sh\nexec "
-                + shlex.join([shutil.which(tool), "-F", str(config)])
-                + ' "$@"\n'
-            )
-            wrapper.chmod(0o700)
-
-        def remote(*args):
-            return (
-                subprocess.check_output([root / "ssh", address, *args], timeout=10)
-                .decode()
-                .strip()
-            )
-
+        remote = ssh_client(root, address, client)
         assert remote("cat workspace/check.txt") == "disposable"
         print(
             "PASS key-only SSH into disposable Linux host on an internal Docker network"
@@ -161,7 +167,7 @@ def model():
         thread.join()
 
 
-def exercise(root, address, remote, url):
+def exercise(root, address, remote, url, kind="ssh-container"):
     (root / ".bash_profile").write_text('export PATH="$HOME:$PATH"\n')
     data = setup(root)
     state = Path(data["state_dir"])
@@ -209,7 +215,10 @@ def exercise(root, address, remote, url):
     db = desktop_host.database(state)
     workspace = remote("cd workspace && pwd -P")
     target = f"ssh://tester@{address}{workspace}"
-    handle = desktop_host.register(db, "Disposable SSH", "ssh", target)
+    remote("mkdir -p second && echo scoped > second/second.txt")
+    second = f"ssh://tester@{address}" + remote("cd second && pwd -P")
+    handle, another = desktop_host.register_many(db, "Disposable SSH", kind, [target, second])
+    assert handle != another
     base = manager.primary_route(data)["url"]
     context = ssl.create_default_context(cafile=str(root / "cert.pem"))
 
@@ -261,7 +270,11 @@ def exercise(root, address, remote, url):
             dict(code=code, device_name="SSH fixture"),
         )
         assert status == 200
-        assert paired("instance.list")["desktop_projects"][0]["id"] == handle
+        catalog = paired("instance.list")["desktop_projects"]
+        assert {item["id"] for item in catalog} == {handle, another}
+        item = catalog[0]
+        assert item["id"] == handle and item["kind"] == kind
+        assert address not in json.dumps(item) and workspace not in json.dumps(item)
         assert paired("desktop.open", {"id": handle})["outcome"] == "requested"
 
         def discovered():
@@ -277,7 +290,7 @@ def exercise(root, address, remote, url):
             )
 
         try:
-            key = until(discovered, timeout=50)
+            key = until(discovered, timeout=120 if kind == "ssh-vm" else 50)
         except AssertionError:
             print(
                 "Workspace discovery failed. Remote server installed:",
@@ -367,7 +380,7 @@ def exercise(root, address, remote, url):
         print("PASS remote thread unshared")
 
 
-if __name__ == "__main__":
+def run_fixture(launch=ssh_host, kind="ssh-container"):
     if os.getenv("ZEDLINK_ISOLATED_XVFB") != "1" or not os.getenv("DISPLAY"):
         raise SystemExit("Use a disposable Xvfb display")
     os.umask(0o077)
@@ -377,7 +390,7 @@ if __name__ == "__main__":
         subprocess.run(
             ["strip", "-o", binary, manager.ZED.with_name("remote-server")], check=True
         )
-        with ssh_host(root) as (address, remote), model() as url:
+        with launch(root) as (address, remote), model() as url:
             env = isolated(root)
             env.update(
                 ZED_ALLOW_EMULATED_GPU="1",
@@ -386,4 +399,8 @@ if __name__ == "__main__":
                 OPENAI_API_KEY="disposable-fixture",
             )
             with patch.dict(os.environ, env, clear=True):
-                exercise(root, address, remote, url)
+                exercise(root, address, remote, url, kind)
+
+
+if __name__ == "__main__":
+    run_fixture()

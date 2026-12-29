@@ -103,6 +103,8 @@ pub struct Preferences {
     pub attention_only: bool,
     pub quiet_start: u8,
     pub quiet_end: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snooze: Option<[u64; 2]>,
     pub muted: Vec<[String; 3]>,
 }
 
@@ -110,6 +112,9 @@ impl Preferences {
     pub fn valid(&self) -> bool {
         self.quiet_start < 24
             && self.quiet_end < 24
+            && self
+                .snooze
+                .is_none_or(|[start, end]| start < end && end - start <= 86400)
             && self.muted.len() <= MAX_NOTICES
             && self.muted.iter().all(|[target, kind, value]| {
                 !target.is_empty()
@@ -131,6 +136,9 @@ impl Preferences {
             hour >= self.quiet_start || hour < self.quiet_end
         };
         quiet
+            || self
+                .snooze
+                .is_some_and(|[start, end]| (start..end).contains(&now))
             || (self.attention_only
                 && matches!(
                     notice.kind,
@@ -270,6 +278,30 @@ mod tests {
             instance: "instance".into(),
             epoch: "epoch".into(),
             thread: "same".into(),
+        }
+    }
+
+    #[test]
+    fn snooze_is_bounded_and_optional() {
+        let mut prefs: Preferences = serde_json::from_str(
+            r#"{"attention_only":false,"quiet_start":0,"quiet_end":0,"muted":[]}"#,
+        )
+        .unwrap();
+        assert!(
+            serde_json::to_value(&prefs)
+                .unwrap()
+                .get("snooze")
+                .is_none()
+        );
+        let event = Notice::new(&scope(), NoticeKind::Approval, "1", 0);
+        prefs.snooze = Some([100, 200]);
+        assert!(prefs.valid());
+        assert!(!prefs.silent(&event, "Codex", 99));
+        assert!(prefs.silent(&event, "Codex", 100));
+        assert!(!prefs.silent(&event, "Codex", 200));
+        for bounds in [[4, 4], [4, 3], [0, 86401]] {
+            prefs.snooze = Some(bounds);
+            assert!(!prefs.valid());
         }
     }
 

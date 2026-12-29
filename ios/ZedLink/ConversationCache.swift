@@ -58,7 +58,11 @@ actor ConversationCache {
     private let legacyURL: URL?
     private let directoryURL: URL?
 
-    init(storageURL: URL? = nil) {
+    private let vault: LocalVault
+    private static let header = Data("ZLC3".utf8)
+
+    init(storageURL: URL? = nil, vault: LocalVault = .shared) {
+        self.vault = vault
         let legacyURL = storageURL ?? Self.defaultStorageURL()
         self.legacyURL = legacyURL
         directoryURL = legacyURL?.deletingLastPathComponent().appendingPathComponent("conversations-v2", isDirectory: true)
@@ -74,12 +78,28 @@ actor ConversationCache {
         if let records { return records }
         let files: [URL]
         if let directoryURL {
-            files = (try? FileManager.default.contentsOfDirectory(at: directoryURL, includingPropertiesForKeys: nil)) ?? []
+            do { files = try FileManager.default.contentsOfDirectory(at: directoryURL, includingPropertiesForKeys: nil) }
+            catch let error as CocoaError where error.code == .fileReadNoSuchFile { files = [] }
+            catch { return [] }
         } else { files = [] }
         var decoded: [(record: CachedConversation, size: Int)] = []
+        var migrate = false
         for file in files where file.pathExtension == "json" {
-            guard let data = try? Data(contentsOf: file),
-                  let record = try? JSONDecoder().decode(CachedConversation.self, from: data) else { continue }
+            // A temporarily locked phone must never be treated as an empty cache.
+            guard let stored = try? Data(contentsOf: file) else { return [] }
+            let data: Data
+            if stored.starts(with: Self.header) {
+                do {
+                    data = try vault.open(Data(stored.dropFirst(Self.header.count)), scope: file.lastPathComponent)
+                } catch is CocoaError {
+                    return []
+                } catch { continue }
+            } else {
+                data = stored
+                migrate = true
+            }
+            guard let record = try? JSONDecoder().decode(CachedConversation.self, from: data),
+                  recordURL(record.id)?.lastPathComponent == file.lastPathComponent else { continue }
             decoded.append((record, data.count))
         }
         let legacyRecords = legacyURL.flatMap { try? Data(contentsOf: $0) }
@@ -94,7 +114,7 @@ actor ConversationCache {
         recordSizes = Dictionary(uniqueKeysWithValues: candidates.map { ($0.record.id, $0.size) })
         let valid = retained(candidates.map { $0.record })
         records = valid
-        if legacyRecords != nil {
+        if migrate || legacyRecords != nil {
             let migrated = valid.allSatisfy(writeRecord)
             if migrated, let legacyURL { try? FileManager.default.removeItem(at: legacyURL) }
         }
@@ -112,6 +132,7 @@ actor ConversationCache {
 
     func save(_ conversation: CachedConversation) {
         var next = current()
+        guard records != nil else { return }
         if let previous = next.first(where: { $0.id == conversation.id }) {
             guard previous.updatedAt <= conversation.updatedAt else { return }
             if previous.title == conversation.title,
@@ -127,12 +148,16 @@ actor ConversationCache {
     }
 
     func remove(gatewayID: String) {
-        records = current().filter { $0.gatewayID != gatewayID.lowercased() }
+        let existing = current()
+        guard records != nil else { return }
+        records = existing.filter { $0.gatewayID != gatewayID.lowercased() }
         removeFiles(except: Set(records?.map(\.id) ?? []))
     }
 
     func remove(gatewayID: String, targetID: String, threadID: String) {
-        records = current().filter {
+        let existing = current()
+        guard records != nil else { return }
+        records = existing.filter {
             $0.gatewayID != gatewayID.lowercased() || $0.targetID != targetID || $0.threadID != threadID
         }
         removeFiles(except: Set(records?.map(\.id) ?? []))
@@ -162,7 +187,8 @@ actor ConversationCache {
         guard let fileURL = recordURL(record.id), let data = try? JSONEncoder().encode(record) else { return false }
         do {
             try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try data.write(to: fileURL, options: .atomic)
+            let sealed = try vault.seal(data, scope: fileURL.lastPathComponent)
+            try (Self.header + sealed).write(to: fileURL, options: [.atomic, .completeFileProtection])
             try FileManager.default.setAttributes([.protectionKey: FileProtectionType.complete], ofItemAtPath: fileURL.path)
             var excluded = fileURL
             var values = URLResourceValues()

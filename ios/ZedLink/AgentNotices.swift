@@ -71,12 +71,26 @@ struct AlertPreferences: Codable, Equatable {
     var attentionOnly = false
     var quietStart = 0
     var quietEnd = 0
+    var snooze: [Int]?
+
+    mutating func pause(for minutes: Int, now: Date = Date()) {
+        guard (1...1440).contains(minutes) else { return }
+        let start = Int(now.timeIntervalSince1970)
+        snooze = [start, start + minutes * 60]
+    }
+
+    func pausedUntil(at now: Date) -> Date? {
+        guard let snooze, snooze.count == 2, snooze[0] <= Int(now.timeIntervalSince1970),
+              Int(now.timeIntervalSince1970) < snooze[1] else { return nil }
+        return Date(timeIntervalSince1970: Double(snooze[1]))
+    }
 
     enum CodingKeys: String, CodingKey {
         case muted
         case attentionOnly = "attention_only"
         case quietStart = "quiet_start"
         case quietEnd = "quiet_end"
+        case snooze
     }
 
     mutating func toggle(_ key: [String]) {

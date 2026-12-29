@@ -23,7 +23,8 @@ def rejected(action):
 def check_paired_registration(root, env):
     from test_acp_chat_review import running
     from test_connection_routes import free_port, generate_certificate
-    from test_gateway_transport import http, admin
+    from test_gateway_transport import http, admin, ProbeFixture
+    from contextlib import closing
     from test_native_agent_smoke import until
 
     cert, key = generate_certificate(root)
@@ -40,7 +41,9 @@ def check_paired_registration(root, env):
     context = ssl.create_default_context(cafile=str(cert))
     origin = f"https://localhost:{port}"
     path = "/v1/notifications/apns"
-    with running([manager.GATEWAY, "serve", f"127.0.0.1:{port}", cert, key, root / "unused.sock", state], env=env):
+    with closing(ProbeFixture(root / "activity.sock")) as probe, running(
+        [manager.GATEWAY, "serve", f"127.0.0.1:{port}", cert, key, probe.path, state], env=env
+    ):
         until(lambda: (state / "admin.sock").exists())
         code = admin(state, "pair-short-code")["code"]
         status, device = http(origin, context, "/v1/pair", "POST", {"code": code, "device_name": "Disposable phone"})
@@ -73,6 +76,28 @@ def check_paired_registration(root, env):
         assert http(origin, context, activity, "POST", {**follow, "token": ""}, device["token"])[0] == 400
         assert http(origin, context, activity, "POST", follow, device["token"])[0] == 409
         assert http(origin, context, activity, "DELETE", None, device["token"]) == (200, {"enabled": False})
+        probe.active_turn_id = 1
+        probe.extra_thread = True
+        probe.secondary_turn_id = 2
+        def activity_request(index, method="POST", token=None):
+            identity = {"subscription": str(uuid.UUID(int=index))}
+            payload = identity if method == "DELETE" else {
+                **identity, "token": token or f"{index:02x}" * 32, "turn": 1 if index % 2 else 2,
+                "scope": {"target": "default", "instance": "fixture-instance", "epoch": "fixture-epoch",
+                          "thread": "fixture-thread" if index % 2 else "fixture-second"}}
+            return http(origin, context, activity, method, payload, device["token"])
+        try:
+            for index in (1, 2, 3, 4):
+                assert activity_request(index)[0] == 200
+            assert activity_request(1, token="af" * 32)[0] == 200
+            assert http(origin, context, activity, "DELETE", {"subscription": "invalid"}, device["token"])[0] == 400
+            assert activity_request(5)[0] == 409
+            assert activity_request(1, "DELETE")[0] == 200
+            assert activity_request(5)[0] == 200
+            assert activity_request(6)[0] == 409
+            print("PASS paired concurrent activity registration, rotation, scoped stop and capacity")
+        finally:
+            assert http(origin, context, activity, "DELETE", None, device["token"])[0] == 200
         assert request("/test", "POST", {"delay_seconds": 20})[0] == 400
         assert request("/test", "POST", {"delay_seconds": 10}) == (200, {"scheduled": True})
         assert request("/test", "POST", {"delay_seconds": 10})[0] == 409

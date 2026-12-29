@@ -38,6 +38,33 @@ final class ZedLinkAPNsDelegate: NSObject, UIApplicationDelegate {
     @Published private(set) var blocked = false
     @Published private(set) var nativePushStatus = "Connect to a gateway to check Apple Push."
     @Published private(set) var backgroundReady = false
+    @Published private(set) var pushHistory: [PushObservation] = []
+
+    struct PushObservation: Identifiable, Equatable {
+        let id: String
+        let gateway: String
+        let date: Date
+        let title: String
+    }
+
+    func observeTest(gateway: String, date: Date, title: String, receipt: String = UUID().uuidString) {
+        guard !gateway.isEmpty else { return }
+        let key = gateway.lowercased()
+        let id = key + ":" + receipt
+        guard !pushHistory.contains(where: { $0.id == id }) else { return }
+        let entry = PushObservation(id: id, gateway: key, date: date, title: title)
+        pushHistory = Array(([entry] + pushHistory).sorted { $0.date > $1.date }.prefix(40))
+    }
+
+    private func observeDeliveredTest(_ notification: UNNotification, foreground: Bool = false) {
+        let request = notification.request
+        guard request.trigger is UNPushNotificationTrigger,
+              request.content.userInfo["type"] as? String == "push_test",
+              let gateway = request.content.userInfo["gateway"] as? String else { return }
+        observeTest(gateway: gateway, date: notification.date,
+                    title: foreground ? "Received in foreground" : "Received on device",
+                    receipt: request.identifier)
+    }
     @Published private(set) var needsProvider = false
     @Published private(set) var presentationIssue = ""
     var summary: String {
@@ -120,7 +147,11 @@ final class ZedLinkAPNsDelegate: NSObject, UIApplicationDelegate {
     }
 
     func refreshStatus() async {
-        let settings = await UNUserNotificationCenter.current().notificationSettings()
+        let center = UNUserNotificationCenter.current()
+        let settings = await center.notificationSettings()
+        for notification in await center.deliveredNotifications() {
+            observeDeliveredTest(notification)
+        }
         permitted = [.authorized, .provisional, .ephemeral].contains(settings.authorizationStatus)
         blocked = settings.authorizationStatus == .denied
         lockScreenAllowed = permitted && settings.lockScreenSetting == .enabled
@@ -403,6 +434,13 @@ final class ZedLinkAPNsDelegate: NSObject, UIApplicationDelegate {
 
     nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification,
                                            withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
+        if notification.request.content.userInfo["type"] as? String == "push_test" {
+            Task { @MainActor in
+                self.observeDeliveredTest(notification, foreground: true)
+                completionHandler(self.enabled ? [.banner, .list, .sound] : [])
+            }
+            return
+        }
         // Only one banner when the foreground inbox and APNs deliver the same event.
         let data = notification.request.content.userInfo
         if notification.request.trigger is UNPushNotificationTrigger,
@@ -422,6 +460,7 @@ final class ZedLinkAPNsDelegate: NSObject, UIApplicationDelegate {
             if let key = pair.key as? String, let value = pair.value as? String { result[key] = value }
         }
         Task { @MainActor in
+            self.observeDeliveredTest(response.notification)
             if response.actionIdentifier != UNNotificationDismissActionIdentifier {
                 let id = data["event"].map { (data["gateway"] ?? "") + ":" + $0 } ?? response.notification.request.identifier
                 self.responses.enqueue(id: id, data: data, action: self.enabled ? response.actionIdentifier : "review")

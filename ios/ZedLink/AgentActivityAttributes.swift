@@ -32,4 +32,5 @@ struct AgentActivityAttributes: ActivityAttributes {
     }
 
     let started: Date
+    var slot: Int? = nil
 }

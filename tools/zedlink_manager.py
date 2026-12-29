@@ -2436,7 +2436,8 @@ def configure_host(state: Path) -> None:
         target = dict(name=name, id=str(uuid.uuid4()), mac=mac)
     private_directory(state)
     private_directory(state / "gateway")
-    write_private_text(state / "gateway/host.json", json.dumps(dict(metrics=metrics, wake=target)))
+    detailed = input("Share CPU, RAM, swap and supported GPU counters with paired devices for benchmarks? [y/N] ").strip().lower() == "y"
+    write_private_text(state / "gateway/host.json", json.dumps(dict(metrics=metrics, benchmark_metrics=detailed, wake=target)))
     print("Saved host settings. Only control devices can request a wake packet.")
 
 

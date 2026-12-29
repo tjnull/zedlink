@@ -20,9 +20,26 @@ final class SessionsPreviewUITests: XCTestCase {
         search.typeText("Hermes")
         XCTAssertTrue(app.staticTexts["Orbit Notes · Claude Code"].firstMatch.waitForNonExistence(timeout: 5))
         XCTAssertTrue(app.staticTexts["Orbit API · Hermes Agent"].firstMatch.exists)
-        app.buttons["Cancel"].firstMatch.tap()
+        let dismissSearch = app.navigationBars["Activity"].buttons.matching(
+            NSPredicate(format: "label IN %@", ["Close", "Cancel"])
+        ).firstMatch
+        XCTAssertTrue(dismissSearch.waitForExistence(timeout: 5))
+        dismissSearch.tap()
         app.tabBars.buttons["Sessions"].tap()
         XCTAssertTrue(app.navigationBars["Sessions"].waitForExistence(timeout: 5))
+    }
+
+    func testDashboardNavigatesToActivity() {
+        let app = XCUIApplication()
+        app.launchArguments = ["--zedlink-demo"]
+        app.launch()
+        let dashboard = app.buttons["session-dashboard"]
+        XCTAssertTrue(dashboard.waitForExistence(timeout: 10))
+        dashboard.tap()
+        XCTAssertTrue(app.navigationBars["Home"].waitForExistence(timeout: 5))
+        capture("Dashboard-demo", in: app)
+        app.buttons["Review activity"].tap()
+        XCTAssertTrue(app.navigationBars["Activity"].waitForExistence(timeout: 5))
     }
 
     func testNewSessionUsesToolbarAndShowsWorkspace() {
@@ -71,7 +88,14 @@ final class SessionsPreviewUITests: XCTestCase {
         XCTAssertTrue(title.waitForExistence(timeout: 5))
         XCTAssertEqual(title.value as? String, "Review setup")
         XCTAssertTrue(app.buttons["new-session-workspace"].label.contains("Orbit API"))
+        XCTAssertTrue(app.navigationBars["New Session"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["Create"].waitForExistence(timeout: 5))
         XCTAssertFalse(app.buttons["Create"].isEnabled)
+        XCTAssertFalse(app.searchFields.firstMatch.exists)
+        XCTAssertTrue(app.keyboards.firstMatch.waitForNonExistence(timeout: 5))
+        capture("New-session-after-project-search", in: app)
+        app.buttons["Cancel"].tap()
+        XCTAssertTrue(create.waitForExistence(timeout: 5))
     }
 
     func testWorkspaceSearchUsesProjectAndKeepsSessionIDsSeparate() {

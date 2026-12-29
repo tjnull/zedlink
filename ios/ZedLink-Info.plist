@@ -2,6 +2,17 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+    <key>NSUserActivityTypes</key>
+    <array><string>dev.zedlink.app.open-workspace</string></array>
+    <key>CFBundleURLTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleURLName</key>
+            <string>dev.zedlink.navigation</string>
+            <key>CFBundleURLSchemes</key>
+            <array><string>zedlink</string></array>
+        </dict>
+    </array>
     <key>NSFaceIDUsageDescription</key>
     <string>Unlock your paired ZedLink workspaces on this device.</string>
     <key>NSSupportsLiveActivities</key>

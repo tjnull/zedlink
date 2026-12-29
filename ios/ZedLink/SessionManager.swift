@@ -27,6 +27,24 @@ import Network
     @Published private(set) var queuedMessages: [NativeQueueEntry] = []
     private var queueRead = UUID()
     private var queueChange: UUID?
+    // Gateway previews are truncated. Only restore exact text sent by this device in this connection.
+    private var queuedDrafts: [PendingSend] = []
+
+    func editableMessage(_ entry: NativeQueueEntry) -> String? {
+        guard !readOnly, state == .live, capabilities.contains("thread.queue.remove"),
+              !entry.steer, entry.queueEntryID != nil, let original = entry.originalRequestID,
+              queuedMessages.contains(entry), pending == nil, !sending, draft.isEmpty,
+              !unreadableDraft, attachments.isEmpty, contextPaths.isEmpty else { return nil }
+        return queuedDrafts.first {
+            $0.id == original && $0.instanceID == instanceID && $0.epoch == epoch && $0.threadID == selectedThreadID
+        }?.text
+    }
+
+    private func rememberQueued(_ sent: PendingSend) {
+        guard sent.attachments.isEmpty, sent.contextPaths.isEmpty, let text = sent.text,
+              !text.isEmpty, text.utf8.count <= 65536 else { return }
+        queuedDrafts = Array(([sent] + queuedDrafts.filter { $0.id != sent.id }).prefix(16))
+    }
     @Published private(set) var changingQueue = false
     @Published private(set) var editReview: NativeEditReview?
     @Published private(set) var threadSettings: NativeThreadSettings?
@@ -122,6 +140,25 @@ import Network
     private var workspaceRequest = UUID()
     private var searchRequest = UUID()
     var operationScope: [String] { [generation.uuidString, profile?.id.uuidString ?? "", targetID ?? "", instanceID ?? "", epoch ?? "", selectedThreadID ?? ""] }
+    func watchSnapshot() async -> WatchReport {
+        let scope = operationScope
+        guard let client, state == .live, !demoPreview,
+              let result = try? await client.rpc("thread.list"),
+              !Task.isCancelled, scope == operationScope, state == .live,
+              result["instance_id"] as? String == instanceID, result["epoch"] as? String == epoch,
+              let rows = result["threads"] as? [[String: Any]] else { return .unavailable }
+        let phases = NativeThread.parse(rows).map { SessionActivity($0) }
+        let agents = LockScreenProgress.shared.follows.filter {
+            $0.client.profile.gatewayID == client.profile.gatewayID && $0.scope["target"] == targetID &&
+                $0.scope["instance"] == instanceID && $0.scope["epoch"] == epoch
+        }.map { item in
+            WatchReport.Agent(id: item.slot, phase: AgentActivityAttributes.ContentState(phase: item.phase).title,
+                              updated: item.updated)
+        }
+        return WatchReport(sampled: Date(), connected: true, running: phases.filter(\.running).count,
+                           attention: phases.filter(\.attention).count, agents: agents)
+    }
+
     func followOnLockScreen() async {
         guard !demoPreview, state == .live, let client, let targetID, let snapshot,
               snapshot.threadID == selectedThreadID, let turn = snapshot.currentTurnID else { return }
@@ -176,11 +213,25 @@ import Network
         }
         didSet {
             guard oldValue != selectedThreadID else { return }
+            inputResolutions.removeAll()
+            if selectedThreadID != nil, !sending, !demoPreview, let profile, targetID != nil {
+                restorePending(for: profile)
+            }
             attachments = []
             contextPaths = []
             restoreDraftFiles()
+            restoringDraft = true
+            defer { restoringDraft = false }
+            draftSaveIssue = nil
+            unreadableDraft = false
             guard !demoPreview, let profile, let id = selectedThreadID else { draft = ""; return }
-            draft = UserDefaults.standard.string(forKey: draftKey(profileID: profile.id, targetID: targetID, threadID: id)) ?? ""
+            let name = draftKey(profileID: profile.id, targetID: targetID, threadID: id)
+            do { draft = try LocalVault.shared.draft(name) }
+            catch {
+                unreadableDraft = true
+                draft = ""
+                draftSaveIssue = "Saved draft unavailable. Reopen this session after unlocking. New edits won't be saved."
+            }
         }
     }
     @Published var notificationThreadID: String?
@@ -188,6 +239,7 @@ import Network
     @Published private(set) var noticeInboxIssue = ""
     @Published private(set) var overviewIssue = ""
     @Published private(set) var readNotices = Set<String>()
+    @Published private(set) var supportsSnooze = false
     @Published private(set) var alertPreferences: AlertPreferences?
     @Published private(set) var updatingAlerts = false
     @Published private(set) var pushFailures = 0
@@ -200,10 +252,43 @@ import Network
     @Published private(set) var controlsIssue = ""
     @Published private(set) var notificationNeedsWorkspace = false
     @Published private(set) var benchmarkRun: BenchmarkRun?
+    @Published private(set) var hardwareSample: HardwareSample?
+    @Published private(set) var hardwareStatus = "Checking desktop counters…"
+
+    func sampleHardware() async {
+        guard !demoPreview, state == .live, let client else { return }
+        let scope = operationScope
+        while !Task.isCancelled, scope == operationScope, foregroundActive, state == .live {
+            let runID = benchmarkRun?.id
+            let previous = hardwareSample?.timestamp
+            do {
+                let result = try await client.rpc("machine.metrics")
+                guard !Task.isCancelled, scope == operationScope else { return }
+                guard let sample = HardwareSample.parse(result) else {
+                    hardwareSample = nil
+                    hardwareStatus = "Counters are off or unavailable. Enable benchmark metrics with configure-host on the gateway."
+                    return
+                }
+                hardwareSample = sample
+                if let runID, benchmarkRun?.id == runID, sample.timestamp != previous {
+                    benchmarkRun?.hardware.ingest(sample)
+                }
+            } catch {
+                guard !Task.isCancelled, scope == operationScope else { return }
+                hardwareSample = nil
+                hardwareStatus = "Unable to read counters. Check gateway version, access and connection."
+                return
+            }
+            do { try await Task.sleep(for: .seconds(2)) } catch { return }
+        }
+    }
     @Published private(set) var benchmarkResults: [BenchmarkRun] = []
     @Published private(set) var benchmarkIssue = ""
     private var preparingBenchmark = false
     @Published private(set) var pending: PendingSend?
+    @Published private(set) var otherReceipts: [PendingSend] = []
+    // Only retain the retry payload while still paired on this connection.
+    private var pausedSends: [String: PendingSend] = [:]
     @Published private(set) var sending = false
     private var statusCheck: UUID?
     // A new pairing creates a different device namespace for the same request ID.
@@ -221,12 +306,17 @@ import Network
             snapshot?.instanceID == instanceID && snapshot?.epoch == epoch &&
             pending.instanceID == instanceID && pending.epoch == epoch
     }
+    private var restoringDraft = false
+    private var unreadableDraft = false
+    @Published private(set) var draftSaveIssue: String?
     @Published var draft = "" {
         didSet {
-            guard !demoPreview, let profile, let selectedThreadID else { return }
+            guard !restoringDraft, !unreadableDraft, !demoPreview, let profile, let selectedThreadID else { return }
             let key = draftKey(profileID: profile.id, targetID: targetID, threadID: selectedThreadID)
-            if draft.isEmpty { UserDefaults.standard.removeObject(forKey: key) }
-            else { UserDefaults.standard.set(draft, forKey: key) }
+            do {
+                try LocalVault.shared.saveDraft(draft, name: key)
+                if draftSaveIssue != nil { draftSaveIssue = nil }
+            } catch { draftSaveIssue = "Couldn’t save this draft. Keep this session open." }
         }
     }
 
@@ -299,6 +389,7 @@ import Network
         resetConnection()
         retryCredential = nil
         storedFiles.removeAll()
+        pausedSends.removeAll()
     }
 
     private func resetConnection() {
@@ -315,6 +406,12 @@ import Network
         requestedTerminalID = nil
         requestedTerminalSize = nil
         terminalDrafts.removeAll()
+        terminalHistory.removeAll()
+        hardwareSample = nil
+        hardwareStatus = "Checking desktop counters…"
+        queuedDrafts.removeAll()
+        streamOwner = nil
+        terminalStreaming = false
         generation = UUID()
         sending = false
         retryableRequestID = nil
@@ -360,6 +457,7 @@ import Network
         ApprovalNotifications.shared.clear()
         overviewIssue = ""
         readNotices = []
+        supportsSnooze = false
         alertPreferences = nil
         updatingAlerts = false
         pushFailures = 0
@@ -372,6 +470,8 @@ import Network
         projectFiles = []; changes = []; changesRevision = nil; terminals = []; terminalSnapshot = nil; configuredTasks = []; debuggerCatalog = []; debuggerSessions = []; debuggerUpdatedAt = nil; previewTitle = ""; previewContent = ""; contextPaths = []
         creatingThread = false
         pending = nil
+        otherReceipts = []
+        pausedSends.removeAll()
         delivery = ""
         issue = ""
         controlsIssue = ""
@@ -447,15 +547,15 @@ import Network
                     params["instance_id"] = previousInstance
                     params["epoch"] = previousEpoch
                 }
-                let persistedPending = DeliveryReceipts.load(nextProfile, initialTarget).first
-                if let pendingID = (previousPending ?? persistedPending)?.id { params["pending_request_id"] = pendingID }
+                let persistedPending = DeliveryReceipts.matching(DeliveryReceipts.load(nextProfile, initialTarget), thread: rememberedThread)
+                if let pendingID = persistedPending?.id { params["pending_request_id"] = pendingID }
                 do {
                     let resumed = try await GatewayClient(profile: nextProfile, token: token, targetID: initialTarget)
                         .rpc("session.resume", params: params)
                     guard current == generation else { return }
                     try await applyResume(resumed, profile: nextProfile, token: token, targetID: initialTarget,
                                           rememberedThread: rememberedThread, previousPending: previousPending,
-                                          previousTarget: previousTarget, current: current)
+                                          previousTarget: previousTarget, statusID: persistedPending?.id, current: current)
                     return
                 } catch GatewayFailure.native("UNSUPPORTED_CAPABILITY"), GatewayFailure.native("UNKNOWN_TARGET"),
                         GatewayFailure.native("INSTANCE_UNAVAILABLE") {
@@ -576,7 +676,7 @@ import Network
     }
 
     private func applyResume(_ result: [String: Any], profile: ConnectionProfile, token: String, targetID resumedTarget: String,
-                             rememberedThread: String?, previousPending: PendingSend?, previousTarget: String?,
+                             rememberedThread: String?, previousPending: PendingSend?, previousTarget: String?, statusID: String?,
                              current: UUID) async throws {
         guard let instance = result["instance_id"] as? String,
               let nextEpoch = result["epoch"] as? String,
@@ -618,7 +718,8 @@ import Network
         }
         guard current == generation else { return }
         state = .live
-        if let status = result["pending_status"] as? [String: Any] { applyDeliveryStatus(status) }
+        if let statusID, pending?.id == statusID, selectedThreadID == rememberedThread, pending?.threadID == rememberedThread,
+           let status = result["pending_status"] as? [String: Any] { applyDeliveryStatus(status) }
         issue = ""
         resumeTrace?.mark("Live ready")
         resumeTrace?.finish(); resumeTrace = nil
@@ -697,6 +798,11 @@ import Network
             case "expired": message = "Apple rejected this device token. Check the signed build and register again."
             default: message = "Registered for \(environment). Test delivery with the phone locked."
             }
+            if let test = registered.test, test != notifications.lastPushTest,
+               let label = ["accepted": "Apple accepted test", "failed": "Gateway reported failure",
+                            "expired": "Device token rejected"][test] {
+                notifications.observeTest(gateway: profile.gatewayID, date: Date(), title: label)
+            }
             notifications.setNativePushStatus(message, ready: registered.test != "expired", test: registered.test)
         } catch {
             guard current == generation else { return }
@@ -719,7 +825,10 @@ import Network
               ApprovalNotifications.shared.backgroundReady || ApprovalNotifications.shared.lastPushTest == "expired" else {
             throw GatewayFailure.native("Register this iPhone first.")
         }
-        return try await GatewayClient(profile: profile, token: credential).testAPNs()
+        let delayed = try await GatewayClient(profile: profile, token: credential).testAPNs()
+        ApprovalNotifications.shared.observeTest(gateway: profile.gatewayID, date: Date(),
+            title: delayed ? "Test scheduled by gateway" : "Test accepted by Apple")
+        return delayed
     }
 
     private func refreshAuxiliaryAfterResume(_ id: String, current: UUID) async {
@@ -848,6 +957,7 @@ import Network
                 notifications.requestRemoteRegistration()
             }
             let rows = events.compactMap(AgentNotice.init)
+            supportsSnooze = result["supports_snooze"] as? Bool == true
             readNotices = Set(result["read"] as? [String] ?? [])
             pushFailures = result["push_failures"] as? Int ?? 0
             if let prefs = result["preferences"] as? [String: Any] {
@@ -1073,8 +1183,8 @@ import Network
     }
 
     private var canLeaveWorkspace: Bool {
-        if pending != nil || creatingThread {
-            issue = "Finish pending work before switching projects."
+        if sending || creatingThread || changingQueue {
+            issue = "Wait for the current request to return before switching projects."
             return false
         }
         return true
@@ -1606,6 +1716,7 @@ import Network
             let result = try await client.rpc("thread.elicitations", params: base)
             guard scope == operationScope else { return }
             let rows = result["elicitations"] as? [[String: Any]] ?? []
+            inputResolutions = Self.resolvedInputs(rows)
             elicitations = rows.compactMap(Self.decodeElicitation)
             if noticeInboxSupported == false, let profile, let targetID, let instanceID, let epoch {
                 ApprovalNotifications.shared.notifyInputs(gateway: profile.gatewayID, target: targetID,
@@ -1637,6 +1748,23 @@ import Network
         } else { threadSettings = nil }
     }
 
+
+    @Published private(set) var inputResolutions: [String: String] = [:]
+
+    static func resolvedInputs(_ rows: [[String: Any]]) -> [String: String] {
+        var result: [String: String] = [:]
+        for row in rows {
+            guard let id = row["elicitation_id"] as? String, let status = row["status"] as? String else { continue }
+            switch status {
+            case "accepted": result[id] = "Answer submitted"
+            case "completed": result[id] = "Request completed"
+            case "declined": result[id] = "Request declined"
+            case "canceled": result[id] = "Input canceled"
+            default: break
+            }
+        }
+        return result
+    }
 
     private static func decodeElicitation(_ row: [String: Any]) -> NativeElicitation? {
         guard row["status"] as? String == "pending",
@@ -1708,11 +1836,14 @@ import Network
         guard entries.count == rows.count, Set(entries.map(\.id)).count == rows.count else {
             throw GatewayFailure.invalidResponse
         }
+        let visible = Set(entries.compactMap(\.originalRequestID))
+        queuedDrafts.removeAll { $0.threadID == id && !visible.contains($0.id) }
         queuedMessages = entries
     }
 
     enum QueueAction {
         case prioritize(NativeQueueEntry, [NativeQueueEntry])
+        case edit(NativeQueueEntry)
         case remove(NativeQueueEntry)
         case clear([NativeQueueEntry])
     }
@@ -1725,6 +1856,7 @@ import Network
         var params: [String: Any] = ["instance_id": instanceID, "epoch": epoch, "thread_id": threadID]
         let method: String
         let expected: String
+        var restoreText: String?
         switch action {
         case .prioritize(let entry, let reviewed):
             guard reviewed == queuedMessages, entry.canRunNext(in: reviewed),
@@ -1736,7 +1868,11 @@ import Network
             params["original_request_id"] = original
             params["queue_entry_id"] = handle
             params["expected_queue_entry_ids"] = reviewed.compactMap(\.queueEntryID)
-        case .remove(let entry):
+        case .remove(let entry), .edit(let entry):
+            if case .edit = action {
+                guard let text = editableMessage(entry) else { return "Review this queue and your current draft first." }
+                restoreText = text
+            }
             guard queuedMessages.contains(entry), let handle = entry.queueEntryID,
                   let original = entry.originalRequestID else { return "This message left the queue." }
             method = "thread.queue.remove"
@@ -1768,6 +1904,13 @@ import Network
             feedback = "Couldn’t confirm the queue change. Review the latest messages."
         }
         guard scope == operationScope else { return nil }
+        if feedback == nil, let restoreText {
+            guard draft.isEmpty, attachments.isEmpty, contextPaths.isEmpty else {
+                return "Message removed. Your newer draft was left intact."
+            }
+            draft = restoreText
+            delivery = "Removed from the queue. Review your edited message before sending."
+        }
         do { try await loadQueue(threadID) }
         catch { return "Queue unavailable. Reconnect to check the current messages." }
         return feedback
@@ -2055,6 +2198,13 @@ import Network
     private var terminalRead = UUID()
     // Terminal drafts can contain secrets. Never write new drafts to defaults.
     var terminalDrafts: [[String]: String] = [:]
+    @Published var terminalHistory: [[String]: [String]] = [:]
+    func rememberTerminalCommand(_ command: String, scope: [String]) {
+        guard scope == terminalInputScope, !command.isEmpty, command.utf8.count <= TerminalSubmission.limit,
+              !TerminalSubmission.requiresReview(command) else { return }
+        let prior = terminalHistory[scope, default: []].filter { $0 != command }
+        terminalHistory[scope] = [command] + Array(prior.prefix(11))
+    }
     var terminalInputScope: [String] {
         [profile?.id.uuidString ?? "", targetID ?? "", instanceID ?? "", epoch ?? "", terminalSnapshot?.terminal.id ?? ""]
     }
@@ -2114,19 +2264,68 @@ import Network
                 "instance_id": instanceID ?? "", "epoch": epoch ?? "", "terminal_id": terminal.id,
             ])
             guard terminalRead == read, requestedTerminalID == terminal.id, scope == [profile?.id.uuidString ?? "", targetID ?? "", instanceID ?? "", epoch ?? ""], terminals.contains(where: { $0.id == terminal.id }) else { return }
-            guard let row = result["terminal"] as? [String: Any], let decoded = Self.decodeTerminal(row) else { throw GatewayFailure.invalidResponse }
-            let runs = (result["styled_runs"] as? [[String: Any]] ?? []).prefix(2048).compactMap { row -> NativeTerminalRun? in
-                guard let text = row["text"] as? String else { return nil }
-                return NativeTerminalRun(text: text, foreground: row["foreground"] as? String ?? "", background: row["background"] as? String ?? "", bold: row["bold"] as? Bool ?? false, italic: row["italic"] as? Bool ?? false, underline: row["underline"] as? Bool ?? false, dim: row["dim"] as? Bool ?? false)
-            }
-            guard decoded.id == terminal.id else { throw GatewayFailure.invalidResponse }
+            try applyTerminal(result, terminal: terminal)
             if !refresh { UserDefaults.standard.set(terminal.id, forKey: "zedlink.terminal.\(scope.joined(separator: "."))") }
-            let next = NativeTerminalSnapshot(terminal: decoded, content: result["content"] as? String ?? "", truncated: result["truncated"] as? Bool ?? false, styledRuns: Array(runs))
-            if next != terminalSnapshot { terminalSnapshot = next }
         } catch {
             guard terminalRead == read, scope == Array(terminalInputScope.prefix(4)) else { return }
             if !refresh { requestedTerminalID = terminalSnapshot?.terminal.id }
             if !isCancelledRequest(error) { issue = error.localizedDescription }
+        }
+    }
+
+    private func applyTerminal(_ result: [String: Any], terminal: NativeTerminal) throws {
+        try checkIdentity(result)
+        guard let row = result["terminal"] as? [String: Any], let decoded = Self.decodeTerminal(row) else { throw GatewayFailure.invalidResponse }
+        let runs = (result["styled_runs"] as? [[String: Any]] ?? []).prefix(2048).compactMap { row -> NativeTerminalRun? in
+            guard let text = row["text"] as? String else { return nil }
+            return NativeTerminalRun(text: text, foreground: row["foreground"] as? String ?? "", background: row["background"] as? String ?? "", bold: row["bold"] as? Bool ?? false, italic: row["italic"] as? Bool ?? false, underline: row["underline"] as? Bool ?? false, dim: row["dim"] as? Bool ?? false)
+        }
+        guard decoded.id == terminal.id else { throw GatewayFailure.invalidResponse }
+        let next = NativeTerminalSnapshot(terminal: decoded, content: result["content"] as? String ?? "", truncated: result["truncated"] as? Bool ?? false, styledRuns: Array(runs))
+        if next != terminalSnapshot { terminalSnapshot = next }
+    }
+
+    @Published private(set) var terminalStreaming = false
+    private var streamOwner: UUID?
+
+    func followTerminal() async {
+        guard let client, let instanceID, let epoch, let terminal = terminalSnapshot?.terminal,
+              state == .live, !readOnly, capabilities.contains("terminal.snapshot") else { return }
+        let scope = terminalInputScope
+        let owner = UUID()
+        streamOwner = owner
+        terminalStreaming = false
+        defer {
+            if streamOwner == owner { streamOwner = nil; terminalStreaming = false }
+        }
+        @MainActor func current() -> Bool {
+            !Task.isCancelled && streamOwner == owner && terminalInputScope == scope &&
+                state == .live && !readOnly && capabilities.contains("terminal.snapshot")
+        }
+        while current() {
+            do {
+                let frames = try await client.terminalStream(id: terminal.id, instance: instanceID, epoch: epoch)
+                for try await result in frames {
+                    guard current() else { return }
+                    guard requestedTerminalID == terminal.id else { continue }
+                    terminalRead = UUID() // Prevent an earlier HTTPS snapshot from replacing this frame.
+                    try applyTerminal(result, terminal: terminal)
+                    if !terminalStreaming { terminalStreaming = true }
+                }
+            } catch GatewayFailure.changedIdentity {
+                if current() { issue = GatewayFailure.changedIdentity.localizedDescription }
+                return
+            } catch {
+                guard current() else { return }
+            }
+            guard current() else { return }
+            terminalStreaming = false
+            // Older gateways and networks without WebSocket support retain HTTPS reads.
+            for _ in 0..<20 {
+                guard current() else { return }
+                await loadTerminal(terminal, refresh: true)
+                do { try await Task.sleep(for: .seconds(1)) } catch { return }
+            }
         }
     }
 
@@ -2144,8 +2343,9 @@ import Network
                 "columns": columns, "rows": rows,
             ], requestID: UUID().uuidString)
             guard scope == operationScope, terminalSnapshot?.terminal.id == terminal.id else { return }
+            guard !terminalStreaming else { return }
             try? await Task.sleep(for: .milliseconds(100))
-            await loadTerminal(terminal, refresh: true)
+            if !Task.isCancelled, !terminalStreaming { await loadTerminal(terminal, refresh: true) }
         } catch let failure as GatewayFailure {
             if case .native(let code) = failure, code == "UNSUPPORTED_CAPABILITY" {
                 capabilities.remove("terminal.resize")
@@ -2170,7 +2370,7 @@ import Network
             let result = try await client.rpc("terminal.input", params: params, requestID: UUID().uuidString)
             guard result["outcome"] as? String == "accepted" else { throw GatewayFailure.invalidResponse }
             guard scope == operationScope, terminalInputScope == expected else { return false }
-            await loadTerminal(terminal, refresh: true)
+            if !terminalStreaming { await loadTerminal(terminal, refresh: true) }
             return true
         } catch {
             guard scope == operationScope else { return false }
@@ -2613,7 +2813,7 @@ import Network
         guard state != .connecting else { issue = "Connection is still restoring. Open the session to review current requests."; return }
         if data["type"] == "push_test" {
             if data["gateway"]?.caseInsensitiveCompare(profile?.gatewayID ?? "") == .orderedSame {
-                ApprovalNotifications.shared.setNativePushStatus("Background test received on this iPhone.", ready: true)
+                await syncAPNs()
             }
             return
         }
@@ -2663,6 +2863,16 @@ import Network
         let scope = operationScope
         resolvingApprovals.insert(approval.id)
         defer { resolvingApprovals.remove(approval.id) }
+        if !decision.isRejecting && decision.action != "deny" && DeviceLock.requiresGrantVerification {
+            let authenticated = await DeviceLock.verifyGrant()
+            guard operationScope == scope else { return }
+            guard authenticated, foregroundActive, state == .live, !readOnly,
+                  capabilities.contains("approval.respond"),
+                  snapshot?.pendingApprovals.contains(approval) == true else {
+                issue = "Permission was not sent. Review the current request before trying again."
+                return
+            }
+        }
         var params: [String: Any] = [
             "instance_id": instanceID, "epoch": epoch, "thread_id": threadID,
             "turn_id": turnID, "approval_id": approval.id, "option_id": decision.optionID
@@ -2694,7 +2904,7 @@ import Network
     func startBenchmark(_ plan: BenchmarkPlan) async {
         guard !preparingBenchmark, benchmarkRun == nil, benchmarkBlocker == nil,
               plan.scope == operationScope, let threadID = selectedThreadID,
-              plan.kind != .skill || BenchmarkKind.validSkill(plan.skill) else { return }
+              plan.valid else { return }
         preparingBenchmark = true
         defer { preparingBenchmark = false }
         benchmarkIssue = ""
@@ -2704,7 +2914,8 @@ import Network
             return
         }
         guard plan.scope == operationScope else { return }
-        let current = benchmarkPlan(plan.kind, skill: plan.skill)
+        var current = benchmarkPlan(plan.kind, skill: plan.skill)
+        current.caseName = plan.caseName
         guard !Task.isCancelled, foregroundActive, benchmarkBlocker == nil, controlsIssue.isEmpty,
               current.setup == plan.setup, current.title == plan.title,
               current.configuration?.selectors.map(\.current) == plan.configuration?.selectors.map(\.current),
@@ -2736,6 +2947,10 @@ import Network
         guard var run = benchmarkRun, run.plan.scope == operationScope, run.accepted else { return }
         run.observe(current, now: ProcessInfo.processInfo.systemUptime)
         if run.duration != nil {
+            if let sample = BenchmarkSample(run) {
+                do { try benchmarkArchive?.remember(sample) }
+                catch { benchmarkIssue = "Run finished, but its history could not be saved." }
+            }
             benchmarkResults = Array(([run] + benchmarkResults).prefix(20))
             benchmarkRun = nil
         } else { benchmarkRun = run }
@@ -2784,6 +2999,11 @@ import Network
         let current = generation
         statusCheck = nil
         sending = true
+        defer {
+            if generation == current, selectedThreadID != pending.threadID, let profile {
+                restorePending(for: profile)
+            }
+        }
         delivery = "Sending to desktop Zed…"
         do {
             let result = try await client.rpc("thread.send", params: pending.submissionParams, requestID: pending.id)
@@ -2801,6 +3021,7 @@ import Network
                 benchmarkRun = nil
                 benchmarkIssue = "The request did not start immediately. Check the queue in Sessions before running another test."
             }
+            if outcome == "queued" { rememberQueued(pending) }
             finishDelivery(pending)
             delivery = outcome == "queued" ? "Queued in desktop Zed."
                 : outcome == "removed" ? "Removed from the desktop queue."
@@ -2868,6 +3089,7 @@ import Network
                 benchmarkIssue = "Check the original submission in Sessions. Timing is unavailable."
             }
         }
+        if status["outcome"] as? String == "queued" { rememberQueued(pending) }
         finishDelivery(pending)
         delivery = message
     }
@@ -2882,7 +3104,7 @@ import Network
                 attachments.removeAll { images.contains($0.id) }
             } else if let profile {
                 let key = draftKey(profileID: profile.id, targetID: targetID, threadID: sent.threadID)
-                if UserDefaults.standard.string(forKey: key)?.trimmingCharacters(in: .whitespacesAndNewlines) == text {
+                if (try? LocalVault.shared.draft(key))?.trimmingCharacters(in: .whitespacesAndNewlines) == text {
                     UserDefaults.standard.removeObject(forKey: key)
                 }
                 if let scope = fileScope(sent.threadID), var files = storedFiles[scope] {
@@ -2999,7 +3221,21 @@ import Network
     }
 
     private func restorePending(for profile: ConnectionProfile) {
-        pending = DeliveryReceipts.load(profile, targetID ?? "default").first
-        if pending != nil { delivery = "Previous send has uncertain delivery. Check its status before another send." }
+        let rows = DeliveryReceipts.load(profile, targetID ?? "default")
+        let receipt = DeliveryReceipts.matching(rows, thread: selectedThreadID)
+        otherReceipts = rows.filter { $0.id != receipt?.id }
+        guard receipt?.id != pending?.id else { return }
+        if let pending, pending.text != nil, retryCredential == client?.token, retryCredential != nil,
+           pausedSends.count < 8 { pausedSends[pending.id] = pending }
+        statusCheck = nil
+        retryableRequestID = nil
+        retryCredential = nil
+        pending = receipt
+        if let receipt, let original = pausedSends.removeValue(forKey: receipt.id),
+           original.instanceID == instanceID, original.epoch == epoch, original.threadID == receipt.threadID {
+            pending = original
+            retryCredential = client?.token
+        }
+        delivery = receipt == nil ? "" : "Previous send has uncertain delivery. Check its status before another send."
     }
 }

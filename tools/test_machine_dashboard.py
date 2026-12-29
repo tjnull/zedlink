@@ -80,6 +80,24 @@ def main():
             assert "Synthetic test thread" in element(".wh-row").text
         print("PASS two independent HTTPS pairings with colliding thread IDs")
         assert "memory used" in element(".wh-resources").text
+        def counters():
+            return browser.execute_async_script("""
+                const done=arguments[0];
+                rpc("machine.metrics",{}).then(done,()=>done(null));
+            """)
+        assert counters() == {"enabled": False, "sample": None}
+        policy = json.loads((a[2] / "host.json").read_bytes())
+        policy["benchmark_metrics"] = True
+        write_private_text(a[2] / "host.json", json.dumps(policy))
+        first = counters()
+        assert first["enabled"] and "wake" not in first["sample"]
+        time.sleep(1.1)
+        measured = counters()["sample"]
+        assert 0 <= measured["cpu_percent"] <= 100 and measured["logical_cpus"] > 0
+        assert 0 <= measured["memory_used_mib"] <= measured["memory_total_mib"]
+        assert 0 <= measured["swap_used_mib"] <= measured["swap_total_mib"]
+        time.sleep(10.1)
+        assert "cpu_percent" not in counters()["sample"], "stale interval reached a new run"
         assert "Lab PC" in element("#wake-machine").text
         element("#wake-machine").click()
         browser.switch_to.alert.dismiss()
@@ -90,6 +108,8 @@ def main():
             rpc("machine.wake",{id:arguments[0]}).then(()=>done("unexpected"),e=>done(e.message));
         """,wake_id)
         assert "WAKE_UNAVAILABLE" in result, result
+        assert counters() == {"enabled": False, "sample": None}
+        print("PASS sampled CPU, RAM and swap over paired HTTPS with immediate opt-out")
         print("PASS opted-in host counters and revoked Wake-on-LAN target, no broadcast")
         for url in ("http://localhost", a[0], b[0]+"/#pair=invalid", b[0]+"/?secret=test", "https://user@example.org"):
             assert js("window.machineOrigin(arguments[0])", url) is None

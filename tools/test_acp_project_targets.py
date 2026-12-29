@@ -201,7 +201,17 @@ def browser_switch(origin, gateway_state, gateway_id, other_id, start_turns, com
             loaded(other_id, "")
             click("#open-monitor")
             click("#activity-open")
-            wait.until(lambda driver: driver.find_elements(By.CSS_SELECTOR, f'.activity-event[data-event="{other}"][data-unread=false]'))
+            try:
+                wait.until(lambda driver: driver.find_elements(By.CSS_SELECTOR, f'.activity-event[data-event="{other}"][data-unread=false]'))
+            except Exception:
+                print("Inbox state", browser.execute_script("""
+                    return {visible: !document.getElementById('activity-panel').hidden,
+                        rows: document.querySelectorAll('.activity-event').length,
+                        unread: document.querySelectorAll('.activity-event[data-unread=true]').length,
+                        status: !!document.getElementById('activity-status').textContent,
+                        notice: !!document.getElementById('notice').textContent};
+                """))
+                raise
             assert len(browser.find_elements(By.CSS_SELECTOR, ".activity-event[data-unread=true]")) == 1
             click("#activity-options summary")
             assert browser.find_element(By.ID, "activity-important").is_selected()
@@ -538,11 +548,25 @@ def exercise(root):
                 result = paired(first, "notifications.inbox")["result"]
                 assert result["read"] == first_read and result["preferences"] == prefs
                 assert result["silenced"] == [completions[other["id"]]["id"]]
+                assert result["supports_snooze"]
+                now = int(time.time())
+                paused = dict(prefs, snooze=[now, now + 900])
+                assert paired(first, "notifications.update", {"preferences": paused})["result"]["updated"]
+                paused_result = paired(first, "notifications.inbox")["result"]
+                assert paused_result["preferences"] == paused
+                assert set(paused_result["silenced"]) == {row["id"] for row in paused_result["events"]}
+                assert paired(first, "notifications.update", {"preferences": prefs})["result"]["updated"]
+                assert paired(first, "notifications.inbox")["result"]["silenced"] == result["silenced"]
+                print("PASS: temporary snooze and resume preserve workspace mutes and inbox history")
                 def restrict_to_first():
                     assert admin(state / "gateway", "device-policy", device["device_id"],
                                  "only:" + first["id"], "never")["updated"]
 
                 restrict_to_first()
+                metric_request = dict(version=1, request_id=str(uuid.uuid4()), method="machine.metrics", params={})
+                assert http(origin, context, "/v1/rpc", "POST", metric_request, device["token"])[0] == 403
+                assert http(origin, context, "/v1/rpc", "POST", dict(metric_request, target_id=first["id"]), device["token"])[0] == 403
+                print("PASS project-restricted devices cannot read host-wide benchmark counters")
                 scoped = paired(first, "notifications.inbox")["result"]
                 assert scoped["events"] == [completions[first["id"]]]
                 assert scoped["read"] == first_read and scoped["silenced"] == []

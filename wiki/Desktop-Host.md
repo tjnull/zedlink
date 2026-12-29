@@ -2,6 +2,18 @@
 
 [Installation](Installation.md) · [Machines](Machines.md) · [Client API](Client-API.md)
 
+## SSH workspaces
+
+Use an existing desktop SSH configuration with host verification. These registrations use Zed’s SSH transport. The guest or container must already be running and reachable from the desktop. Only allow hosts you trust. These commands do not provision or start virtual machines, WSL distributions or containers.
+
+```sh
+python3 tools/desktop_host.py allow "Build VM" ssh-vm ssh://dev@build-vm:2222/work/app ssh://dev@build-vm:2222/work/docs
+python3 tools/desktop_host.py allow "WSL workspace" ssh-wsl ssh://dev@wsl-dev/work/app
+python3 tools/desktop_host.py allow "Container" ssh-container ssh://dev@container-host:2202/work/project
+```
+
+You can supply up to eight folders for one SSH user, host and port per registration. ZedLink gives each folder a separate handle so Zed can open a single-root workspace. Select that entry from Connections or browser Home. Verify trust in Zed, then explicitly expose the intended thread. SSH credentials stay on the desktop.
+
 ## Reopen authorized workspaces
 
 On Linux or macOS, finish gateway configuration first. The host runs under your desktop account. For an independent editor profile, run the following once from the repository root. It changes the manager's selected Zed profile, creates a separate launcher, and leaves the installed stock editor alone. Configure your model and SSH credentials in the appropriate desktop profile. Existing conversations stay in their original profile.

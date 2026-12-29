@@ -1,6 +1,17 @@
 import SwiftUI
 import UIKit
 import ImageIO
+import UniformTypeIdentifiers
+
+struct DroppedPhoto: Transferable {
+    let data: Data
+
+    static var transferRepresentation: some TransferRepresentation {
+        DataRepresentation(importedContentType: .image) { data in
+            DroppedPhoto(data: data)
+        }
+    }
+}
 
 struct DraftPhoto: Identifiable {
     let id = UUID()
@@ -8,7 +19,21 @@ struct DraftPhoto: Identifiable {
     let scope: [String]
     var replacing: UUID? = nil
 
+    static let maxBytes = 32 * 1024 * 1024
+
+    static func readFile(_ url: URL) throws -> Data {
+        let granted = url.startAccessingSecurityScopedResource()
+        defer { if granted { url.stopAccessingSecurityScopedResource() } }
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        guard let data = try handle.read(upToCount: maxBytes + 1), data.count <= maxBytes else {
+            throw CocoaError(.fileReadTooLarge)
+        }
+        return data
+    }
+
     static func decode(_ data: Data) -> UIImage? {
+        guard data.count <= maxBytes else { return nil }
         guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
         let options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,

@@ -68,14 +68,8 @@ jobs:
         run: cargo check --manifest-path gateway/Cargo.toml --locked
       - name: Install XcodeGen
         run: brew install xcodegen
-      - name: Generate iOS project
-        run: cd ios && xcodegen generate
       - name: Build iPhone simulator app and tests
-        run: >-
-          xcodebuild -project ios/ZedLink.xcodeproj -scheme ZedLink
-          -configuration Debug -sdk iphonesimulator
-          -destination 'generic/platform=iOS Simulator'
-          -derivedDataPath /tmp/zedlink-derived CODE_SIGNING_ALLOWED=NO build-for-testing
+        run: ZEDLINK_IOS_DERIVED_DATA=/tmp/zedlink-derived bash tools/test_ios_local.sh build
       - name: Verify launch screen declaration
         run: plutil -extract UILaunchScreen json -o - /tmp/zedlink-derived/Build/Products/Debug-iphonesimulator/ZedLink.app/Info.plist
       - name: Launch on iPhone simulator

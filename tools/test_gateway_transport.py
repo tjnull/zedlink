@@ -54,8 +54,10 @@ class ProbeFixture:
         self.event_delay = 0
         self.event_delay_started = threading.Event()
         self.extra_thread = False
+        self.secondary_turn_id = None
         self.no_threads = False
         self.created_thread = False
+        self.terminal_marker = ""
         self.exposed_primary = True
         self.renamed_title = None
         self.truncated = False
@@ -160,7 +162,8 @@ class ProbeFixture:
                     if self.extra_thread:
                         threads.append({"thread_id": "fixture-second", "title": "Second synthetic thread",
                                         "agent": {"id": "codex-acp", "name": "Codex", "kind": "external_acp"},
-                                        "status": "Idle"})
+                                        "status": "Generating" if self.secondary_turn_id is not None else "Idle",
+                                        "current_turn_id": self.secondary_turn_id})
                     if self.created_thread:
                         threads.append({"thread_id": "fixture-created", "title": "Created from browser",
                                         "agent": ({"id": "codex-acp", "name": "Codex", "kind": "external_acp"}
@@ -339,6 +342,7 @@ class ProbeFixture:
                                               {"text": "ready\\n", "foreground": "#ff5555", "background": "#020303", "bold": True},
                                               {"text": "📁 \uf07b \uf48a \ue7a8 \U000f0219 \U000f08c6 e\u0301 界 <script>fixture</script>", "foreground": "#55ff55", "background": "#020303"}],
                               "total_lines": 2, "viewport_lines": 24}
+                    result["content"] += self.terminal_marker
                 elif method == "clipboard.read":
                     result = {"text": self.clipboard}
                 elif method == "clipboard.write":
@@ -866,6 +870,42 @@ def main():
                                             "terminal_id": "fixture-terminal"}}
             status, snapshot_result = http(base, context, "/v1/rpc", "POST", terminal_snapshot, token1)
             assert status == 200 and "ready" in snapshot_result["result"]["content"]
+            assert "terminal.stream" in info["gateway_capabilities"]
+            output_url = (f"wss://localhost:{port}/v1/events?terminal_id=fixture-terminal"
+                          "&instance_id=fixture-instance&epoch=fixture-epoch")
+            def output(url=output_url):
+                return connect(url, ssl=context, subprotocols=["zedlink-v1", "zedlink-token-" + token1],
+                               open_timeout=5, close_timeout=2)
+            from websockets.exceptions import ConnectionClosed, InvalidStatus
+            with output() as channel:
+                assert json.loads(channel.recv(timeout=3))["result"] == snapshot_result["result"]
+                try:
+                    channel.recv(timeout=0.5)
+                    raise AssertionError("unchanged terminal frame retransmitted")
+                except TimeoutError:
+                    pass
+                probe.terminal_marker = "new output"
+                assert json.loads(channel.recv(timeout=3))["result"]["content"].endswith(probe.terminal_marker)
+                assert admin(state, "access", device1["device_id"], "view")["read_only"]
+                probe.terminal_marker = ""
+                try:
+                    channel.recv(timeout=3)
+                    raise AssertionError("terminal output leaked after downgrade")
+                except ConnectionClosed:
+                    pass
+            try:
+                with output():
+                    raise AssertionError("viewer opened terminal stream")
+            except InvalidStatus as exc:
+                assert exc.response.status_code == 403
+            assert not admin(state, "access", device1["device_id"], "control")["read_only"]
+            with output(output_url.replace("fixture-epoch", "expired")) as channel:
+                try:
+                    channel.recv(timeout=3)
+                    raise AssertionError("stale terminal stream")
+                except ConnectionClosed:
+                    pass
+            print("PASS terminal WSS changes, idle suppression, role downgrade and stale epoch")
             terminal_input = {"version": 1, "request_id": "terminal-input", "method": "terminal.input",
                               "params": {"instance_id": "fixture-instance", "epoch": "fixture-epoch",
                                          "terminal_id": "fixture-terminal", "input": "status\n",

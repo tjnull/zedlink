@@ -114,7 +114,7 @@ struct Inner {
     persisted: Mutex<Persisted>,
     visible_notice_scopes: Mutex<HashMap<ThreadScope, String>>,
     push_failures: Mutex<HashMap<Uuid, u64>>,
-    activities: Mutex<HashMap<Uuid, tokio::task::JoinHandle<()>>>,
+    activities: Mutex<live_activity::Subscriptions>,
     web_tests: Mutex<HashMap<Uuid, WebPushTest>>,
     apns_tests: Mutex<HashMap<Uuid, (Uuid, &'static str)>>,
     pairing: Mutex<Option<Pairing>>,
@@ -261,7 +261,11 @@ struct PairRequest {
 }
 #[derive(Deserialize)]
 struct EventQuery {
+    #[serde(default)]
     thread_id: String,
+    terminal_id: Option<String>,
+    instance_id: Option<String>,
+    epoch: Option<String>,
     after_sequence: Option<u64>,
     target_id: Option<String>,
 }
@@ -1659,9 +1663,7 @@ impl Gateway {
                 self.0.push_failures.lock().await.remove(&id);
                 self.0.web_tests.lock().await.remove(&id);
                 self.0.apns_tests.lock().await.remove(&id);
-                if let Some(task) = self.0.activities.lock().await.remove(&id) {
-                    task.abort();
-                }
+                live_activity::cancel(self, id, None).await;
                 json!({"revoked":revoked})
             }
             _ => json!({"error":"INVALID_REQUEST"}),
@@ -1825,7 +1827,7 @@ impl Gateway {
         json!({
             "gateway_id": persisted.gateway_id,
             "push_enabled": self.0.apns.is_some() && persisted.apns_devices.iter().any(|row| row.device_id == device_id),
-            "preferences": preferences, "read":read, "silenced":silenced, "push_failures":failures,
+            "supports_snooze": true, "preferences": preferences, "read":read, "silenced":silenced, "push_failures":failures,
             "events": events,
         })
     }
@@ -2142,7 +2144,7 @@ async fn info(State(state): State<Gateway>) -> Json<Value> {
         "version": 1,
         "gateway_id": state.0.persisted.lock().await.gateway_id,
         "route_origins": origins,
-        "gateway_capabilities": ["notifications.inbox", "notifications.update"],
+        "gateway_capabilities": ["notifications.inbox", "notifications.update", "terminal.stream", "activity.multiple", "machine.metrics"],
     }))
 }
 async fn pair(State(state): State<Gateway>, Json(request): Json<PairRequest>) -> impl IntoResponse {
@@ -2729,9 +2731,7 @@ async fn apns_unregister(State(state): State<Gateway>, headers: HeaderMap) -> im
     }
     *persisted = next;
     state.0.apns_tests.lock().await.remove(&device_id);
-    if let Some(task) = state.0.activities.lock().await.remove(&device_id) {
-        task.abort();
-    }
+    live_activity::cancel(&state, device_id, None).await;
     (StatusCode::OK, Json(json!({"enabled":false})))
 }
 
@@ -2857,6 +2857,7 @@ fn viewer_method(method: &str) -> bool {
     matches!(
         method,
         "instance.list"
+            | "machine.metrics"
             | "instance.info"
             | "notifications.inbox"
             | "notifications.update"
@@ -2981,6 +2982,7 @@ async fn scoped_rpc(
     if !matches!(
         method.as_str(),
         "instance.list"
+            | "machine.metrics"
             | "machine.wake"
             | "desktop.open"
             | "notifications.inbox"
@@ -3089,10 +3091,12 @@ async fn scoped_rpc(
             "instance.list" | "notifications.inbox" | "notifications.update"
         )
     {
-        if matches!(method.as_str(), "desktop.open" | "machine.wake")
-            || !state
-                .target(target_id.as_deref())
-                .is_ok_and(|target| policy.allows(&target))
+        if matches!(
+            method.as_str(),
+            "desktop.open" | "machine.wake" | "machine.metrics"
+        ) || !state
+            .target(target_id.as_deref())
+            .is_ok_and(|target| policy.allows(&target))
         {
             return (
                 StatusCode::FORBIDDEN,
@@ -3156,6 +3160,28 @@ async fn scoped_rpc(
                 "version": 1, "request_id": original_request_id,
                 "result": {"mime_type":"image/png", "png_base64": STANDARD.encode(png)}
             })),
+        );
+    }
+    if method == "machine.metrics" {
+        if target_id.is_some()
+            || !request["params"]
+                .as_object()
+                .is_some_and(|args| args.is_empty())
+        {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error":"INVALID_REQUEST"})),
+            );
+        }
+        let state_dir = state.0.directory.clone();
+        let metrics = tokio::task::spawn_blocking(move || host::metrics(&state_dir))
+            .await
+            .ok()
+            .flatten();
+        return (
+            StatusCode::OK,
+            Json(json!({"version":1, "request_id":original_request_id,
+            "result":{"enabled":metrics.is_some(), "sample":metrics}})),
         );
     }
     if method == "machine.wake" {
@@ -3575,7 +3601,21 @@ async fn events(
     let Some(device_id) = device_id else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
-    if query.thread_id.is_empty() || query.thread_id.len() > 128 {
+    if let Some(id) = &query.terminal_id {
+        if !query.thread_id.is_empty()
+            || query.after_sequence.is_some()
+            || id.is_empty()
+            || id.len() > 128
+            || [query.instance_id.as_ref(), query.epoch.as_ref()]
+                .iter()
+                .any(|v| v.is_none_or(|s| s.is_empty() || s.len() > 128))
+        {
+            return StatusCode::BAD_REQUEST.into_response();
+        }
+        if !matches!(state.access(device_id).await, Some((false, _))) {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+    } else if query.thread_id.is_empty() || query.thread_id.len() > 128 {
         return StatusCode::BAD_REQUEST.into_response();
     }
     if state.target(query.target_id.as_deref()).is_err() {
@@ -3603,7 +3643,11 @@ async fn event_stream(
     _permit: tokio::sync::OwnedSemaphorePermit,
 ) {
     let mut sequence = query.after_sequence.unwrap_or(0);
-    let mut interval = tokio::time::interval(EVENT_POLL);
+    // This socket is read-only. Keep all input on the idempotent RPC path.
+    let terminal = query.terminal_id.is_some();
+    let mut previous = None;
+    let mut quiet = 0u8;
+    let mut next_poll = tokio::time::Instant::now();
     'stream: loop {
         tokio::select! {
             biased;
@@ -3620,7 +3664,7 @@ async fn event_stream(
                 Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
                 Some(Ok(_)) => continue,
             },
-            _ = interval.tick() => {}
+            _ = tokio::time::sleep_until(next_poll) => {}
         }
         if !state
             .permits_target(device_id, query.target_id.as_deref())
@@ -3628,8 +3672,18 @@ async fn event_stream(
         {
             break;
         }
-        let request = json!({"version":1,"request_id":Uuid::new_v4().to_string(),
-            "method":"thread.events","params":{"thread_id":query.thread_id,"after_sequence":sequence}});
+        let request = if let Some(id) = &query.terminal_id {
+            if !matches!(state.access(device_id).await, Some((false, _))) {
+                break;
+            }
+            json!({"version":1,"request_id":Uuid::new_v4().to_string(),
+                "method":"terminal.snapshot","params":{"terminal_id":id,
+                    "instance_id":query.instance_id,"epoch":query.epoch}})
+        } else {
+            json!({"version":1,"request_id":Uuid::new_v4().to_string(),
+                "method":"thread.events","params":{"thread_id":query.thread_id,"after_sequence":sequence}})
+        };
+        next_poll = tokio::time::Instant::now() + EVENT_POLL;
         // The native probe can take six seconds. Keep reading the socket while it
         // is pending so a client heartbeat is answered without waiting for Zed.
         let probe = state.probe(query.target_id.as_deref(), &request);
@@ -3660,10 +3714,33 @@ async fn event_stream(
         {
             break;
         }
-        if let Some(next) = response["result"]["last_sequence"].as_u64() {
+        let stop = response.get("error").is_some();
+        if terminal && !stop {
+            let result = &response["result"];
+            if !matches!(state.access(device_id).await, Some((false, _)))
+                || result["instance_id"].as_str() != query.instance_id.as_deref()
+                || result["epoch"].as_str() != query.epoch.as_deref()
+                || result["terminal"]["terminal_id"].as_str() != query.terminal_id.as_deref()
+            {
+                break;
+            }
+            // A fresh request ID is assigned each time. Compare only the bounded
+            // screen, and back off when the terminal stops changing.
+            let unchanged = previous.as_ref() == Some(result);
+            quiet = if unchanged {
+                quiet.saturating_add(1)
+            } else {
+                0
+            };
+            next_poll = tokio::time::Instant::now()
+                + Duration::from_millis(if quiet > 8 { 750 } else { 180 });
+            if unchanged {
+                continue;
+            }
+            previous = Some(result.clone());
+        } else if let Some(next) = response["result"]["last_sequence"].as_u64() {
             sequence = next;
         }
-        let stop = response.get("error").is_some();
         if tokio::time::timeout(
             Duration::from_secs(5),
             socket.send(Message::Text(response.to_string().into())),

@@ -145,7 +145,8 @@ function Home(p:Props) {
             <div className="wh-tools">
               {p.catalog.map(item=><button key={item.id} onClick={item.open}>
                 <Icon name="monitor"/><span>{item.name}<small style={{display:"block"}}>
-                  {item.kind === "ssh" ? "SSH" : item.kind === "container" ? "Dev Container" : "Local"}
+                  {new Map([["ssh","SSH"],["container","Dev Container"],["local","Local"],
+                    ["ssh-wsl","WSL · SSH"],["ssh-vm","Virtual machine · SSH"],["ssh-container","Container · SSH"]]).get(item.kind) ?? "Desktop"}
                   {item.opened > 0 ? " · Requested " + new Date(item.opened*1000).toLocaleDateString() : ""}
                 </small></span><Icon name="next"/>
               </button>)}

@@ -95,6 +95,16 @@ Run `python3 tools/zedlink_manager.py configure-host` on an always-on gateway. T
 
 To wake another computer on the same LAN, enter its name and Ethernet address at the desktop prompt. Only one target is supported per gateway. Leave the name blank to turn off wake requests. A paired controller can confirm the wake action under **Machines**. The gateway sends a fixed UDP broadcast on port 9, limited to one per minute per running gateway. The client supplies only the configured target ID. A successful send reports packet transmission. Hardware, LAN broadcast support and host power settings determine whether the destination starts. A sleeping gateway cannot wake itself.
 
+## Repeat the VM workspace test on Linux
+
+The [SSH VM route](Desktop-Host.md#ssh-workspaces) passed a paired turn and replay with a temporary Linux guest under QEMU. This does not establish Windows or WSL compatibility. The fixture builds a temporary initramfs from installed tools. It uses an x86-64 Debian-style kernel with matching e1000 module, OpenSSH, BusyBox, cpio, binutils, Xvfb, xdotool and QEMU with user networking. It needs the same patched Zed, matching remote server binary and gateway as the container fixture. No guest image or SSH credentials are reused. Choose an installed kernel with a matching module directory.
+
+```sh
+ZEDLINK_TEST_KERNEL="/boot/vmlinuz-$(uname -r)" TMPDIR=/var/tmp \
+  xvfb-run -a -s '-screen 0 1280x900x24' env WAYLAND_DISPLAY= ZEDLINK_ISOLATED_XVFB=1 \
+  GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 python3 -u tools/test_vm_host.py
+```
+
 ## Repeat the SSH workspace test on Linux
 
 With the patched editor, gateway, matching Zed checkout and existing build dependencies ready, use a machine with Docker, OpenSSH, Xvfb, xdotool, binutils and the Python test dependencies. The remote server must match the test host's CPU and runtime libraries. Run the build separately from other native builds.

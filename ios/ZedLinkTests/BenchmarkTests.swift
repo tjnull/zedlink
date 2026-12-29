@@ -1,4 +1,5 @@
 import XCTest
+import CryptoKit
 @testable import ZedLink
 
 final class BenchmarkTests: XCTestCase {
@@ -38,6 +39,42 @@ final class BenchmarkTests: XCTestCase {
         item.observe(page, now: 5)
         XCTAssertEqual(item.duration, 4)
         XCTAssertTrue(item.passed)
+    }
+
+    func testCustomCaseChecksAnswerLocallyAndExportsOnlyMetrics() throws {
+        var plan = makeRun(.custom).plan
+        XCTAssertFalse(plan.valid)
+        plan.caseName = "arithmetic"
+        plan.customTask = "private case question"
+        plan.expected = "102,104"
+        XCTAssertTrue(plan.valid)
+        XCTAssertFalse(plan.prompt.contains(plan.expected))
+        var run = BenchmarkRun(plan: plan, start: 1, firstEntry: 7, previousChildren: [])
+        run.accepted = true
+        let reply = snapshot(run)
+        run.observe(reply, now: 3)
+        XCTAssertTrue(run.passed)
+        let sample = try XCTUnwrap(BenchmarkSample(run))
+        for text in [try XCTUnwrap(BenchmarkSample.export([sample])), BenchmarkSample.csv([sample])] {
+            XCTAssertFalse(text.contains(plan.customTask))
+            XCTAssertFalse(text.contains(plan.expected))
+            XCTAssertTrue(text.contains(plan.caseName))
+        }
+        XCTAssertEqual(BenchmarkSample.percentile([1, 8, 2], 50), 2)
+        XCTAssertEqual(BenchmarkSample.percentile([1, 8, 2], 95), 8)
+        XCTAssertNil(BenchmarkSample.percentile([], 95))
+        let suite = "benchmark-" + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let archive = BenchmarkArchive(name: "workspace", defaults: defaults, vault: LocalVault(testKey: SymmetricKey(size: .bits256)))
+        try archive.remember(sample)
+        XCTAssertTrue(try archive.read().isEmpty)
+        archive.setEnabled(true)
+        try archive.remember(sample)
+        try archive.remember(sample)
+        XCTAssertEqual(try archive.read(), [sample])
+        archive.setEnabled(false)
+        XCTAssertTrue(try archive.read().isEmpty)
     }
 
     func testRequiresSetupEvidence() {

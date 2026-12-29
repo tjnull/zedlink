@@ -21,13 +21,34 @@ import uuid
 import zedlink_manager as manager
 
 
-def destination(kind, value):
-    if kind == "ssh":
-        url = urlsplit(value)
-        if (url.scheme != "ssh" or not url.hostname or url.password is not None
-                or not re.fullmatch(r"ssh://[a-zA-Z0-9_@.:-]+/[^?#\\]+", value)
-                or not url.path.startswith("/") or any(ord(c) < 32 for c in value)):
+SSH_KINDS = ("ssh", "ssh-container", "ssh-vm", "ssh-wsl")
+
+
+def validate_remote_roots(roots):
+    """The desktop owns the SSH authority. Each root opens in its own Zed window."""
+    if not isinstance(roots, list) or not 1 <= len(roots) <= 8:
+        raise ValueError("Use one to eight SSH workspace URLs")
+    authority = None
+    for root in roots:
+        if (not isinstance(root, str) or len(root) > 2048 or
+                not re.fullmatch(r"ssh://(?:[a-zA-Z0-9_][a-zA-Z0-9_.-]*@)?"
+                                 r"(?:[a-zA-Z0-9_][a-zA-Z0-9_.-]*|\[[0-9a-fA-F:.]+\])"
+                                 r"(?::[0-9]{1,5})?/[^?#\\\x00-\x1f\x7f]+", root)):
             raise ValueError("Use ssh://user@host/path with desktop SSH authentication")
+        url = urlsplit(root)
+        if url.port == 0 or ".." in url.path.split("/") or re.search(r"%2[eE]", url.path):
+            raise ValueError("Choose a valid port and an explicit workspace path")
+        if authority and authority != url.netloc:
+            raise ValueError("All roots must use the same SSH user, host and port")
+        authority = url.netloc
+    if len(set(roots)) != len(roots):
+        raise ValueError("Select distinct workspace paths")
+    return roots
+
+
+def destination(kind, value):
+    if kind in SSH_KINDS:
+        validate_remote_roots([value])
         return value
     path = Path(value).expanduser().resolve(strict=True)
     if not path.is_dir():
@@ -70,13 +91,30 @@ def register(db, name, kind, value):
     return handle
 
 
+def register_many(db, name, kind, roots):
+    if len(roots) == 1:
+        return [register(db, name, kind, roots[0])]
+    if kind not in SSH_KINDS:
+        raise ValueError("Multiple folders require an SSH host")
+    validate_remote_roots(roots)
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        handles = [register(db, f"{name} {index}", kind, root)
+                   for index, root in enumerate(roots, start=1)]
+        db.commit()
+        return handles
+    finally:
+        if db.in_transaction:
+            db.rollback()
+
+
 def launch(data, kind, value):
     command = [str(manager.ZED)]
     if data["zed_user_data_dir"]:
         command.extend(["--user-data-dir", data["zed_user_data_dir"]])
     if kind == "container":
         command.append("--dev-container")
-    command.append(value)
+    command.append(destination(kind, value))
     env = {key: val for key, val in os.environ.items()
            if not key.startswith(("ZEDLINK_", "GIT_"))}
     env["ZED_RELEASE_CHANNEL"] = "dev"
@@ -109,7 +147,10 @@ def dispatch(db, data, request, spawn=launch):
         kind, value, last = row
         if now - last < 15 or db.execute("SELECT count(*) FROM projects WHERE opened>?", (now-30,)).fetchone()[0] >= 4:
             return {"error": "RATE_LIMITED"}
-        if destination(kind, value) != value:
+        try:
+            if destination(kind, value) != value:
+                return {"error": "WORKSPACE_UNAVAILABLE"}
+        except (ValueError, OSError):
             return {"error": "WORKSPACE_UNAVAILABLE"}
         # A crash between reservation and spawn must never cause automatic relaunch.
         db.execute("INSERT INTO receipts VALUES (?,?,'unknown')", (key, handle))
@@ -121,7 +162,7 @@ def dispatch(db, data, request, spawn=launch):
     try:
         spawn(data, kind, value)
         outcome = "requested"
-    except OSError:
+    except (ValueError, OSError):
         outcome = "failed"
     db.execute("UPDATE receipts SET outcome=? WHERE id=?", (outcome, key))
     return {"outcome": outcome, "duplicate": False}
@@ -250,8 +291,8 @@ def main():
         commands.add_parser(name)
     add = commands.add_parser("allow")
     add.add_argument("name")
-    add.add_argument("kind", choices=("local","ssh","container"))
-    add.add_argument("destination")
+    add.add_argument("kind", choices=("local", "container", *SSH_KINDS))
+    add.add_argument("destination", nargs="+")
     commands.add_parser("remove").add_argument("id")
     args = parser.parse_args()
     os.umask(0o077)
@@ -265,7 +306,10 @@ def main():
     elif args.action == "open":
         launch(data, "local", data["project_root"])
     elif args.action == "allow":
-        print(register(db, args.name, args.kind, args.destination))
+        if len(args.destination) > 1 and args.kind not in SSH_KINDS:
+            parser.error("Multiple folders require an SSH workspace")
+        for handle in register_many(db, args.name, args.kind, args.destination):
+            print(handle)
     elif args.action == "list":
         print(json.dumps(catalog(db), indent=2))
     elif args.action == "remove":

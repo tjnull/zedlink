@@ -145,7 +145,7 @@ struct ConnectionsView: View {
                         HStack {
                             Label(item.name, systemImage: "folder")
                             Spacer()
-                            Text(item.kind == "ssh" ? "SSH" : item.kind == "container" ? "Dev Container" : "Local")
+                            Text(item.environment)
                                 .font(.caption).foregroundStyle(.secondary)
                         }
                     }

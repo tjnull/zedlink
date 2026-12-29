@@ -1,4 +1,4 @@
-//! One in-memory ActivityKit subscription per paired APNs device. Never send
+//! Up to four in-memory ActivityKit subscriptions per paired APNs device. Never send
 //! identifiers, titles, prompts, tool arguments or model output to the widget.
 use super::*;
 
@@ -8,6 +8,35 @@ struct Follow {
     scope: ThreadScope,
     turn: u64,
     token: String,
+    #[serde(default)]
+    subscription: Option<String>,
+}
+
+pub(super) type Subscriptions = HashMap<(Uuid, Option<Uuid>), tokio::task::JoinHandle<()>>;
+
+fn remove(tasks: &mut Subscriptions, device: Uuid, subscription: Option<Uuid>) {
+    tasks.retain(|(owner, id), task| {
+        if *owner == device && (subscription.is_none() || *id == subscription) {
+            task.abort();
+            return false;
+        }
+        !task.is_finished()
+    });
+}
+
+pub(super) async fn cancel(state: &Gateway, device: Uuid, subscription: Option<Uuid>) {
+    remove(&mut *state.0.activities.lock().await, device, subscription);
+}
+
+fn available(tasks: &mut Subscriptions, key: (Uuid, Option<Uuid>)) -> bool {
+    tasks.retain(|_, task| !task.is_finished());
+    tasks.contains_key(&key) || tasks.keys().filter(|(owner, _)| *owner == key.0).count() < 4
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Stop {
+    subscription: String,
 }
 
 fn phase(list: &Value, scope: &ThreadScope, turn: u64) -> &'static str {
@@ -64,16 +93,32 @@ fn payload(phase: &str, now: u64) -> Value {
     json!({"aps":aps})
 }
 
-pub(super) async fn stop(State(state): State<Gateway>, headers: HeaderMap) -> impl IntoResponse {
+pub(super) async fn stop(
+    State(state): State<Gateway>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> impl IntoResponse {
     let Some(device) = state.authorize(&headers).await else {
         return (
             StatusCode::UNAUTHORIZED,
             Json(json!({"error":"UNAUTHENTICATED"})),
         );
     };
-    if let Some(old) = state.0.activities.lock().await.remove(&device) {
-        old.abort();
-    }
+    let subscription = if body.is_empty() {
+        None // Legacy clients stop the whole device.
+    } else {
+        let Some(id) = serde_json::from_slice::<Stop>(&body)
+            .ok()
+            .and_then(|request| Uuid::parse_str(&request.subscription).ok())
+        else {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error":"INVALID_REQUEST"})),
+            );
+        };
+        Some(id)
+    };
+    cancel(&state, device, subscription).await;
     (StatusCode::OK, Json(json!({"enabled":false})))
 }
 
@@ -122,10 +167,21 @@ pub(super) async fn follow(
     if ended(phase(&list, &request.scope, request.turn)) {
         return fail(StatusCode::CONFLICT, "TURN_UNAVAILABLE");
     }
+    let Ok(id) = request
+        .subscription
+        .as_deref()
+        .map(Uuid::parse_str)
+        .transpose()
+    else {
+        return fail(StatusCode::BAD_REQUEST, "INVALID_REQUEST");
+    };
     let mut tasks = state.0.activities.lock().await;
-    tasks.retain(|_, task| !task.is_finished());
+    let key = (device, id);
+    if !available(&mut tasks, key) {
+        return fail(StatusCode::CONFLICT, "ACTIVITY_LIMIT");
+    }
     if let Some(old) = tasks.insert(
-        device,
+        key,
         tokio::spawn(monitor(state.clone(), registration, request)),
     ) {
         old.abort();
@@ -194,6 +250,30 @@ async fn monitor(state: Gateway, registration: ApnsDevice, request: Follow) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn activities_are_independent_and_bounded_per_device() {
+        let mut tasks = Subscriptions::new();
+        let first = Uuid::new_v4();
+        let other = Uuid::new_v4();
+        for _ in 0..4 {
+            let key = (first, Some(Uuid::new_v4()));
+            assert!(available(&mut tasks, key));
+            tasks.insert(key, tokio::spawn(std::future::pending()));
+        }
+        let existing = *tasks.keys().next().unwrap();
+        assert!(available(&mut tasks, existing));
+        assert!(!available(&mut tasks, (first, None)));
+        assert!(available(&mut tasks, (other, existing.1)));
+        tasks.insert((other, existing.1), tokio::spawn(std::future::pending()));
+        remove(&mut tasks, first, existing.1);
+        assert_eq!(tasks.len(), 4);
+        assert!(available(&mut tasks, (first, None)));
+        remove(&mut tasks, first, None);
+        assert_eq!(tasks.len(), 1);
+        assert!(tasks.contains_key(&(other, existing.1)));
+        remove(&mut tasks, other, None);
+    }
+
     #[test]
     fn activity_bound_to_exposed_turn() {
         let scope = ThreadScope {

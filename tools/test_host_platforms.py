@@ -57,18 +57,18 @@ def test_remote(root):
 
 def test_host_policy(root):
     with patch.object(sys, "platform", "linux"):
-        with patch("builtins.input", side_effect=["y", "Test", "02:03:04:05:06:07"]):
+        with patch("builtins.input", side_effect=["y", "Test", "02:03:04:05:06:07", "y"]):
             manager.configure_host(root)
         policy = root / "gateway/host.json"
         assert policy.stat().st_mode & 0o777 == 0o600
         config = json.loads(policy.read_bytes())
-        assert config["metrics"] and config["wake"]["mac"] == [2, 3, 4, 5, 6, 7]
+        assert config["metrics"] and config["benchmark_metrics"] and config["wake"]["mac"] == [2, 3, 4, 5, 6, 7]
         with patch("builtins.input", side_effect=["n", "Invalid", "ff:ff:ff:ff:ff:ff"]):
             rejects(manager.configure_host, root)
         assert json.loads(policy.read_bytes()) == config
-        with patch("builtins.input", side_effect=["n", ""]):
+        with patch("builtins.input", side_effect=["n", "", "n"]):
             manager.configure_host(root)
-        assert json.loads(policy.read_bytes()) == {"metrics": False, "wake": None}
+        assert json.loads(policy.read_bytes()) == {"metrics": False, "benchmark_metrics": False, "wake": None}
     print("PASS private host policy, invalid address rejected and wake disabled")
 
 

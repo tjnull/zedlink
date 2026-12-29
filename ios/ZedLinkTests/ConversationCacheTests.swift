@@ -18,6 +18,11 @@ final class ConversationCacheTests: XCTestCase {
         let migrated = await cache.read(gatewayID: "gateway", targetID: "project", threadID: "thread")
         XCTAssertEqual(migrated?.entries, original.entries)
         XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+        let pages = try FileManager.default.contentsOfDirectory(
+            at: directory.appendingPathComponent("conversations-v2"), includingPropertiesForKeys: nil)
+        let sealed = try Data(contentsOf: XCTUnwrap(pages.first))
+        XCTAssertTrue(sealed.starts(with: Data("ZLC3".utf8)))
+        XCTAssertNil(sealed.range(of: Data("Hello".utf8)))
         await cache.save(try XCTUnwrap(CachedConversation(gatewayID: "gateway", targetID: "project", snapshot: snapshot)))
         let unchanged = await cache.read(gatewayID: "gateway", targetID: "project", threadID: "thread")
         XCTAssertEqual(unchanged?.updatedAt, original.updatedAt)

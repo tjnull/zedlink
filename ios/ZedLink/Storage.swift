@@ -69,6 +69,11 @@ actor CredentialVault {
 }
 
 enum DeliveryReceipts {
+    static func matching(_ receipts: [PendingSend], thread: String?) -> PendingSend? {
+        guard let thread else { return receipts.first }
+        return receipts.first { $0.threadID == thread }
+    }
+
     static func prefix(_ profile: ConnectionProfile) -> String {
         "zedlink.receipts.\(profile.gatewayID.lowercased())."
     }
@@ -254,7 +259,7 @@ enum DeliveryReceipts {
         defaults.removeObject(forKey: "zedlink.target.\(id)")
         let selection = "zedlink.selected.\(profile.gatewayID.lowercased())."
         for key in defaults.dictionaryRepresentation().keys {
-            if key.hasPrefix("zedlink.draft.\(id).") || key.hasPrefix("zedlink.pending.\(id).") ||
+            if key.hasPrefix("zedlink.benchmarks.\(id).") || key.hasPrefix("zedlink.draft.\(id).") || key.hasPrefix("zedlink.pending.\(id).") ||
                 (lastRoute && (key.hasPrefix(selection) || key.hasPrefix(DeliveryReceipts.prefix(profile)))) {
                 defaults.removeObject(forKey: key)
             }

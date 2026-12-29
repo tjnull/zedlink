@@ -4,6 +4,7 @@ import CoreText
 import UIKit
 import VisionKit
 import PhotosUI
+import UniformTypeIdentifiers
 
 enum ConversationLayout {
     static func sidebarWidth(available: CGFloat, compactHeight: Bool, accessibilityText: Bool) -> CGFloat? {
@@ -37,6 +38,8 @@ struct SessionsView: View {
     }
     @State private var collapsed: Set<String> = []
     @State private var showWorkspaces = false
+    @State private var showHome = false
+    @State private var dashboardAction: SessionDashboard.Action?
     @State private var openingInboxItem = false
     @Binding var navigationPath: [String]
     @Binding var selectedTab: Int
@@ -145,6 +148,9 @@ struct SessionsView: View {
                 .toolbar(.visible, for: .navigationBar).navigationTitle("Sessions").navigationBarTitleDisplayMode(.large)
                 .toolbar {
                     ToolbarItemGroup(placement: .topBarTrailing) {
+                        Button { showHome = true } label: {
+                            Image(systemName: "house")
+                        }.accessibilityLabel("Dashboard").accessibilityIdentifier("session-dashboard")
                         Button { searching = true; searchFocused = true } label: {
                             Image(systemName: "magnifyingglass")
                         }.accessibilityLabel("Search sessions").accessibilityIdentifier("session-search")
@@ -169,6 +175,21 @@ struct SessionsView: View {
                     }
                 }
                 .sheet(isPresented: $showWorkspaces) { WorkspaceOverview() }
+                .sheet(isPresented: $showHome, onDismiss: {
+                    guard let action = dashboardAction else { return }
+                    dashboardAction = nil
+                    switch action {
+                    case .newSession: showingNewSession = true
+                    case .activity: selectedTab = 3
+                    case .connections: selectedTab = 1
+                    case .projects: showWorkspaces = true
+                    }
+                }) {
+                    SessionDashboard(canCreate: canCreateSession) { action in
+                        dashboardAction = action
+                        showHome = false
+                    }
+                }
                 .navigationDestination(for: String.self) { thread in
                     conversationDestination(thread)
                 }
@@ -311,6 +332,14 @@ struct SessionsView: View {
         return List {
             VStack(alignment: .leading, spacing: 0) {
                 if session.profile != nil { connectionHeader }
+                ForEach(session.otherReceipts, id: \.id) { receipt in
+                    if let original = session.threads.first(where: { $0.id == receipt.threadID }) {
+                        Button { navigationPath = [original.id] } label: {
+                            Label("Review delivery in " + original.title, systemImage: "exclamationmark.circle")
+                                .lineLimit(2).frame(minHeight: 44)
+                        }.padding(.horizontal, 16)
+                    }
+                }
                 if let pending = session.pending {
                     if let original = session.threads.first(where: { $0.id == pending.threadID }) {
                         Button {
@@ -796,6 +825,20 @@ struct SessionsView: View {
     }
 }
 
+private struct ProjectSelectionButton<Label: View>: View {
+    @Environment(\.dismissSearch) private var dismissSearch
+    let action: () -> Void
+    @ViewBuilder let label: () -> Label
+
+    var body: some View {
+        Button {
+            // Read dismissSearch inside the searchable list's environment.
+            dismissSearch()
+            action()
+        } label: { label() }
+    }
+}
+
 private struct SessionProjectPicker: View {
     @EnvironmentObject private var library: SessionLibrary
     private var gateway: String { session.profile?.gatewayID ?? "" }
@@ -820,7 +863,7 @@ private struct SessionProjectPicker: View {
                 let favorite = library.favoriteProjects[gateway]?.contains(project.id) == true
                 let recent = library.recentProjects[gateway]?.contains(project.id) == true
                 HStack {
-                    Button { choose(project.id) } label: {
+                    ProjectSelectionButton { choose(project.id) } label: {
                         HStack(spacing: 12) {
                             ZLGlyph(symbol: !available ? "wifi.slash" : recent ? "clock" : "folder",
                                     tint: available ? ZLTheme.focus : ZLTheme.muted)
@@ -1076,6 +1119,7 @@ private struct SessionRow: View {
     @State private var lastKnownTitle = ""
     @State private var showingModelControls = false
     @State private var selectedElicitationID: String?
+    @State private var inputResult: String?
     @State private var showingConversationSearch = false
     @State private var showingSessionActions = false
     @State private var pendingAction: SessionAction?
@@ -1096,6 +1140,8 @@ private struct SessionRow: View {
     @State private var followScrollTask: Task<Void, Never>?
     @State private var proposedTitle = ""
     @State private var rewindPoint: NativeRewindPoint?
+    @State private var choosingImageFile = false
+    @State private var showingSharedItems = false
     @State private var composerPhoto: PhotosPickerItem?
     @State private var cachedVisibleCount = 24
     @State private var showingPhotoPicker = false
@@ -1162,7 +1208,7 @@ private struct SessionRow: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .background(ZLTheme.surface).accessibilityIdentifier("native-agent-error")
                 }
-                if session.state == .live && (session.editReview != nil || !session.queuedMessages.isEmpty) { nativeControls }
+                if session.state == .live && (inputResult != nil || session.editReview != nil || !session.queuedMessages.isEmpty) { nativeControls }
             } else if let cached = session.cachedConversation(threadID) {
                 let detail = session.state != .live ? "Reconnect for current state and earlier messages."
                     : session.threads.contains(where: { $0.id == threadID }) ? "Loading current state from desktop Zed."
@@ -1310,6 +1356,17 @@ private struct SessionRow: View {
             focusComposerAfterInputSheet = false
         }
         .photosPicker(isPresented: $showingPhotoPicker, selection: $composerPhoto, matching: .images)
+        .fileImporter(isPresented: $choosingImageFile, allowedContentTypes: [.image]) { result in
+            switch result {
+            case .success(let url):
+                let scope = photoScope
+                guard scope == session.operationScope else { return }
+                reviewImported(scope: scope) { try DraftPhoto.readFile(url) }
+            case .failure:
+                if photoScope == session.operationScope { session.attachmentError = "Couldn’t open the selected file." }
+            }
+        }
+        .sheet(isPresented: $showingSharedItems) { SharedItemsView(canImport: true) }
         .sheet(item: $imageToReview) { photo in
             ImageAnnotationView(image: photo.image, cancel: { imageToReview = nil }) { data in
                 let error = session.attachImage(data, replacing: photo.replacing, scope: photo.scope)
@@ -1322,6 +1379,13 @@ private struct SessionRow: View {
     private var screen: some View {
         composerSheets
         .sheet(isPresented: $showingModelControls) { SessionModelControls() }
+        .onChange(of: session.operationScope) { _, _ in selectedElicitationID = nil; inputResult = nil }
+        .onChange(of: session.inputResolutions) { _, resolutions in
+            guard let id = selectedElicitationID, let message = resolutions[id] else { return }
+            selectedElicitationID = nil
+            inputResult = message
+            UIAccessibility.post(notification: .announcement, argument: message)
+        }
         .sheet(isPresented: Binding(get: { selectedElicitationID != nil }, set: { if !$0 { selectedElicitationID = nil } })) {
             NavigationStack {
                 ScrollView {
@@ -1330,7 +1394,8 @@ private struct SessionRow: View {
                             .id((session.operationScope + [elicitation.id]).joined(separator: "\n"))
                             .padding(16)
                     } else {
-                        ContentUnavailableView("Request completed", systemImage: "checkmark.circle")
+                        let status = selectedElicitationID.flatMap { session.inputResolutions[$0] }
+                        ContentUnavailableView(status ?? "Request no longer available", systemImage: "info.circle")
                     }
                 }
                 .background(ZLTheme.background)
@@ -1373,26 +1438,48 @@ private struct SessionRow: View {
 
     private var canPickPhoto: Bool {
         session.state == .live && session.selectedThreadID == threadID && !session.readOnly &&
-            !loadingPhoto && !showingPhotoPicker && composerPhoto == nil
+            !loadingPhoto && !showingPhotoPicker && !choosingImageFile && composerPhoto == nil && imageToReview == nil
     }
 
-    private func choosePhoto(paste: Bool = false) {
-        guard canPickPhoto else { return }
+    private func reviewImported(scope: [String], read: @escaping @Sendable () throws -> Data) {
+        loadingPhoto = true
+        Task { @MainActor in
+            defer { loadingPhoto = false }
+            let image = await Task.detached(priority: .userInitiated) {
+                (try? read()).flatMap { DraftPhoto.decode($0) }
+            }.value
+            guard scope == session.operationScope, session.selectedThreadID == threadID,
+                  session.state == .live, !session.readOnly else { return }
+            guard let image else {
+                session.attachmentError = "Choose a downloaded image up to 32 MB."
+                return
+            }
+            imageToReview = DraftPhoto(image: image, scope: scope)
+        }
+    }
+
+    private func preparePhoto() -> Bool {
+        guard canPickPhoto else { return false }
         composerFocused = false
         guard session.capabilities.contains("thread.attachments") else {
             session.attachmentError = "Enable allow_attachments in ZedLink settings on your desktop."
-            return
+            return false
         }
         guard session.supportsImages != false else {
             session.attachmentError = "This model can’t read images. Choose a different model in Agent settings."
-            return
+            return false
         }
         guard session.attachments.count + session.contextPaths.count < 8 else {
             session.attachmentError = "Remove an attachment first. The limit is eight."
-            return
+            return false
         }
         session.attachmentError = nil
         photoScope = session.operationScope
+        return true
+    }
+
+    private func choosePhoto(paste: Bool = false) {
+        guard preparePhoto() else { return }
         #if DEBUG
         if session.demoPreview, !paste, ProcessInfo.processInfo.arguments.contains("--zedlink-sample-photo") {
             let bounds = CGRect(x: 0, y: 0, width: 320, height: 180)
@@ -1609,15 +1696,21 @@ private struct SessionRow: View {
             if session.state == .live && (session.capabilities.contains("thread.image") || session.capabilities.contains("project.image")) {
                 Button("Conversation images", systemImage: "photo.on.rectangle") { showingImages = true }
             }
-            if lockScreen.following {
-                Button("Stop Lock Screen activity", systemImage: "stop.circle") { Task { await lockScreen.stop() } }
-                Text(lockScreen.status)
+            if let followed = lockScreen.matching(session) {
+                Button("Stop following agent \(followed.slot)", systemImage: "stop.circle") {
+                    Task { await lockScreen.stop(id: followed.id) }
+                }
+                Text(followed.status)
             } else if session.state == .live && !session.demoPreview && session.snapshot?.currentTurnID != nil &&
                         Bundle.main.object(forInfoDictionaryKey: "NSSupportsLiveActivities") as? Bool == true {
                 Button("Follow on Lock Screen", systemImage: "lock.rectangle.stack") {
                     Task { await session.followOnLockScreen() }
                 }.disabled(lockScreen.starting)
-                if !lockScreen.status.isEmpty { Text(lockScreen.status) }
+            }
+            if !lockScreen.follows.isEmpty {
+                Button("Stop all Lock Screen activities (\(lockScreen.follows.count))", systemImage: "stop.circle") {
+                    Task { await lockScreen.stop() }
+                }
             }
             Button("Session actions", systemImage: "command") {
                 composerFocused = false
@@ -1973,7 +2066,7 @@ private struct SessionRow: View {
 
     private func elicitationRow(_ elicitation: NativeElicitation) -> some View {
         VStack(spacing: 0) {
-            Button { composerFocused = false; selectedElicitationID = elicitation.id } label: {
+            Button { composerFocused = false; inputResult = nil; selectedElicitationID = elicitation.id } label: {
                 HStack(spacing: 10) {
                     Image(systemName: "hand.raised").foregroundStyle(ZLTheme.warning)
                     VStack(alignment: .leading, spacing: 3) {
@@ -1993,6 +2086,15 @@ private struct SessionRow: View {
 
     private var nativeControls: some View {
         VStack(spacing: 8) {
+            if let result = inputResult {
+                HStack {
+                    Label(result, systemImage: "info.circle").font(.footnote.weight(.medium))
+                    Spacer()
+                    Button { inputResult = nil } label: {
+                        Image(systemName: "xmark").frame(width: 44, height: 44)
+                    }.accessibilityLabel("Dismiss input status")
+                }.padding(.leading, 12)
+            }
             if let review = session.editReview {
                 if session.capabilities.contains("changes.snapshot") {
                     Button {
@@ -2035,6 +2137,9 @@ private struct SessionRow: View {
     }
 
     @ViewBuilder private var attachmentTray: some View {
+        if let warning = session.draftSaveIssue {
+            Label(warning, systemImage: "lock.trianglebadge.exclamationmark").font(.caption).foregroundStyle(ZLTheme.warning)
+        }
         if loadingPhoto {
             ProgressView("Preparing photo…").font(.footnote).padding(.horizontal, 10)
         }
@@ -2120,7 +2225,14 @@ private struct SessionRow: View {
                 HStack(spacing: 2) {
                     Menu {
                         Section("Add to message") {
+                            Button("Shared items", systemImage: "tray.and.arrow.down") {
+                                composerFocused = false
+                                showingSharedItems = true
+                            }.accessibilityIdentifier("shared-items").disabled(session.demoPreview)
                             Button("Photo library", systemImage: "photo") { choosePhoto() }.disabled(!canPickPhoto)
+                            Button("Image from Files", systemImage: "folder") {
+                                if preparePhoto() { choosingImageFile = true }
+                            }.disabled(!canPickPhoto)
                             Button("Paste image from phone", systemImage: "doc.on.clipboard") {
                                 choosePhoto(paste: true)
                             }.disabled(!canPickPhoto)
@@ -2199,6 +2311,15 @@ private struct SessionRow: View {
             choosePhoto(paste: true)
         }
         .id(session.operationScope)
+        .dropDestination(for: DroppedPhoto.self) { photos, _ in
+            guard photos.count == 1, let data = photos.first?.data else {
+                session.attachmentError = "Drop one image at a time to review it."
+                return false
+            }
+            guard preparePhoto() else { return false }
+            reviewImported(scope: photoScope) { data }
+            return true
+        }
         .overlay(alignment: .topLeading) {
             if session.draft.isEmpty {
                 Text(isFollowUp ? "Queue a follow-up…" : session.attachments.isEmpty ? "Message your agent…" : "Ask about the photo…")
@@ -2381,7 +2502,10 @@ private struct NativeQueueView: View {
 
     private func submit(_ change: SessionManager.QueueAction) {
         feedback = nil
-        Task { feedback = await session.updateQueue(change, scope: scope) }
+        Task {
+            feedback = await session.updateQueue(change, scope: scope)
+            if case .edit = change, feedback == nil, scope == session.operationScope { dismiss() }
+        }
     }
 
     var body: some View {
@@ -2402,6 +2526,10 @@ private struct NativeQueueView: View {
                                 if entry.steer { Label("Steer", systemImage: "arrow.turn.up.right").font(.caption) }
                                 if entry.originalRequestID != nil {
                                     Text("From this device").font(.caption).foregroundStyle(.secondary)
+                                    if session.editableMessage(entry) != nil {
+                                        Button("Move to draft", systemImage: "square.and.pencil") { action = .edit(entry) }
+                                            .buttonStyle(.borderless).frame(minHeight: 44)
+                                    }
                                     HStack(spacing: 20) {
                                         if !session.readOnly, session.capabilities.contains("thread.queue.prioritize"),
                                            entry.canRunNext(in: session.queuedMessages) {
@@ -2432,13 +2560,14 @@ private struct NativeQueueView: View {
                 }
             }
             .disabled(session.changingQueue)
+            .interactiveDismissDisabled(session.changingQueue)
             .navigationTitle("Message queue").navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     if session.changingQueue { ProgressView() }
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Done") { dismiss() }
+                    Button("Done") { dismiss() }.disabled(session.changingQueue)
                 }
             }
             .confirmationDialog("Change the desktop queue?", isPresented: Binding(
@@ -2447,6 +2576,8 @@ private struct NativeQueueView: View {
                 switch change {
                 case .prioritize:
                     EmptyView()
+                case .edit:
+                    Button("Remove and edit") { submit(change) }
                 case .remove:
                     Button("Remove message", role: .destructive) { submit(change) }
                 case .clear:
@@ -2455,6 +2586,7 @@ private struct NativeQueueView: View {
             } message: { change in
                 switch change {
                 case .prioritize: EmptyView()
+                case .edit: Text("Remove this message from desktop Zed and restore its full text to your draft? Sending again will give it a new queue position.")
                 case .remove(let entry): Text("Remove “\(String(entry.preview.prefix(100)))” from the queue?")
                 case .clear(let entries): Text("This removes all \(entries.count) waiting messages, including those from the desktop and other devices. The running turn continues.")
                 }
@@ -3421,6 +3553,7 @@ struct NativeTerminalScreen: View {
     @Environment(\.scenePhase) private var scenePhase
     @State private var sending = false
     @State private var followOutput = true
+    @State private var searchOutput = false
     @AppStorage("zedlink.terminalWrap") private var wrapOutput = true
     @AppStorage("zedlink.terminalSize") private var size = 15
     @State private var showingClipboard = false
@@ -3449,6 +3582,9 @@ struct NativeTerminalScreen: View {
     private var content: some View {
             VStack(spacing: 0) {
                 if !embedded { SessionIssueBanner() }
+                if session.terminals.count > 1 && !keyboardFocused {
+                    TerminalTabs()
+                }
                 HStack {
                     Menu {
                         ForEach(Array(session.terminals.enumerated()), id: \.element.id) { index, terminal in
@@ -3481,6 +3617,10 @@ struct NativeTerminalScreen: View {
                             }
                         }
                         Toggle("Wrap output", isOn: $wrapOutput)
+                        Button("Find in output", systemImage: "magnifyingglass") {
+                            keyboardFocused = false
+                            searchOutput = true
+                        }.disabled(session.terminalSnapshot == nil)
                         if session.capabilities.contains("task.catalog") {
                             Menu("Run configured task") {
                                 ForEach(session.configuredTasks) { task in
@@ -3496,6 +3636,11 @@ struct NativeTerminalScreen: View {
                     if session.demoPreview { Text("Demo").font(.caption) }
                     else if session.state != .live { Text("Offline").font(.caption).foregroundStyle(ZLTheme.warning) }
                     else if session.readOnly || !session.capabilities.contains("terminal.input") { Text("Read only").font(.caption) }
+                    else {
+                        Image(systemName: session.terminalStreaming ? "waveform" : "clock.arrow.circlepath")
+                            .foregroundStyle(session.terminalStreaming ? ZLTheme.healthy : ZLTheme.muted)
+                            .accessibilityLabel(session.terminalStreaming ? "Streaming output" : "Periodic refresh")
+                    }
                     if !followOutput { Button("Latest") { followOutput = true }.font(.caption) }
                     if session.terminalSnapshot?.terminal.taskState == "running" && session.capabilities.contains("task.stop") {
                         Button("Stop", role: .destructive) { Task { await session.stopTerminalTask() } }.font(.caption)
@@ -3558,6 +3703,10 @@ struct NativeTerminalScreen: View {
                     }
                 } else { Text("Enable Send Terminal Input in desktop ZedLink settings.").font(.caption).padding(10) }
             }
+            .sheet(isPresented: $searchOutput) {
+                TerminalSearch(output: session.terminalSnapshot?.content ?? "")
+                    .id(session.terminalInputScope)
+            }
             .onChange(of: keyboardFocused) { _, focused in
                 if focused { followOutput = true }
             }
@@ -3588,10 +3737,13 @@ struct NativeTerminalScreen: View {
                 if session.terminalSnapshot == nil, let terminal = session.terminals.first {
                     await session.loadTerminal(terminal)
                 }
-                while !Task.isCancelled {
-                    if let terminal = session.terminalSnapshot?.terminal { await session.loadTerminal(terminal, refresh: true) }
-                    do { try await Task.sleep(for: .milliseconds(1000)) } catch { return }
-                }
+            }
+            .task(id: session.terminalInputScope + session.operationScope + [
+                scenePhase == .active ? "active" : "inactive",
+                session.state == .live && !session.readOnly ? "live" : "offline"
+            ]) {
+                guard scenePhase == .active, !session.demoPreview else { return }
+                await session.followTerminal()
             }
     }
 

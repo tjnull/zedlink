@@ -171,6 +171,14 @@ def paired_gateway(directory, endpoint, *, dual_route=False):
         def set_access(mode):
             assert admin(state, "access", device["device_id"], mode)["read_only"] == (mode == "view")
 
+        def events(params):
+            from urllib.parse import urlencode
+            from websockets.sync.client import connect
+            return connect(f"wss://localhost:{port}/v1/events?" + urlencode(params), ssl=context,
+                           subprotocols=["zedlink-v1", "zedlink-token-" + device["token"]],
+                           open_timeout=5, close_timeout=2)
+
+        paired.events = events
         paired.set_access = set_access
         paired.origin, paired.state = origin, state
         paired.gateway_id = http(origin, context, "/v1/gateway")[1]["gateway_id"]

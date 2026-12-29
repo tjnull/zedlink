@@ -304,6 +304,18 @@ struct DesktopWorkspace: Identifiable, Equatable {
     let name: String
     let kind: String
 
+    var environment: String {
+        switch kind {
+        case "ssh": "SSH"
+        case "ssh-container": "Container · SSH"
+        case "ssh-vm": "Virtual machine · SSH"
+        case "ssh-wsl": "WSL · SSH"
+        case "container": "Dev Container"
+        case "local": "Local"
+        default: "Desktop"
+        }
+    }
+
     static func projects(_ response: [String: Any]) -> [DesktopWorkspace] {
         guard response["read_only"] as? Bool == false,
               let rows = response["desktop_projects"] as? [[String: Any]] else { return [] }

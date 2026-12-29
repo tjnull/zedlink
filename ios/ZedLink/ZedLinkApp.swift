@@ -4,14 +4,23 @@ import SwiftUI
     @UIApplicationDelegateAdaptor(ZedLinkAPNsDelegate.self) private var pushDelegate
     init() { ApprovalNotifications.shared.configure() }
     @StateObject private var lock = DeviceLock()
+    @ObservedObject private var progress = LockScreenProgress.shared
     @StateObject private var library = SessionLibrary()
     @StateObject private var profiles = ProfileStore()
     @StateObject private var session = SessionManager()
     @Environment(\.scenePhase) private var scenePhase
     @AppStorage("zedlink.appearance") private var appearance = "dark"
+    @AppStorage("zedlink.watchSummary") private var shareWatchSummary = false
     @State private var selectedTab = 0
+    @ObservedObject private var launch = WorkspaceLaunch.shared
     @State private var sessionsPath: [String] = []
     @State private var connectionDraft = ConnectionDraft()
+
+    private var hardwareTask: [String] {
+        guard scenePhase == .active, !lock.locked, session.state == .live,
+              selectedTab == 4 || session.benchmarkRun != nil else { return [] }
+        return session.operationScope + [session.benchmarkRun?.id.uuidString ?? "preview"]
+    }
 
     private var preferredColorScheme: ColorScheme? {
         switch appearance {
@@ -31,6 +40,41 @@ import SwiftUI
                 }
             }
             .preferredColorScheme(preferredColorScheme)
+            .task(id: hardwareTask) {
+                if !hardwareTask.isEmpty { await session.sampleHardware() }
+            }
+            .task(id: scenePhase == .active && !lock.locked && !progress.follows.isEmpty) {
+                guard scenePhase == .active, !lock.locked else { return }
+                while !Task.isCancelled && !progress.follows.isEmpty {
+                    await progress.refreshFollowed()
+                    do { try await Task.sleep(for: .seconds(8)) } catch { return }
+                }
+            }
+            .task(id: [String(shareWatchSummary), String(lock.locked), String(scenePhase == .active),
+                        session.state == .live ? "live" : "offline"] + session.operationScope) {
+                guard shareWatchSummary, !lock.locked, session.state == .live, !session.demoPreview else {
+                    if !session.demoPreview { WatchRelay.shared.publish(.unavailable) }
+                    return
+                }
+                guard scenePhase == .active else { return }
+                while !Task.isCancelled {
+                    let snapshot = await session.watchSnapshot()
+                    guard !Task.isCancelled, shareWatchSummary, !lock.locked, scenePhase == .active else { return }
+                    WatchRelay.shared.publish(snapshot)
+                    do { try await Task.sleep(for: .seconds(25)) } catch { return }
+                }
+            }
+            .onContinueUserActivity(WorkspaceDestination.activityType) { activity in
+                guard let route = activity.userInfo?["route"] as? String, let url = URL(string: route),
+                      let destination = WorkspaceDestination(route: url) else { return }
+                launch.destination = destination
+            }
+            .onOpenURL { url in
+                guard let destination = WorkspaceDestination(route: url) else { return }
+                launch.destination = destination
+            }
+            .onChange(of: launch.destination, initial: true) { _, _ in openShortcut() }
+            .onChange(of: lock.locked) { _, _ in openShortcut() }
             .onChange(of: scenePhase) { _, phase in
                 lock.phaseChanged(phase)
                 if phase == .active, !lock.locked, session.profile != nil, !session.demoPreview {
@@ -46,6 +90,13 @@ import SwiftUI
                 }
             }
         }
+    }
+
+    private func openShortcut() {
+        guard !lock.locked, let destination = launch.destination else { return }
+        launch.destination = nil
+        if destination == .sessions { sessionsPath = [] }
+        selectedTab = destination.rawValue
     }
 
     private var workspace: some View {
@@ -96,6 +147,16 @@ import SwiftUI
         }
         .onChange(of: session.notificationThreadID) { _, id in
             if let id { selectedTab = 0; sessionsPath = [id] }
+        }
+        .userActivity(WorkspaceDestination.activityType, isActive: !session.demoPreview && WorkspaceDestination(rawValue: selectedTab) != nil) { activity in
+            guard let destination = WorkspaceDestination(rawValue: selectedTab) else { return }
+            activity.title = destination.title
+            activity.persistentIdentifier = destination.route
+            activity.userInfo = ["route": destination.route]
+            activity.requiredUserInfoKeys = ["route"]
+            activity.isEligibleForSearch = true
+            activity.isEligibleForHandoff = false
+            activity.isEligibleForPublicIndexing = false
         }
         .onChange(of: selectedTab) { _, _ in dismissZedLinkKeyboard() }
         .onChange(of: session.showConnections) { _, requested in

@@ -6,6 +6,7 @@ struct SettingsView: View {
     @EnvironmentObject private var session: SessionManager
     @ObservedObject private var notifications = ApprovalNotifications.shared
     @AppStorage("zedlink.appearance") private var appearance = "dark"
+    @State private var showingSharedItems = false
     @AppStorage("zedlink.terminalWrap") private var wrapOutput = true
     @AppStorage("zedlink.terminalSize") private var terminalSize = 15
 
@@ -47,6 +48,9 @@ struct SettingsView: View {
                     }.padding(.vertical, 6)
                 }
                 Section("Alerts & privacy") {
+                    Button("Shared items", systemImage: "tray.and.arrow.down") { showingSharedItems = true }
+                        .disabled(session.demoPreview)
+                        .sheet(isPresented: $showingSharedItems) { SharedItemsView(canImport: false) }
                     NavigationLink { NotificationSettingsView() } label: {
                         Label {
                             SettingsSummary(title: "Notifications", value: notifications.summary)
@@ -55,6 +59,11 @@ struct SettingsView: View {
                     Toggle(isOn: Binding(get: { lock.enabled }, set: { lock.authenticate(setting: $0) })) {
                         Label("Lock on leaving ZedLink", systemImage: "lock")
                     }.disabled(lock.busy)
+                    Toggle(isOn: Binding(get: { lock.verifyGrants }, set: { lock.changeGrantVerification($0) })) {
+                        Label("Verify agent approvals", systemImage: "person.badge.shield.checkmark")
+                    }.disabled(lock.busy)
+                    Text("Confirm permission grants with biometrics or your device passcode. You can always decline immediately.")
+                        .font(.footnote).foregroundStyle(.secondary)
                     if !lock.message.isEmpty { Text(lock.message).font(.footnote) }
                     if lock.enabled {
                         Text("Use biometrics or the device passcode to return. Notification previews and Live Activities remain separate.")
@@ -142,6 +151,9 @@ private struct NotificationSettingsView: View {
     @State private var busy = false
     @State private var result = ""
     @State private var pushTest = ""
+    @ObservedObject private var watch = WatchRelay.shared
+    @ObservedObject private var progress = LockScreenProgress.shared
+    @AppStorage("zedlink.watchSummary") private var shareWatchSummary = false
 
     var body: some View {
         List {
@@ -210,8 +222,19 @@ private struct NotificationSettingsView: View {
             }
             if Bundle.main.object(forInfoDictionaryKey: "NSSupportsLiveActivities") as? Bool == true {
                 Section("Lock Screen progress") {
-                    Label("Follow one running turn", systemImage: "lock.rectangle")
-                    Text("While an agent is working, open the conversation menu and choose Follow on Lock Screen. Only progress and elapsed time are shown. Open ZedLink to review approvals.")
+                    Label("Follow up to four agents", systemImage: "lock.rectangle")
+                    ForEach(progress.follows) { item in
+                        HStack {
+                            VStack(alignment: .leading) {
+                                Text("Agent \(item.slot) · \(AgentActivityAttributes.ContentState(phase: item.phase).title)")
+                                Text(item.status).font(.caption).foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Button("Stop following") { Task { await progress.stop(id: item.id) } }
+                                .buttonStyle(.borderless)
+                        }
+                    }
+                    Text("While an agent is working, open the conversation menu and choose Follow on Lock Screen. Each activity shows its number, progress and elapsed time. Open ZedLink to review approvals.")
                         .font(.footnote).foregroundStyle(ZLTheme.muted)
                     if !notifications.backgroundReady {
                         Text("Set up Apple Push above to keep updating while your phone is locked.")
@@ -220,6 +243,10 @@ private struct NotificationSettingsView: View {
                 }
             }
             Section("Apple Watch") {
+                Toggle("Share agent summary", isOn: $shareWatchSummary)
+                Text("While the iPhone app is open, sync counts for the current workspace and numbered followed agents. No messages, names or credentials are shared.")
+                    .font(.footnote).foregroundStyle(ZLTheme.muted)
+                if shareWatchSummary { Text(watch.status).font(.caption) }
                 LabeledContent("Apple Watch", value: notifications.permitted && notifications.enabled ? "System controlled" : "Enable alerts first")
                 Text("Apple Watch can mirror these iPhone alerts. After starting the test below, lock the iPhone and keep the paired watch unlocked and on your wrist. Apple decides which one device receives the alert.")
                     .font(.footnote).foregroundStyle(ZLTheme.muted)
@@ -278,6 +305,21 @@ private struct NotificationSettingsView: View {
             LabeledContent("Gateway", value: notifications.needsProvider ? "Setup needed" :
                 (notifications.backgroundReady ? "Registered" : "Not registered"))
             Text(notifications.nativePushStatus).font(.subheadline).fixedSize(horizontal: false, vertical: true)
+            if let gateway = session.profile?.gatewayID.lowercased() {
+                DisclosureGroup("Delivery history") {
+                    let history = notifications.pushHistory.filter { $0.gateway == gateway }
+                    if history.isEmpty { Text("No push test observed yet.").foregroundStyle(.secondary) }
+                    ForEach(history.prefix(10)) { entry in
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(entry.title).font(.subheadline.weight(.medium))
+                            Text(entry.date, format: .dateTime.month().day().hour().minute().second())
+                                .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                        }
+                    }
+                    Text("Times show when ZedLink observed a result. Apple acceptance alone doesn’t confirm delivery. Device receipts come from iOS and may disappear when alerts are cleared.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
+            }
             if notifications.needsProvider {
                 Text("On the workstation, run this command from the ZedLink folder. Keep your Apple signing key on the workstation.")
                     .font(.footnote)
@@ -451,7 +493,7 @@ private struct SettingsHelpView: View {
                 LabeledContent("Build", value: Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "Unavailable")
             }
             Section("Documentation") {
-                Link("Setup & pairing", destination: URL(string: "https://github.com/tjnull/zedlink/blob/main/wiki/Running-and-Pairing.md")!)
+                Link("Setup & pairing", destination: URL(string: "https://github.com/tjnull/zedlink/blob/main/wiki/Pairing-and-First-Run.md")!)
                 Link("Security & access", destination: URL(string: "https://github.com/tjnull/zedlink/blob/main/wiki/Security.md")!)
                 Link("License", destination: URL(string: "https://github.com/tjnull/zedlink/blob/main/LICENSE")!)
             }

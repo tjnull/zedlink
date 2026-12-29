@@ -1,7 +1,7 @@
 import SwiftUI
 
 enum BenchmarkKind: String, CaseIterable, Identifiable {
-    case model = "Model", harness = "Harness", skill = "Skill", team = "Multi-agent"
+    case model = "Model", harness = "Harness", skill = "Skill", team = "Multi-agent", custom = "Custom"
     var id: String { rawValue }
 
     static func validSkill(_ value: String) -> Bool {
@@ -13,6 +13,7 @@ enum BenchmarkKind: String, CaseIterable, Identifiable {
     func instructions(skill: String) -> String {
         let task: String
         switch self {
+        case .custom: return "Use no tools. Return only the exact answer with no explanation."
         case .model: task = "Use no tools. Compute 17 × 6 and 13 × 8."
         case .harness: task = "Use the directory listing tool once on the project root. Do not read file contents or include filenames. Then compute 17 × 6 and 13 × 8."
         case .skill: task = "Invoke the installed \(skill) skill once to check the calculations 17 × 6 and 13 × 8. If unavailable or unsuitable, reply UNAVAILABLE."
@@ -32,9 +33,24 @@ struct BenchmarkPlan: Identifiable, Equatable {
     let configuration: NativeThreadSettings?
     let title: String
 
-    var prompt: String { "ZedLink benchmark \(id.uuidString)\n" + kind.instructions(skill: skill) }
+    var customTask = ""
+    var expected = ""
+    var caseName = ""
+    var valid: Bool {
+        switch kind {
+        case .skill: return BenchmarkKind.validSkill(skill)
+        case .custom:
+            return [caseName, customTask, expected].allSatisfy { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+                && caseName.utf8.count <= 48 && customTask.utf8.count <= 4096 && expected.utf8.count <= 512
+        default: return true
+        }
+    }
+
+    var prompt: String {
+        "ZedLink benchmark \(id.uuidString)\n" + kind.instructions(skill: skill) + (kind == .custom ? "\n" + customTask : "")
+    }
     var setup: String {
-        [model, harness, configuration?.effortName, configuration?.profileID, kind == .skill ? skill : nil]
+        [model, harness, configuration?.effortName, configuration?.profileID, kind == .skill ? skill : nil, kind == .custom ? caseName : nil]
             .compactMap { $0 }.joined(separator: " · ")
     }
 }
@@ -48,10 +64,12 @@ struct BenchmarkRun: Identifiable {
     var accepted = false
     var firstReply: TimeInterval?
     var duration: TimeInterval?
+    var completedAt: Date?
     var tools = 0
     var children = 0
     var outcome = "Waiting for desktop confirmation"
     var passed = false
+    var hardware = BenchmarkHardware()
 
     mutating func observe(_ snapshot: ThreadSnapshot, now: TimeInterval) {
         guard accepted, duration == nil else { return }
@@ -77,11 +95,11 @@ struct BenchmarkRun: Identifiable {
         guard !snapshot.isBusy, snapshot.status == "Idle" else { outcome = "Running in Zed"; return }
         guard snapshot.agentError == nil else { finish("Agent reported an error", now: now); return }
         guard let answer else { finish("No answer observed", now: now); return }
-        guard answer == "102,104" else { finish("Answer did not match", now: now); return }
+        guard answer == (plan.kind == .custom ? plan.expected.trimmingCharacters(in: .whitespacesAndNewlines) : "102,104") else { finish("Answer did not match", now: now); return }
         let names = calls.compactMap { $0.toolName?.lowercased() }
         let verified: Bool
         switch plan.kind {
-        case .model: verified = tools == 0 && children == 0
+        case .model, .custom: verified = tools == 0 && children == 0
         case .harness: verified = tools == 1 && names.contains { $0.contains("list_directory") || $0.contains("list directory") }
         case .skill: verified = names.contains { $0.contains(plan.skill.lowercased()) && $0.contains("skill") }
         case .team:
@@ -101,11 +119,17 @@ struct BenchmarkRun: Identifiable {
 
     mutating func finish(_ label: String, now: TimeInterval) {
         outcome = label
+        completedAt = Date()
         duration = max(0, now - start)
     }
 }
 
 extension SessionManager {
+    var benchmarkArchive: BenchmarkArchive? {
+        guard !demoPreview, let profile, let targetID else { return nil }
+        return BenchmarkArchive(name: "zedlink.benchmarks.\(profile.id.uuidString).\(targetID)")
+    }
+
     var benchmarkBlocker: String? {
         guard state == .live, !demoPreview, !readOnly else { return "Connect with control access to a live desktop." }
         guard let snapshot, snapshot.threadID == selectedThreadID else { return "Open a shared session first." }
@@ -128,19 +152,38 @@ struct BenchmarkView: View {
     @EnvironmentObject private var session: SessionManager
     @State private var kind: BenchmarkKind = .model
     @State private var skill = ""
+    @State private var taskText = ""
+    @State private var expected = ""
+    @State private var caseName = ""
     @State private var approved: BenchmarkPlan?
     @State private var settings = false
     @State private var reviewing = false
     let openSession: () -> Void
 
+    private var reviewedPlan: BenchmarkPlan {
+        var plan = session.benchmarkPlan(kind, skill: skill)
+        if kind == .custom {
+            plan.caseName = caseName
+            plan.customTask = taskText
+            plan.expected = expected
+        }
+        return plan
+    }
+
     var body: some View {
-        let plan = session.benchmarkPlan(kind, skill: skill)
+        let plan = reviewedPlan
         List {
             Section {
                 VStack(alignment: .leading, spacing: 9) {
                     Label(plan.title, systemImage: "desktopcomputer").font(.headline)
                     Text(plan.setup).font(.subheadline).foregroundStyle(ZLTheme.focus)
                     if let host = session.desktopDescription { Text(host).font(.caption).foregroundStyle(ZLTheme.muted) }
+                    if let configuration = session.threadSettings, let used = configuration.usedTokens,
+                       let total = configuration.maxTokens, total > 0, used >= 0 {
+                        ProgressView(value: Double(min(used, total)), total: Double(total)) {
+                            Text("Context · \(used) of \(total) tokens").font(.caption.monospacedDigit())
+                        }.tint(Double(used) / Double(total) > 0.85 ? ZLTheme.warning : ZLTheme.focus)
+                    }
                     if session.threadSettings != nil {
                         Button("Agent settings", systemImage: "slider.horizontal.3") { settings = true }
                             .buttonStyle(.borderless).disabled(session.benchmarkRun != nil)
@@ -148,6 +191,7 @@ struct BenchmarkView: View {
                     Button("Open Sessions", action: openSession).buttonStyle(.borderless)
                 }.padding(.vertical, 4)
             } header: { Text("Desktop session") }
+            if !session.demoPreview, session.state == .live { BenchmarkHardwarePanel() }
             if let run = session.benchmarkRun {
                 Section("Measuring · \(run.plan.kind.rawValue)") {
                     Text(run.outcome)
@@ -166,6 +210,14 @@ struct BenchmarkView: View {
                     Picker("Benchmark", selection: $kind) {
                         ForEach(BenchmarkKind.allCases) { item in Text(item.rawValue).tag(item) }
                     }
+                    if kind == .custom {
+                        TextField("Case name", text: $caseName)
+                        TextField("Task to send", text: $taskText, axis: .vertical).lineLimit(2...6)
+                        TextField("Expected answer · checked locally", text: $expected, axis: .vertical)
+                            .textInputAutocapitalization(.never).autocorrectionDisabled()
+                        Text("Use a unique name per test. The case name appears in exports. Only the task goes to Zed.")
+                            .font(.caption).foregroundStyle(ZLTheme.muted)
+                    }
                     if kind == .skill {
                         TextField("Installed skill name", text: $skill).textInputAutocapitalization(.never).autocorrectionDisabled()
                     }
@@ -175,10 +227,14 @@ struct BenchmarkView: View {
                     if let blocker = session.benchmarkBlocker { Text(blocker).font(.footnote).foregroundStyle(ZLTheme.warning) }
                     Button("Review benchmark", systemImage: "play.fill") { approved = plan }
                         .buttonStyle(ZLPrimaryButtonStyle())
-                        .disabled(reviewing || session.benchmarkBlocker != nil || (kind == .skill && !BenchmarkKind.validSkill(skill)))
+                        .disabled(reviewing || session.benchmarkBlocker != nil || !plan.valid)
                 }
             }
             if !session.benchmarkIssue.isEmpty { Text(session.benchmarkIssue).foregroundStyle(ZLTheme.warning) }
+            if let archive = session.benchmarkArchive {
+                BenchmarkHistory(archive: archive, kind: kind, recent: session.benchmarkResults)
+                    .id(archive.name)
+            }
             Section("Compare · \(kind.rawValue)") {
                 let runs = session.benchmarkResults.filter { $0.plan.kind == kind }
                 if runs.isEmpty {
@@ -193,9 +249,10 @@ struct BenchmarkView: View {
                             ProgressView(value: run.duration ?? 0, total: longest).tint(run.passed ? ZLTheme.healthy : ZLTheme.muted)
                             Text("Total \(seconds(run.duration)) · First reply \(seconds(run.firstReply))")
                             Text("\(run.tools) tool calls · \(run.children) new agents")
+                            if run.hardware.samples > 0 { Text(run.hardware.summary) }
                         }.font(.caption.monospacedDigit()).padding(.vertical, 5)
                     }
-                    Text("Bars compare elapsed time. First reply measures the first observed answer. Evidence comes from visible Zed entries. Results stay in memory for this session.")
+                    Text("Bars compare elapsed time. First reply measures the first observed answer. Evidence comes from visible Zed entries. This list covers the current session.")
                         .font(.caption).foregroundStyle(ZLTheme.muted)
                     Button("Clear results", role: .destructive) { session.clearBenchmarks() }
                 }
@@ -213,7 +270,7 @@ struct BenchmarkView: View {
         } message: { reviewed in
             Text("\(reviewed.title)\n\(reviewed.setup)\n\n\(reviewed.prompt)")
         }
-        .onChange(of: session.operationScope) { _, _ in approved = nil; settings = false }
+        .onChange(of: session.operationScope) { _, _ in approved = nil; settings = false; taskText = ""; expected = ""; caseName = "" }
     }
 
     private func seconds(_ value: TimeInterval?) -> String {

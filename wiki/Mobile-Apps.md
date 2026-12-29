@@ -18,6 +18,40 @@ There is no documented stable App Store or Play Store release. Treat native pack
 
 The current iOS and Android source can display fenced Mermaid charts and layouts from an Agent reply through a bounded, paired-gateway PNG render request. Both keep the Mermaid source available to copy. This has passed a local gateway renderer test; the apps and an actual ACP conversation have not yet been checked on a phone with this change.
 
+## iOS 1.0.26 (27) local candidate
+
+This source update needs an iOS 17+ phone, a paired watchOS 10+ Watch for the companion, and Xcode with both platform SDKs. Enable the App Group `group.dev.zedlink.app` on the phone and Share extension provisioning profiles. Sign the app and its three embedded products. The earlier simulator result above covers a previous version.
+
+| Feature | How to try it |
+| --- | --- |
+| [Live Activities](#lock-screen-progress) | Choose **Follow on Lock Screen** in each running conversation. Each turn gets a number. Stop individual activities from the conversation or Settings. |
+| Apple Watch | Install the companion and turn on **Settings → Notifications → Apple Watch → Share agent summary**. While the iPhone app is active and unlocked, the Watch receives the current workspace’s running and review counts and generic phases for followed turns. After 90 seconds without a refresh, it shows **Last known**. Review approvals on the phone. |
+| Share Sheet | Share one photo, HTTP(S) link, or up to 3,000 UTF-8 bytes of text to ZedLink. Choose **Save to shared items**. In a conversation choose **+ → Shared items → Add to draft**. Review before sending. Manage unused items in Settings. The local inbox holds up to 12 items and removes expired entries when next checked after 24 hours. |
+| Hardware benchmarks | On the desktop run `python3 tools/zedlink_manager.py configure-host` and opt into benchmark counters. Open **Benchmarks** on a paired device with full project access. CPU, RAM, swap and available Linux GPU counters describe the gateway machine. A remote inference server can have different utilization. Results include sampled peaks and average CPU in CSV and JSON when available. |
+| Remote workspaces | Use the [desktop allowlist](Desktop-Host.md#ssh-workspaces) to register SSH workspaces in containers, VMs or WSL. |
+
+## iOS 1.0.25 (26) local candidate
+
+The changes below are in source. This build still needs Xcode and a physical device check.
+
+| Where | What to try |
+| --- | --- |
+| Sessions → Dashboard | Review machines you opted in to monitor. Search projects and agents, check response times and open an exposed session. |
+| Message queue | Choose **Run next** to prioritize your follow-up. **Move to draft** asks Zed to remove a waiting message and restores the full text after confirmation. Edit it and send again when ready. |
+| Composer | Choose **Image from Files**, drop one image, or paste a screenshot. Review the image before adding it to a message. |
+| Terminal | Start in Draft mode. Open the input modes menu for Direct keys or Hidden input. Search the loaded output or switch between open terminal tabs. |
+| Activity → Alert preferences | Pause alerts for 15 minutes, one hour or eight hours, then tap Save. Paused requests remain in Activity. |
+| Settings → Notifications | Run a delayed push test and lock the phone. Check delivery history after returning. Apple acceptance and a device receipt are separate observations. |
+| Settings → Verify agent approvals | Require local authentication before granting a permission. Rejections stay available. |
+| Benchmarks | Verify the selected model in desktop Zed. Compare elapsed times and pass counts, add an exact-answer test, or share JSON and CSV text. Enable saved history for future runs on this workspace. |
+| Home Screen and Shortcuts | Add the medium ZedLink widget or use the Sessions and Activity shortcuts. Navigation never sends a prompt or authorizes a tool. |
+
+Queue editing requires an empty composer and a recent text-only message sent from this device on the current connection. Changing the queue never stops the active turn. A moved message loses its queue position. Uncertain delivery is tracked separately for each conversation.
+
+Direct keys send input immediately. Use Draft for paste and review. Hidden input masks text on the phone only. Use it only when the remote program has disabled echo. Saved terminal commands stay in memory and clear on reconnect.
+
+The updated gateway enables streamed terminal snapshots and alert snoozing. Older gateways use periodic terminal reads and hide snooze. The gateway still needs Apple Push configuration for background delivery.
+
 ## Build iOS
 
 You need macOS, Xcode, XcodeGen, a signing team, and a simulator or physical device. From the repository root:
@@ -304,7 +338,7 @@ Without an Apple signing key, you can use [Home Screen web push](https://develop
 
 Generate the iOS project from `ios/project.yml` and sign both the app and its embedded **ZedLinkActivity** widget. If you change the app bundle ID, update the extension ID to use that prefix followed by `.activity`. The xtool demo excludes the widget.
 
-With Live Activities allowed in iPhone Settings, open a running conversation with a confirmed turn ID, tap the conversation menu and choose **Follow on Lock Screen**. **Stop Lock Screen activity** ends tracking and leaves the desktop turn running. The Lock Screen shows generic phases and time since you started following. It never offers approval actions. One turn per device can be followed.
+With Live Activities allowed in iPhone Settings, open a running conversation with a confirmed turn ID, tap the conversation menu and choose **Follow on Lock Screen**. **Stop following agent** ends tracking and leaves the desktop turn running. The Lock Screen shows generic phases and time since you started following. It never offers approval actions. Follow up to four turns per phone. Background tracking of multiple turns requires the updated gateway. The number visible at once depends on iOS.
 
 With Apple Push registered, the gateway uses the separate [ActivityKit push token](https://developer.apple.com/documentation/ActivityKit/starting-and-updating-live-activities-with-activitykit-push-notifications) to update or end the activity while ZedLink is suspended. Otherwise updates require the foreground app. The display marks old status stale after three minutes. A gateway restart clears the subscription. Stop and start following again to register it. Physical delivery still needs validation on a signed iPhone.
 

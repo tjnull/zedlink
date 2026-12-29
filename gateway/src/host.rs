@@ -14,6 +14,8 @@ use uuid::Uuid;
 #[serde(deny_unknown_fields)]
 pub(super) struct Policy {
     metrics: bool,
+    #[serde(default)]
+    benchmark_metrics: bool,
     wake: Option<Destination>,
 }
 
@@ -32,6 +34,97 @@ pub(super) fn policy(directory: &Path) -> Option<Policy> {
         return None;
     }
     serde_json::from_slice(&fs::read(path).ok()?).ok()
+}
+
+// Counters describe the gateway host. Never enumerate process names or read
+// command lines, user information, network addresses or GPU identifiers.
+pub(super) fn metrics(directory: &Path) -> Option<Value> {
+    use std::sync::{LazyLock, Mutex};
+    use sysinfo::System;
+    struct Sampler {
+        host: System,
+        last: Option<(Instant, Value)>,
+    }
+    static SAMPLER: LazyLock<Mutex<Sampler>> = LazyLock::new(|| {
+        Mutex::new(Sampler {
+            host: System::new(),
+            last: None,
+        })
+    });
+    if !policy(directory)?.benchmark_metrics {
+        return None;
+    }
+    let mut sampler = SAMPLER.lock().ok()?;
+    if let Some((when, result)) = &sampler.last
+        && when.elapsed() < Duration::from_secs(1)
+    {
+        return Some(result.clone());
+    }
+    // A long gap would attribute unrelated idle time to the next benchmark.
+    let warmed = sampler
+        .last
+        .as_ref()
+        .is_some_and(|(when, _)| when.elapsed() < Duration::from_secs(10));
+    let host = &mut sampler.host;
+    host.refresh_cpu_usage();
+    host.refresh_memory();
+    let total = host.total_memory();
+    if total == 0 {
+        return None;
+    }
+    let mut data = json!({
+        "timestamp":super::unix_seconds(),
+        "logical_cpus":host.cpus().len(),
+        "memory_total_mib":total / 1048576,
+        "memory_used_mib":total.saturating_sub(host.available_memory()) / 1048576,
+        "swap_total_mib":host.total_swap() / 1048576,
+        "swap_used_mib":host.used_swap() / 1048576
+    });
+    if warmed && !host.cpus().is_empty() && host.global_cpu_usage().is_finite() {
+        data["cpu_percent"] = json!(host.global_cpu_usage().clamp(0.0, 100.0));
+    }
+    #[cfg(target_os = "linux")]
+    {
+        data["gpus"] = Value::Array(
+            (0..8)
+                .filter_map(|index| {
+                    gpu_sample(
+                        &Path::new("/sys/class/drm").join(format!("card{index}/device")),
+                        index,
+                    )
+                })
+                .collect(),
+        );
+    }
+    sampler.last = Some((Instant::now(), data.clone()));
+    Some(data)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn gpu_sample(device: &Path, index: usize) -> Option<Value> {
+    let read = |name: &str| {
+        fs::read_to_string(device.join(name))
+            .ok()?
+            .trim()
+            .parse::<u64>()
+            .ok()
+    };
+    let mut result = json!({});
+    if let Some(busy) = read("gpu_busy_percent").filter(|n| *n <= 100) {
+        result["busy_percent"] = json!(busy);
+    }
+    if let (Some(total), Some(used)) = (read("mem_info_vram_total"), read("mem_info_vram_used"))
+        && total >= 1048576
+        && used <= total
+    {
+        result["vram_total_mib"] = json!(total / 1048576);
+        result["vram_used_mib"] = json!(used / 1048576);
+    }
+    if result.as_object()?.is_empty() {
+        return None;
+    }
+    result["index"] = json!(index);
+    Some(result)
 }
 
 fn memory_percent(info: &str) -> Option<u64> {
@@ -117,11 +210,30 @@ pub(super) fn send(
 mod tests {
     use super::*;
     #[test]
+    fn gpu_requires_reported_counters() {
+        let dir = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        fs::create_dir(&dir).unwrap();
+        assert!(gpu_sample(&dir, 0).is_none());
+        fs::write(dir.join("gpu_busy_percent"), "101").unwrap();
+        fs::write(dir.join("mem_info_vram_total"), "1048576").unwrap();
+        fs::write(dir.join("mem_info_vram_used"), "2097152").unwrap();
+        assert!(gpu_sample(&dir, 0).is_none());
+        fs::write(dir.join("gpu_busy_percent"), "36\n").unwrap();
+        fs::write(dir.join("mem_info_vram_total"), "4194304").unwrap();
+        assert_eq!(
+            gpu_sample(&dir, 2),
+            Some(json!({"busy_percent":36,"index":2,"vram_total_mib":4,"vram_used_mib":2}))
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn only_registered_address_and_no_secret_in_summary() {
         let id = Uuid::new_v4();
         let mac = [2, 3, 4, 5, 6, 7];
         let policy = Policy {
             metrics: false,
+            benchmark_metrics: false,
             wake: Some(Destination {
                 id,
                 name: "Office".into(),
