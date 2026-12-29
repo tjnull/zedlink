@@ -1,5 +1,5 @@
 diff --git a/Cargo.lock b/Cargo.lock
-index b7fbdc6303..95c93c9cd2 100644
+index b7fbdc6303..0a12d32612 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
 @@ -470,6 +470,7 @@ dependencies = [
@@ -20,27 +20,30 @@ index b7fbdc6303..95c93c9cd2 100644
   "editor",
   "eval_utils",
   "extension",
-@@ -541,8 +544,11 @@ dependencies = [
+@@ -541,8 +544,12 @@ dependencies = [
   "serde_json",
   "serde_json_lenient",
   "settings",
 + "sha2 0.10.9",
   "shlex 2.0.1",
 + "smol",
++ "socket2 0.6.5",
   "streaming_diff",
 + "sysinfo 0.39.6",
   "task",
   "telemetry",
   "tempfile",
-@@ -560,6 +566,7 @@ dependencies = [
+@@ -559,7 +566,9 @@ dependencies = [
+  "uuid",
   "vim",
   "watch",
++ "windows-sys 0.61.2",
   "workspace",
 + "worktree",
   "zed_actions",
  ]
 
-@@ -17043,7 +17050,9 @@ dependencies = [
+@@ -17043,7 +17052,9 @@ dependencies = [
   "serde_json",
   "settings",
   "shell_command_parser",
@@ -110,7 +113,7 @@ index 9e6cec6afb..7668a12c4d 100644
 @@ -4566,6 +4566,15 @@ impl AcpThread {
          }
      }
- 
+
 +    pub fn current_turn_id(&self) -> Option<u64> {
 +        if let Some(turn) = &self.running_turn {
 +            return Some(u64::from(turn.id));
@@ -123,6 +126,51 @@ index 9e6cec6afb..7668a12c4d 100644
      /// Whether the agent reports this session's foreground state, rather than Zed
      /// deriving it from its own prompt turns.
      pub fn uses_reported_activity(&self) -> bool {
+diff --git a/crates/action_log/src/action_log.rs b/crates/action_log/src/action_log.rs
+index 0100e7fe28..00667865f8 100644
+--- a/crates/action_log/src/action_log.rs
++++ b/crates/action_log/src/action_log.rs
+@@ -59,6 +59,7 @@ pub struct ActionLog {
+     linked_action_log: Option<Entity<ActionLog>>,
+     /// Stores undo information for the most recent reject operation
+     last_reject_undo: Option<LastRejectUndo>,
++    reject_generation: u64,
+     /// Tracks the last time files were read by the agent, to detect external modifications
+     file_read_times: HashMap<PathBuf, MTime>,
+ }
+@@ -71,6 +72,7 @@ impl ActionLog {
+             project,
+             linked_action_log: None,
+             last_reject_undo: None,
++            reject_generation: 0,
+             file_read_times: HashMap::default(),
+         }
+     }
+@@ -926,6 +928,7 @@ impl ActionLog {
+         cx: &mut Context<Self>,
+     ) -> Task<()> {
+         // Clear any previous undo state before starting a new reject operation
++        self.reject_generation += 1;
+         self.last_reject_undo = None;
+
+         let mut undo_buffers = Vec::new();
+@@ -964,11 +967,16 @@ impl ActionLog {
+         })
+     }
+
++    pub fn pending_reject_generation(&self) -> Option<u64> {
++        self.has_pending_undo().then_some(self.reject_generation)
++    }
++
+     pub fn has_pending_undo(&self) -> bool {
+         self.last_reject_undo.is_some()
+     }
+
+     pub fn set_last_reject_undo(&mut self, undo: LastRejectUndo) {
++        self.reject_generation += 1;
+         self.last_reject_undo = Some(undo);
+     }
+
 diff --git a/crates/agent/src/thread.rs b/crates/agent/src/thread.rs
 index 6ea2d735eb..08413ab6ca 100644
 --- a/crates/agent/src/thread.rs
@@ -300,7 +348,7 @@ index 6ea2d735eb..08413ab6ca 100644
      async fn test_compaction_unavailable_for_small_context_window(cx: &mut TestAppContext) {
          let (thread, _event_stream, fake) = setup_thread_for_test(cx).await;
 diff --git a/crates/agent_ui/Cargo.toml b/crates/agent_ui/Cargo.toml
-index e6be8b373d..c1559c9d57 100644
+index e6be8b373d..0e99590672 100644
 --- a/crates/agent_ui/Cargo.toml
 +++ b/crates/agent_ui/Cargo.toml
 @@ -30,6 +30,7 @@ acp_thread.workspace = true
@@ -341,24 +389,32 @@ index e6be8b373d..c1559c9d57 100644
  workspace.workspace = true
  git_ui_core.workspace = true
  zed_actions.workspace = true
+@@ -149,3 +156,7 @@ reqwest_client.workspace = true
+ tempfile.workspace = true
+ vim.workspace = true
+ terminal = { workspace = true, features = ["test-support"] }
++
++[target.'cfg(windows)'.dependencies]
++socket2 = "0.6.5"
++windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security_Authorization", "Win32_System_Threading"] }
 diff --git a/crates/agent_ui/src/agent_ui.rs b/crates/agent_ui/src/agent_ui.rs
-index 711b46ce51..e9bc2bf6f6 100644
+index 711b46ce51..4840249867 100644
 --- a/crates/agent_ui/src/agent_ui.rs
 +++ b/crates/agent_ui/src/agent_ui.rs
 @@ -35,6 +35,8 @@ pub mod thread_worktree_archive;
  pub mod threads_archive_view;
  mod ui;
  mod unicode_confusables;
-+#[cfg(unix)]
++#[cfg(any(unix, windows))]
 +mod zedlink_probe;
- 
+
  use std::rc::Rc;
  use std::sync::Arc;
 @@ -686,6 +688,10 @@ pub fn init(
          init_language_model_settings(cx);
      }
      agent_panel::init(cx);
-+    #[cfg(unix)]
++    #[cfg(any(unix, windows))]
 +    if !is_eval {
 +        zedlink_probe::init(cx);
 +    }
@@ -366,14 +422,14 @@ index 711b46ce51..e9bc2bf6f6 100644
      thread_metadata_store::init(cx);
      terminal_thread_metadata_store::init(cx);
 diff --git a/crates/agent_ui/src/completion_provider.rs b/crates/agent_ui/src/completion_provider.rs
-index cef5324e85..0dbe728e51 100644
+index cef5324e85..aea0044d9f 100644
 --- a/crates/agent_ui/src/completion_provider.rs
 +++ b/crates/agent_ui/src/completion_provider.rs
 @@ -199,6 +199,8 @@ impl PromptContextAction {
  pub enum PromptLocalCommand {
      ThumbsUp,
      ThumbsDown,
-+    #[cfg(unix)]
++    #[cfg(any(unix, windows))]
 +    RemoteControl,
  }
 
@@ -382,7 +438,7 @@ index cef5324e85..0dbe728e51 100644
          match self {
              Self::ThumbsUp => "helpful",
              Self::ThumbsDown => "not-helpful",
-+            #[cfg(unix)]
++            #[cfg(any(unix, windows))]
 +            Self::RemoteControl => "remote-control",
          }
      }
@@ -391,7 +447,7 @@ index cef5324e85..0dbe728e51 100644
          match self {
              Self::ThumbsUp => "Positive Feedback",
              Self::ThumbsDown => "Negative Feedback",
-+            #[cfg(unix)]
++            #[cfg(any(unix, windows))]
 +            Self::RemoteControl => "Remote Control",
          }
      }
@@ -400,7 +456,7 @@ index cef5324e85..0dbe728e51 100644
              Self::ThumbsDown => {
                  "Rate this response as not helpful. Sends the current conversation to the Zed team."
              }
-+            #[cfg(unix)]
++            #[cfg(any(unix, windows))]
 +            Self::RemoteControl => {
 +                "Share or stop sharing this Zed Agent or ACP thread with ZedLink."
 +            }
@@ -411,7 +467,7 @@ index cef5324e85..0dbe728e51 100644
          match self {
              Self::ThumbsUp => IconName::ThumbsUp,
              Self::ThumbsDown => IconName::ThumbsDown,
-+            #[cfg(unix)]
++            #[cfg(any(unix, windows))]
 +            Self::RemoteControl => IconName::Link,
          }
      }
@@ -461,14 +517,14 @@ index cef5324e85..0dbe728e51 100644
                                              });
                                              false
 diff --git a/crates/agent_ui/src/conversation_view.rs b/crates/agent_ui/src/conversation_view.rs
-index acbcc7df45..a768c5a2de 100644
+index acbcc7df45..0033db8751 100644
 --- a/crates/agent_ui/src/conversation_view.rs
 +++ b/crates/agent_ui/src/conversation_view.rs
 @@ -1540,6 +1540,10 @@ impl ConversationView {
                              conversation
                          });
 
-+                        #[cfg(unix)]
++                        #[cfg(any(unix, windows))]
 +                        if resume_session_id.is_none() && !recovering {
 +                            crate::zedlink_probe::watch_new_thread(&thread, cx);
 +                        }
@@ -482,7 +538,7 @@ index 5984ffd186..af67d8ba24 100644
 @@ -5,10 +5,17 @@ use super::*;
  #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
  pub struct QueueEntryId(usize);
- 
+
 +impl QueueEntryId {
 +    pub fn as_usize(self) -> usize {
 +        self.0
@@ -513,7 +569,7 @@ index 5984ffd186..af67d8ba24 100644
          let index = self
              .entries
 diff --git a/crates/agent_ui/src/conversation_view/thread_view.rs b/crates/agent_ui/src/conversation_view/thread_view.rs
-index 9a3703cf68..9836b0fa97 100644
+index 9a3703cf68..d0144c692c 100644
 --- a/crates/agent_ui/src/conversation_view/thread_view.rs
 +++ b/crates/agent_ui/src/conversation_view/thread_view.rs
 @@ -787,6 +787,8 @@ pub struct ThreadView {
@@ -537,7 +593,7 @@ index 9a3703cf68..9836b0fa97 100644
 @@ -1518,6 +1522,88 @@ impl ThreadView {
          }
      }
- 
+
 +    pub(crate) fn send_remote_skill(
 +        &mut self,
 +        skill: crate::completion_provider::AvailableSkill,
@@ -633,7 +689,7 @@ index 9a3703cf68..9836b0fa97 100644
              PromptLocalCommand::ThumbsDown => {
                  self.handle_feedback_click(ThreadFeedback::Negative, window, cx);
              }
-+            #[cfg(unix)]
++            #[cfg(any(unix, windows))]
 +            PromptLocalCommand::RemoteControl => {
 +                if self.parent_session_id.is_some() {
 +                    return;
@@ -651,7 +707,7 @@ index 9a3703cf68..9836b0fa97 100644
 +            }
          }
      }
- 
+
 -    fn show_local_command_toast(&self, message: impl Into<SharedString>, cx: &mut Context<Self>) {
 -        // Shown after positive feedback, replacing the inline button state.
 +    fn show_local_command_toast(
@@ -684,7 +740,7 @@ index 9a3703cf68..9836b0fa97 100644
 
 +    fn run_local_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
 +        let draft = self.message_editor.read(cx).text(cx);
-+        #[cfg(unix)]
++        #[cfg(any(unix, windows))]
 +        if matches!(draft.trim(), "/remote-control" | "/remote control") {
 +            if self.parent_session_id.is_some() {
 +                self.show_local_command_toast(Err("Use Remote Control in the parent thread."), cx);
@@ -726,7 +782,7 @@ index 9a3703cf68..9836b0fa97 100644
 @@ -2415,6 +2545,10 @@ impl ThreadView {
          self.send_impl(message_editor, window, cx)
      }
- 
+
 +    pub(crate) fn is_loading_message_contents(&self) -> bool {
 +        self.is_loading_contents
 +    }
@@ -806,7 +862,7 @@ index 9a3703cf68..9836b0fa97 100644
 @@ -2632,16 +2819,25 @@ impl ThreadView {
                      side = side
                  );
- 
+
 -                if is_native_command {
 +                let send = if is_native_command {
                      thread.send_command(contents, cx)
@@ -844,7 +900,7 @@ index 9a3703cf68..9836b0fa97 100644
 @@ -2765,6 +2960,137 @@ impl ThreadView {
          cx.notify();
      }
- 
+
 +    pub(crate) fn zedlink_error_summary(&self) -> Option<(&'static str, String, String, bool)> {
 +        self.thread_error.as_ref().map(|error| match error {
 +            ThreadError::ZedPaymentRequired => (
@@ -1035,7 +1091,7 @@ index 9a3703cf68..9836b0fa97 100644
 @@ -3293,6 +3645,7 @@ impl ThreadView {
              }
          }
- 
+
 +        let remote_request_id = entry.remote_request_id.clone();
          // A queued message can itself be a built-in command (e.g. the user typed
          // `/compact` while a turn was generating). Detect that so we run it as a
@@ -1043,7 +1099,7 @@ index 9a3703cf68..9836b0fa97 100644
 @@ -3335,7 +3688,13 @@ impl ThreadView {
              Ok(Some((entry.content, entry.tracked_buffers)))
          });
- 
+
 -        self.send_content(contents_task, is_native_command, window, cx);
 +        self.send_content_with_remote_origin(
 +            contents_task,
@@ -1058,8 +1114,8 @@ index 9a3703cf68..9836b0fa97 100644
 @@ -8680,6 +9039,11 @@ impl ThreadView {
              commands.push(PromptLocalCommand::ThumbsDown);
          }
- 
-+        #[cfg(unix)]
+
++        #[cfg(any(unix, windows))]
 +        if self.parent_session_id.is_none() && crate::zedlink_probe::is_available(cx) {
 +            commands.push(PromptLocalCommand::RemoteControl);
 +        }
@@ -1101,7 +1157,7 @@ index 9a3703cf68..9836b0fa97 100644
 
 -        v_flex()
 +        let container = v_flex();
-+        #[cfg(unix)]
++        #[cfg(any(unix, windows))]
 +        let container = container.when(
 +            self.parent_session_id.is_none() && crate::zedlink_probe::is_available(cx),
 +            |container| {
@@ -1129,13 +1185,13 @@ index 9a3703cf68..9836b0fa97 100644
              .track_focus(&self.focus_handle)
              .on_action(cx.listener(|this, _: &menu::Cancel, _, cx| {
 diff --git a/crates/agent_ui/src/message_editor.rs b/crates/agent_ui/src/message_editor.rs
-index 1f0d595f31..e0b1afcfa6 100644
+index 1f0d595f31..503eee8b3a 100644
 --- a/crates/agent_ui/src/message_editor.rs
 +++ b/crates/agent_ui/src/message_editor.rs
 @@ -786,8 +786,16 @@ impl MessageEditor {
              .all(char::is_whitespace)
      }
- 
+
 -    #[cfg(test)]
 -    pub fn mention_set(&self) -> &Entity<MentionSet> {
 +    pub fn is_completions_menu_visible(&self, cx: &App) -> bool {
@@ -1154,7 +1210,7 @@ index 1f0d595f31..e0b1afcfa6 100644
 @@ -2219,7 +2227,7 @@ fn image_preview_task_for_mention(
      )
  }
- 
+
 -fn mention_to_content_block(
 +pub(crate) fn mention_to_content_block(
      uri: &MentionUri,
@@ -1165,7 +1221,7 @@ index 1f0d595f31..e0b1afcfa6 100644
              &[PromptLocalCommand::ThumbsDown],
          );
 +
-+        #[cfg(unix)]
++        #[cfg(any(unix, windows))]
 +        {
 +            message_editor.read_with(&cx, |message_editor, _| {
 +                message_editor.set_local_commands(vec![PromptLocalCommand::RemoteControl]);
@@ -1202,19 +1258,41 @@ index 1f0d595f31..e0b1afcfa6 100644
      /// Opening slash-command autocomplete must emit
 diff --git a/crates/agent_ui/src/zedlink_probe.rs b/crates/agent_ui/src/zedlink_probe.rs
 new file mode 100644
-index 0000000000..a33d4cdc6c
+index 0000000000..41b3e6c7d6
 --- /dev/null
 +++ b/crates/agent_ui/src/zedlink_probe.rs
-@@ -0,0 +1,6559 @@
+@@ -0,0 +1,6750 @@
++#[cfg(unix)]
++use std::fs::{DirBuilder, Permissions};
++#[cfg(unix)]
++use std::os::unix::{
++    fs::{DirBuilderExt, FileTypeExt, PermissionsExt},
++    net::{UnixListener, UnixStream},
++};
++#[cfg(windows)]
++#[path = "zedlink_windows.rs"]
++mod windows_ipc;
++#[cfg(windows)]
++use socket2::Socket as UnixListener;
++#[cfg(windows)]
++use std::net::TcpStream as UnixStream;
++
++fn private_path(path: &Path) -> bool {
++    #[cfg(unix)]
++    {
++        fs::symlink_metadata(path)
++            .is_ok_and(|m| !m.is_symlink() && m.permissions().mode() & 0o077 == 0)
++    }
++    #[cfg(windows)]
++    {
++        windows_ipc::private(path)
++    }
++}
 +use std::{
 +    cell::{Cell, RefCell},
 +    collections::{HashMap, HashSet, VecDeque},
-+    fs::{self, DirBuilder, Permissions},
++    fs,
 +    io::{BufRead, BufReader, Read, Write},
-+    os::unix::{
-+        fs::{DirBuilderExt, FileTypeExt, PermissionsExt},
-+        net::{UnixListener, UnixStream},
-+    },
 +    path::{Component, Path, PathBuf},
 +    rc::Rc,
 +    sync::mpsc,
@@ -1408,6 +1486,7 @@ index 0000000000..a33d4cdc6c
 +            "thread.queue",
 +            "thread.queue.remove",
 +            "thread.queue.prioritize",
++            "thread.tool_output",
 +            "thread.edit_review",
 +            "thread.send",
 +            "thread.cancel",
@@ -1699,6 +1778,7 @@ index 0000000000..a33d4cdc6c
 +        workspaces: HashMap::new(),
 +    });
 +    if managed {
++        #[cfg(unix)]
 +        if start_window_discovery(&directory, cx).is_err() {
 +            log::warn!("ZedLink cannot advertise local windows to other editor processes.");
 +        }
@@ -1800,6 +1880,7 @@ index 0000000000..a33d4cdc6c
 +    }
 +}
 +
++#[cfg(unix)]
 +fn start_window_discovery(primary: &Path, cx: &mut App) -> Result<()> {
 +    let state = primary.parent().context("missing state directory")?;
 +    let directory = state.join("windows");
@@ -1951,7 +2032,7 @@ index 0000000000..a33d4cdc6c
 +    };
 +    if !private_directory(state)
 +        || !metadata.is_file()
-+        || metadata.permissions().mode() & 0o077 != 0
++        || !private_path(&path)
 +        || metadata.len() > 128 * 1024
 +    {
 +        return None;
@@ -2064,33 +2145,59 @@ index 0000000000..a33d4cdc6c
 +            return Err(anyhow!("project root is not a directory"));
 +        }
 +
-+        let mut builder = DirBuilder::new();
-+        builder.mode(0o700);
-+        match builder.create(&directory) {
-+            Ok(()) => {}
-+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-+                let metadata = fs::symlink_metadata(&directory)?;
-+                if !metadata.file_type().is_dir() || metadata.permissions().mode() & 0o077 != 0 {
-+                    return Err(anyhow!("existing probe directory is not private"));
++        #[cfg(windows)]
++        let listener = {
++            if !private_directory(&directory) {
++                return Err(anyhow!("private probe directory required"));
++            }
++            let lock = fs::OpenOptions::new()
++                .create(true)
++                .truncate(false)
++                .write(true)
++                .open(directory.join("bridge.lock"))?;
++            lock.try_lock()?;
++            let socket = directory.join("zedlink.sock");
++            if windows_ipc::is_endpoint(&socket) {
++                if !matches!(windows_ipc::connect(&socket), Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused)
++                {
++                    return Err(anyhow!("probe already active"));
 +                }
++                fs::remove_file(&socket)?;
 +            }
-+            Err(error) => return Err(error).context("private socket directory unavailable"),
-+        }
-+        // Serialize stale socket recovery when two editors start together.
-+        let lock = fs::File::open(&directory)?;
-+        lock.try_lock()?;
-+        let socket = directory.join("zedlink.sock");
-+        if let Ok(metadata) = fs::symlink_metadata(&socket) {
-+            if !metadata.file_type().is_socket()
-+                || !matches!(UnixStream::connect(&socket), Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused)
-+            {
-+                return Err(anyhow!("probe socket path is occupied"));
++            windows_ipc::bind(&socket)?
++        };
++        #[cfg(unix)]
++        let listener = {
++            let mut builder = DirBuilder::new();
++            builder.mode(0o700);
++            match builder.create(&directory) {
++                Ok(()) => {}
++                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
++                    let metadata = fs::symlink_metadata(&directory)?;
++                    if !metadata.file_type().is_dir() || metadata.permissions().mode() & 0o077 != 0
++                    {
++                        return Err(anyhow!("existing probe directory is not private"));
++                    }
++                }
++                Err(error) => return Err(error).context("private socket directory unavailable"),
 +            }
-+            fs::remove_file(&socket).context("stale probe socket unavailable")?;
-+        }
-+        let listener = UnixListener::bind(&socket).context("socket unavailable")?;
-+        fs::set_permissions(&socket, Permissions::from_mode(0o600))
-+            .context("socket permissions unavailable")?;
++            // Serialize stale socket recovery when two editors start together.
++            let lock = fs::File::open(&directory)?;
++            lock.try_lock()?;
++            let socket = directory.join("zedlink.sock");
++            if let Ok(metadata) = fs::symlink_metadata(&socket) {
++                if !metadata.file_type().is_socket()
++                    || !matches!(UnixStream::connect(&socket), Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused)
++                {
++                    return Err(anyhow!("probe socket path is occupied"));
++                }
++                fs::remove_file(&socket).context("stale probe socket unavailable")?;
++            }
++            let listener = UnixListener::bind(&socket).context("socket unavailable")?;
++            fs::set_permissions(&socket, Permissions::from_mode(0o600))
++                .context("socket permissions unavailable")?;
++            listener
++        };
 +        Ok((
 +            listener,
 +            ProbeState {
@@ -2130,17 +2237,32 @@ index 0000000000..a33d4cdc6c
 +    });
 +
 +    let (sender, receiver) = async_channel::bounded::<ProbeCommand>(16);
++    #[cfg(unix)]
 +    let listener =
 +        smol::Async::new(listener).map_err(|_| "Cannot activate the ZedLink listener.")?;
 +    // Dropping the last workspace releases the listener even when no client is connected.
 +    let listener = cx.background_spawn(async move {
 +        loop {
++            #[cfg(windows)]
++            let stream = match listener.accept() {
++                Ok((socket, _)) => UnixStream::from(socket),
++                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
++                    smol::Timer::after(Duration::from_millis(20)).await;
++                    continue;
++                }
++                Err(_) => {
++                    log::warn!("ZedLink listener stopped");
++                    break;
++                }
++            };
++            #[cfg(unix)]
 +            let Ok((stream, _)) = listener.accept().await else {
 +                log::warn!("ZedLink local probe listener stopped");
 +                break;
 +            };
 +            let sender = sender.clone();
 +            let result = smol::unblock(move || -> Result<()> {
++                #[cfg(unix)]
 +                let stream = stream.into_inner()?;
 +                stream.set_nonblocking(false)?;
 +                handle_stream(stream, &sender)
@@ -2234,8 +2356,7 @@ index 0000000000..a33d4cdc6c
 +}
 +
 +fn private_directory(path: &Path) -> bool {
-+    fs::symlink_metadata(path)
-+        .is_ok_and(|metadata| metadata.is_dir() && metadata.permissions().mode() & 0o077 == 0)
++    path.is_dir() && private_path(path)
 +}
 +
 +fn registered_directory(primary: &Path, root: &Path) -> Option<PathBuf> {
@@ -2252,10 +2373,7 @@ index 0000000000..a33d4cdc6c
 +    }
 +    let path = gateway.join("targets.json");
 +    let metadata = fs::symlink_metadata(&path).ok()?;
-+    if !metadata.is_file()
-+        || metadata.permissions().mode() & 0o077 != 0
-+        || metadata.len() > 128 * 1024
-+    {
++    if !metadata.is_file() || !private_path(&path) || metadata.len() > 128 * 1024 {
 +        return None;
 +    }
 +    let manifest: TargetManifest = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
@@ -2321,6 +2439,7 @@ index 0000000000..a33d4cdc6c
 +            | "thread.snapshot.delta"
 +            | "thread.events"
 +            | "thread.history"
++            | "thread.tool_output"
 +            | "thread.commands"
 +            | "thread.settings"
 +            | "thread.approvals"
@@ -2346,7 +2465,17 @@ index 0000000000..a33d4cdc6c
 +    }
 +    let mut roots = project.visible_worktrees(cx);
 +    let root = roots.next()?.read(cx).abs_path();
-+    (roots.next().is_none() && !root.starts_with(REMOTE_KEYS)).then(|| root.to_path_buf())
++    if roots.next().is_some() || root.starts_with(REMOTE_KEYS) {
++        return None;
++    }
++    #[cfg(windows)]
++    {
++        fs::canonicalize(root.as_ref()).ok()
++    }
++    #[cfg(unix)]
++    {
++        Some(root.to_path_buf())
++    }
 +}
 +
 +pub(crate) fn is_thread_exposed(thread: &Entity<AcpThread>, cx: &App) -> bool {
@@ -2795,6 +2924,7 @@ index 0000000000..a33d4cdc6c
 +            json!({
 +                "kind": "tool",
 +                "call_id": tool.id.0.as_ref(),
++                "output_available": !tool.content().is_empty(),
 +                "name": tool.tool_name.as_ref().or(tool.name.as_ref())
 +                    .map(ToString::to_string).unwrap_or_else(|| "Zed tool".to_string()),
 +                "status": status,
@@ -2818,10 +2948,56 @@ index 0000000000..a33d4cdc6c
 +    meta
 +}
 +
++fn tool_output(request: &ProbeRequest, state: &ProbeState, cx: &App) -> Value {
++    let thread = match exposed_thread_for_request(request, state, cx) {
++        Ok(thread) => thread,
++        Err(code) => return error(&request.request_id, code),
++    };
++    let Some(id) = request
++        .params
++        .get("call_id")
++        .and_then(Value::as_str)
++        .filter(|id| !id.is_empty())
++    else {
++        return error(&request.request_id, "INVALID_REQUEST");
++    };
++    let Some((_, call)) = thread
++        .read(cx)
++        .tool_call(&acp::ToolCallId::new(id.to_owned()))
++    else {
++        return error(&request.request_id, "TOOL_NOT_FOUND");
++    };
++    // Return only the rendered desktop output. Raw provider payloads can contain unrelated fields.
++    const LIMIT: usize = 64 * 1024;
++    let mut output = String::new();
++    let mut truncated = false;
++    for part in call.content() {
++        let text = part.to_markdown(cx);
++        if !output.is_empty() {
++            if output.len() + 2 > LIMIT {
++                truncated = true;
++                break;
++            }
++            output.push_str("\n\n");
++        }
++        let end = text.floor_char_boundary(LIMIT - output.len());
++        output.push_str(&text[..end]);
++        if end < text.len() {
++            truncated = true;
++            break;
++        }
++    }
++    success(
++        &request.request_id,
++        json!({"call_id":id,"text":output,"truncated":truncated}),
++    )
++}
++
 +fn transcript_page(
 +    thread: &AcpThread,
 +    before_entry_index: usize,
 +    max_entries: usize,
++    compact_tools: bool,
 +    cx: &App,
 +) -> (usize, usize, Vec<String>, Vec<Value>) {
 +    let end = before_entry_index.min(thread.entries().len());
@@ -2829,7 +3005,17 @@ index 0000000000..a33d4cdc6c
 +    let mut entries = Vec::new();
 +    let mut entry_meta = Vec::new();
 +    for entry in thread.entries()[..end].iter().rev() {
-+        let markdown = entry.to_markdown(cx);
++        let markdown = match entry {
++            AgentThreadEntry::ToolCall(tool) if compact_tools => {
++                let label = tool.label.read(cx).source();
++                format!(
++                    "**Tool Call: {}**\nStatus: {}\n\n",
++                    &label[..label.floor_char_boundary(512)],
++                    tool.status()
++                )
++            }
++            _ => entry.to_markdown(cx),
++        };
 +        if !entries.is_empty()
 +            && (entries.len() >= max_entries || used + markdown.len() > MAX_TRANSCRIPT_PAGE_BYTES)
 +        {
@@ -3176,16 +3362,40 @@ index 0000000000..a33d4cdc6c
 +                match delta_count.filter(|count| *count <= MAX_TRANSCRIPT_PAGE_ENTRIES) {
 +                    Some(0) => (total_entries, total_entries, Vec::new(), Vec::new(), true),
 +                    Some(count) => {
-+                        let page = transcript_page(thread, total_entries, count, cx);
++                        let page = transcript_page(
++                            thread,
++                            total_entries,
++                            count,
++                            request.params.get("compact_tools").and_then(Value::as_bool)
++                                == Some(true)
++                                && request.params.get("subagent_id").is_none(),
++                            cx,
++                        );
 +                        if Some(page.0) == delta_start {
 +                            (page.0, page.1, page.2, page.3, true)
 +                        } else {
-+                            let page = transcript_page(thread, total_entries, tail_entry_count, cx);
++                            let page = transcript_page(
++                                thread,
++                                total_entries,
++                                tail_entry_count,
++                                request.params.get("compact_tools").and_then(Value::as_bool)
++                                    == Some(true)
++                                    && request.params.get("subagent_id").is_none(),
++                                cx,
++                            );
 +                            (page.0, page.1, page.2, page.3, false)
 +                        }
 +                    }
 +                    None => {
-+                        let page = transcript_page(thread, total_entries, tail_entry_count, cx);
++                        let page = transcript_page(
++                            thread,
++                            total_entries,
++                            tail_entry_count,
++                            request.params.get("compact_tools").and_then(Value::as_bool)
++                                == Some(true)
++                                && request.params.get("subagent_id").is_none(),
++                            cx,
++                        );
 +                        (page.0, page.1, page.2, page.3, false)
 +                    }
 +                };
@@ -3193,7 +3403,9 @@ index 0000000000..a33d4cdc6c
 +            // Retain the older activity projection for compatible clients. Updated clients
 +            // render the indexed transcript tail directly and request a smaller live tail.
 +            let (activity_entries, activity_truncated) =
-+                if request.params.get("tail_entry_count").is_some() {
++                if request.params.get("tail_entry_count").is_some()
++                    || request.params.get("compact_tools").and_then(Value::as_bool) == Some(true)
++                {
 +                    (entries.clone(), truncated)
 +                } else {
 +                    let mut activity_used = 0;
@@ -3289,8 +3501,14 @@ index 0000000000..a33d4cdc6c
 +            if before_entry_index > total_entries {
 +                return error(&request.request_id, "RESYNC_REQUIRED");
 +            }
-+            let (entry_start_index, entry_end_index, entries, entry_meta) =
-+                transcript_page(thread, before_entry_index, MAX_TRANSCRIPT_PAGE_ENTRIES, cx);
++            let (entry_start_index, entry_end_index, entries, entry_meta) = transcript_page(
++                thread,
++                before_entry_index,
++                MAX_TRANSCRIPT_PAGE_ENTRIES,
++                request.params.get("compact_tools").and_then(Value::as_bool) == Some(true)
++                    && request.params.get("subagent_id").is_none(),
++                cx,
++            );
 +            success(
 +                &request.request_id,
 +                json!({
@@ -3368,6 +3586,7 @@ index 0000000000..a33d4cdc6c
 +            change_queued_request(&request, state, cx)
 +        }
 +        "thread.queue.clear" => clear_queue(&request, state, cx),
++        "thread.tool_output" => tool_output(&request, state, cx),
 +        "thread.edit_review" => edit_review_state(&request, state, cx),
 +        "thread.edit_review.respond" => edit_review_response(&request, state, cx),
 +        "terminal.create" => terminal_create(&request, state, cx),
@@ -5222,6 +5441,10 @@ index 0000000000..a33d4cdc6c
 +        return error(&request.request_id, "UNSUPPORTED_CAPABILITY");
 +    };
 +    let action_log = native_thread.read(cx).action_log().clone();
++    let undo_token = action_log
++        .read(cx)
++        .pending_reject_generation()
++        .map(|generation| format!("{:?}-{generation}", action_log.entity_id()));
 +    let action_log = action_log.read(cx);
 +    let changed_files = action_log.changed_buffers(cx).count();
 +    let stats = action_log.diff_stats(cx);
@@ -5230,6 +5453,7 @@ index 0000000000..a33d4cdc6c
 +        json!({
 +            "thread_id": thread_id,
 +            "pending": changed_files > 0,
++            "undo_token": undo_token,
 +            "changed_files": changed_files,
 +            "lines_added": stats.lines_added,
 +            "lines_removed": stats.lines_removed,
@@ -5244,7 +5468,10 @@ index 0000000000..a33d4cdc6c
 +    let Some(action) = request.params.get("action").and_then(Value::as_str) else {
 +        return error(&request.request_id, "INVALID_REQUEST");
 +    };
-+    if !matches!(action, "keep_all" | "reject_all") {
++    if !matches_instance(request, state) {
++        return error(&request.request_id, "INSTANCE_UNAVAILABLE");
++    }
++    if !matches!(action, "keep_all" | "reject_all" | "undo_reject") {
 +        return error(&request.request_id, "INVALID_REQUEST");
 +    }
 +    let digest = match payload_digest(&request.params) {
@@ -5276,13 +5503,27 @@ index 0000000000..a33d4cdc6c
 +    {
 +        return error(&request.request_id, "STALE_SEQUENCE");
 +    }
-+    let Some((_, view)) = exposed_thread_view(thread_id, state, cx) else {
++    let Some((thread, view)) = exposed_thread_view(thread_id, state, cx) else {
 +        return error(&request.request_id, "THREAD_NOT_EXPOSED");
 +    };
 +    let Some(native_thread) = view.read(cx).as_native_thread(cx) else {
 +        return error(&request.request_id, "UNSUPPORTED_CAPABILITY");
 +    };
 +    let action_log = native_thread.read(cx).action_log().clone();
++    if thread.read(cx).status() != ThreadStatus::Idle {
++        return error(&request.request_id, "THREAD_BUSY");
++    }
++    if action == "undo_reject" {
++        let token = action_log
++            .read(cx)
++            .pending_reject_generation()
++            .map(|generation| format!("{:?}-{generation}", action_log.entity_id()));
++        if token.is_none()
++            || token.as_deref() != request.params.get("undo_token").and_then(Value::as_str)
++        {
++            return error(&request.request_id, "STALE_SEQUENCE");
++        }
++    }
 +    state.change_operations.borrow_mut().insert(
 +        request.request_id.clone(),
 +        ChangeOperationRecord {
@@ -5300,7 +5541,13 @@ index 0000000000..a33d4cdc6c
 +            operation.state = ChangeOperationState::Succeeded;
 +        }
 +    } else {
-+        let task = action_log.update(cx, |log, cx| log.reject_all_edits(None, cx));
++        let task = action_log.update(cx, |log, cx| {
++            if action == "undo_reject" {
++                log.undo_last_reject(cx)
++            } else {
++                log.reject_all_edits(None, cx)
++            }
++        });
 +        let probe_state = state.clone();
 +        let request_id = request.request_id.clone();
 +        cx.spawn(async move |_cx| {
@@ -5905,7 +6152,7 @@ index 0000000000..a33d4cdc6c
 +            || state.project_root.starts_with(REMOTE_KEYS)
 +            || !metadata.is_file()
 +            || metadata.len() > 8192
-+            || metadata.permissions().mode() & 0o077 != 0
++            || !private_path(&path)
 +        {
 +            return None;
 +        }
@@ -7765,6 +8012,122 @@ index 0000000000..a33d4cdc6c
 +fn error(request_id: &str, code: &str) -> Value {
 +    json!({"version": 1, "request_id": request_id, "error": {"code": code}})
 +}
+diff --git a/crates/agent_ui/src/zedlink_windows.rs b/crates/agent_ui/src/zedlink_windows.rs
+new file mode 100644
+index 0000000000..610f303ba9
+--- /dev/null
++++ b/crates/agent_ui/src/zedlink_windows.rs
+@@ -0,0 +1,110 @@
++//! Windows AF_UNIX endpoints in an owner-only NTFS directory.
++//! Never fall back to TCP when a socket or security descriptor is unavailable.
++use socket2::{Domain, SockAddr, Socket, Type};
++use std::{
++    fs, io,
++    net::TcpStream,
++    os::windows::{ffi::OsStrExt, fs::MetadataExt},
++    path::Path,
++    ptr,
++};
++use windows_sys::Win32::{
++    Foundation::{CloseHandle, LocalFree},
++    Security::{
++        Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT},
++        *,
++    },
++    System::Threading::{GetCurrentProcess, OpenProcessToken},
++};
++
++pub fn private(path: &Path) -> bool {
++    if !path.is_absolute()
++        || !fs::symlink_metadata(path).is_ok_and(|m| m.file_attributes() & 0x400 == 0)
++    {
++        return false;
++    }
++    let wide: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
++    let mut descriptor = ptr::null_mut();
++    let mut owner = ptr::null_mut();
++    let mut acl = ptr::null_mut();
++    let mut token = ptr::null_mut();
++    // The descriptor owns both the owner SID and DACL up to LocalFree.
++    // The fixed, pointer-aligned buffer holds TOKEN_USER plus a maximum-sized SID.
++    unsafe {
++        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
++            return false;
++        }
++        let mut user = [0usize; 64];
++        let mut length = 0;
++        let read = GetTokenInformation(
++            token,
++            TokenUser,
++            user.as_mut_ptr().cast(),
++            size_of_val(&user) as u32,
++            &mut length,
++        );
++        CloseHandle(token);
++        if read == 0
++            || GetNamedSecurityInfoW(
++                wide.as_ptr(),
++                SE_FILE_OBJECT,
++                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
++                &mut owner,
++                ptr::null_mut(),
++                &mut acl,
++                ptr::null_mut(),
++                &mut descriptor,
++            ) != 0
++        {
++            return false;
++        }
++        let sid = (*user.as_ptr().cast::<TOKEN_USER>()).User.Sid;
++        let allowed = !owner.is_null()
++            && !acl.is_null()
++            && EqualSid(owner, sid) != 0
++            && (*acl).AceCount > 0
++            && (0..(*acl).AceCount).all(|index| {
++                let mut raw = ptr::null_mut();
++                if GetAce(acl, index.into(), &mut raw) == 0 {
++                    return false;
++                }
++                let entry = raw.cast::<ACCESS_ALLOWED_ACE>();
++                // Accept only ordinary allow entries for the process user.
++                (*entry).Header.AceType == 0
++                    && EqualSid(ptr::addr_of_mut!((*entry).SidStart).cast(), sid) != 0
++            });
++        LocalFree(descriptor);
++        allowed
++    }
++}
++
++fn address(path: &Path) -> io::Result<SockAddr> {
++    if !path.parent().is_some_and(private) {
++        return Err(io::ErrorKind::PermissionDenied.into());
++    }
++    SockAddr::unix(path)
++}
++
++// The standard stream wraps a connected Winsock handle for byte I/O only.
++// No Internet socket is created, bound or dialed.
++pub fn connect(path: &Path) -> io::Result<TcpStream> {
++    let socket = Socket::new(Domain::UNIX, Type::STREAM, None)?;
++    socket.connect(&address(path)?)?;
++    Ok(socket.into())
++}
++
++pub fn bind(path: &Path) -> io::Result<Socket> {
++    let socket = Socket::new(Domain::UNIX, Type::STREAM, None)?;
++    socket.bind(&address(path)?)?;
++    socket.listen(16)?;
++    socket.set_nonblocking(true)?;
++    Ok(socket)
++}
++
++pub fn is_endpoint(path: &Path) -> bool {
++    // Windows represents AF_UNIX sockets as reparse points. Only ever unlink
++    // the reserved socket name within an owner-only directory.
++    path.parent().is_some_and(private)
++        && fs::symlink_metadata(path)
++            .is_ok_and(|m| !m.is_dir() && !m.is_symlink() && m.file_attributes() & 0x400 != 0)
++}
 diff --git a/crates/debugger_ui/src/debugger_panel.rs b/crates/debugger_ui/src/debugger_panel.rs
 index cdad7d0a49..812645ae16 100644
 --- a/crates/debugger_ui/src/debugger_panel.rs
@@ -7772,7 +8135,7 @@ index cdad7d0a49..812645ae16 100644
 @@ -139,8 +139,7 @@ impl DebugPanel {
          });
      }
- 
+
 -    #[cfg(test)]
 -    pub(crate) fn sessions(&self) -> impl Iterator<Item = Entity<DebugSession>> {
 +    pub fn sessions(&self) -> impl Iterator<Item = Entity<DebugSession>> {
@@ -7789,9 +8152,81 @@ index 35096898de..5a28e274b5 100644
  mod persistence;
 -pub(crate) mod session;
 +pub mod session;
- 
+
  #[cfg(any(test, feature = "test-support"))]
  pub mod tests;
+diff --git a/crates/project/src/debugger/session.rs b/crates/project/src/debugger/session.rs
+index 87e5ce2d5f..8225ab88e3 100644
+--- a/crates/project/src/debugger/session.rs
++++ b/crates/project/src/debugger/session.rs
+@@ -692,6 +692,7 @@ pub struct OutputToken(pub usize);
+ pub struct Session {
+     pub state: SessionState,
+     active_snapshot: SessionSnapshot,
++    snapshot_generation: u64,
+     snapshots: VecDeque<SessionSnapshot>,
+     selected_snapshot_index: Option<usize>,
+     id: SessionId,
+@@ -875,6 +876,7 @@ impl Session {
+                 snapshots: VecDeque::with_capacity(DEBUG_HISTORY_LIMIT),
+                 selected_snapshot_index: None,
+                 active_snapshot: Default::default(),
++                snapshot_generation: 0,
+                 id: session_id,
+                 child_session_ids: HashSet::default(),
+                 parent_session,
+@@ -1694,6 +1696,7 @@ impl Session {
+             return;
+         }
+
++        let generation = self.snapshot_generation;
+         let request_map = self
+             .requests
+             .entry(std::any::TypeId::of::<T>())
+@@ -1706,7 +1709,21 @@ impl Session {
+                 &self.capabilities,
+                 &self.state,
+                 command,
+-                |this, result, cx| {
++                move |this, result, cx| {
++                    // Adapters can reuse frame IDs after a step. A late reply belongs
++                    // to the old stop even if the new snapshot has that same ID.
++                    if this.is_session_terminated
++                        || (generation != this.snapshot_generation
++                            && [
++                                TypeId::of::<ThreadsCommand>(),
++                                TypeId::of::<StackTraceCommand>(),
++                                TypeId::of::<ScopesCommand>(),
++                                TypeId::of::<VariablesCommand>(),
++                            ]
++                            .contains(&TypeId::of::<T>()))
++                    {
++                        return None;
++                    }
+                     process_result(this, result, cx);
+                     None
+                 },
+@@ -1780,6 +1797,10 @@ impl Session {
+     }
+
+     fn invalidate_generic(&mut self) {
++        self.snapshot_generation = self.snapshot_generation.wrapping_add(1);
++        self.invalidate_command_type::<StackTraceCommand>();
++        self.invalidate_command_type::<ScopesCommand>();
++        self.invalidate_command_type::<VariablesCommand>();
+         self.invalidate_command_type::<ModulesCommand>();
+         self.invalidate_command_type::<LoadedSourcesCommand>();
+         self.invalidate_command_type::<ThreadsCommand>();
+@@ -2608,6 +2629,9 @@ impl Session {
+                         return
+                     };
+
++                    if !this.active_snapshot.stack_frames.contains_key(&stack_frame_id) {
++                        return;
++                    }
+                     for scope in scopes.iter().filter(|scope| !scope.expensive) {
+                             this.variables(scope.variables_reference, cx);
+                     }
 diff --git a/crates/project/src/task_inventory.rs b/crates/project/src/task_inventory.rs
 index 1dff2482ad..141c16c42f 100644
 --- a/crates/project/src/task_inventory.rs
@@ -7799,7 +8234,7 @@ index 1dff2482ad..141c16c42f 100644
 @@ -321,6 +321,31 @@ impl Inventory {
          })
      }
- 
+
 +    pub fn configured_tasks_for_worktree(
 +        &self,
 +        worktree: WorktreeId,
@@ -8095,7 +8530,7 @@ index f5af877fca..8195e00919 100644
 +    prelude::*,
 +};
 +use util::ResultExt as _;
- 
+
  use crate::{
      ActionLink, DynamicItem, PROJECT, SettingField, SettingItem, SettingsFieldMetadata,
 @@ -23,6 +32,92 @@ const DEFAULT_STRING: String = String::new();
@@ -8188,7 +8623,7 @@ index f5af877fca..8195e00919 100644
 +        Err(poisoned) => poisoned.into_inner(),
 +    }
 +}
- 
+
  const DEFAULT_AUDIO_OUTPUT: AudioOutputDeviceName = AudioOutputDeviceName(None);
  const DEFAULT_EMPTY_AUDIO_OUTPUT: Option<&AudioOutputDeviceName> = Some(&DEFAULT_AUDIO_OUTPUT);
 @@ -77,11 +172,1920 @@ pub(crate) fn settings_data(cx: &App) -> Vec<SettingsPage> {
@@ -8200,7 +8635,7 @@ index f5af877fca..8195e00919 100644
          developer_page(cx),
      ]
  }
- 
+
 +fn run_zedlink_in_terminal(
 +    action: &'static str,
 +    label: &'static str,
@@ -10140,7 +10575,7 @@ index 56803d65ca..21ae5d0846 100644
 @@ -979,6 +979,73 @@ pub(super) fn make_content(term: &Term<ZedListener>, last_content: &Content) ->
      }
  }
- 
+
 +pub(super) fn styled_content(term: &Term<ZedListener>, max_bytes: usize) -> Vec<(String, Cell)> {
 +    let grid = term.grid();
 +    let mut rows = Vec::new();
@@ -10218,7 +10653,7 @@ index 9d62f87249..d508480e52 100644
 @@ -2520,6 +2520,11 @@ impl Terminal {
          f(renderable_cells(&term))
      }
- 
+
 +    pub fn get_styled_content(&self, max_bytes: usize) -> Vec<(String, Cell)> {
 +        let term = self.term.lock_unfair();
 +        crate::alacritty::styled_content(&term, max_bytes)
@@ -10227,3 +10662,20 @@ index 9d62f87249..d508480e52 100644
      pub fn get_content(&self) -> String {
          let term = self.term.lock_unfair();
          content_text(&term)
+diff --git a/crates/zed/src/main.rs b/crates/zed/src/main.rs
+index e9ae5831e5..0edd493bbc 100644
+--- a/crates/zed/src/main.rs
++++ b/crates/zed/src/main.rs
+@@ -501,7 +501,11 @@ fn main() {
+
+         release_channel::init(app_version, cx);
+         let release_channel = ReleaseChannel::global(cx);
+-        cx.set_app_identity(release_channel.app_id(), release_channel.display_name());
++        if std::env::var_os("ZEDLINK_DESKTOP").as_deref() == Some(std::ffi::OsStr::new("1")) {
++            cx.set_app_identity("dev.zedlink.desktop", "ZedLink Desktop");
++        } else {
++            cx.set_app_identity(release_channel.app_id(), release_channel.display_name());
++        }
+         gpui_tokio::init(cx);
+         if let Some(app_commit_sha) = app_commit_sha {
+             AppCommitSha::set_global(app_commit_sha, cx);

@@ -2,6 +2,7 @@
 """Loopback OpenAI Chat Completions fixture for disposable Zed profiles only."""
 import argparse
 import json
+import os
 import threading
 import time
 import uuid
@@ -82,6 +83,8 @@ class Handler(BaseHTTPRequestHandler):
                for message in current_turn if message.get("role") == "user"
                for part in message.get("content") or []):
             case, pieces, pause = "image", ["Fixture received image."], 0
+        elif "ZEDLINK_FIXTURE_REVIEW" in serialized and FIXTURE_ROOT and not has_tool_result:
+            case, pieces, pause = "approval", [], 0
         elif "ZEDLINK_FIXTURE_APPROVAL" in serialized and has_tool_result:
             case, pieces, pause = "approval_followup", ["Sentinel operation resolved."], 0
         elif "ZEDLINK_FIXTURE_APPROVAL" in serialized and FIXTURE_ROOT and "terminal" in names:
@@ -113,10 +116,16 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if case == "approval":
                 command = "python3 -c 'from pathlib import Path; Path(\"approval_sentinel.txt\").write_text(\"approved\")'"
+                if os.getenv("ZEDLINK_TEST_REVIEW") == "1":
+                    command += " && python3 -c 'print(\"output-marker\\n\" * 2400)'"
                 arguments = json.dumps({"command": command, "cd": str(FIXTURE_ROOT), "timeout_ms": 5000})
+                operation = "terminal"
+                if "ZEDLINK_FIXTURE_REVIEW" in serialized:
+                    operation = "write_file"
+                    arguments = json.dumps({"path": FIXTURE_ROOT.name + "/review.txt", "content": "agent edit\n"})
                 event = {"choices": [{"index": 0, "delta": {"tool_calls": [
                     {"index": 0, "id": "zedlink-fixture-" + uuid.uuid4().hex,
-                     "function": {"name": "terminal", "arguments": arguments}}
+                     "function": {"name": operation, "arguments": arguments}}
                 ]}, "finish_reason": None}], "usage": None}
                 self.wfile.write(b"data: " + json.dumps(event).encode() + b"\n\n")
                 self.wfile.flush()

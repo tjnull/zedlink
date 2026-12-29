@@ -114,7 +114,7 @@ def running(command, **kwargs):
 
 
 @contextmanager
-def paired_gateway(directory, endpoint):
+def paired_gateway(directory, endpoint, *, dual_route=False):
     from test_gateway_transport import BINARY, admin, http
     from test_native_agent_smoke import until
 
@@ -128,17 +128,27 @@ def paired_gateway(directory, endpoint):
     with socket.socket() as candidate:
         candidate.bind(("127.0.0.1", 0))
         port = candidate.getsockname()[1]
+        if dual_route:
+            with socket.socket() as alternate:
+                alternate.bind(("127.0.0.1", 0))
+                second_port = alternate.getsockname()[1]
     origin = f"https://localhost:{port}"
-    with running(
-        [BINARY, "serve", f"127.0.0.1:{port}", cert, key, endpoint, state]
-    ):
+    command = [BINARY, "serve", f"127.0.0.1:{port}", cert, key, endpoint, state]
+    if dual_route:
+        import zedlink_manager as manager
+        routes = [dict(id=name, enabled=True, bind=f"127.0.0.1:{number}",
+                       cert=str(cert), key=str(key), url=f"https://localhost:{number}")
+                  for name, number in [("primary", port), ("backup", second_port)]]
+        manifest = manager.write_listener_file(dict(state_dir=directory, routes=routes))
+        command = [BINARY, "serve-routes", manifest, endpoint, state]
+    with running(command):
         until(lambda: (state / "admin.sock").exists() and Path(endpoint).exists())
         code = admin(state, "pair-short-code")["code"]
         status, device = http(origin, context, "/v1/pair", "POST", {"code": code, "device_name": "Disposable review test"})
         assert status == 200
 
         peer = None
-        def paired(method, params=None, request_id=None, target=None, *, other_device=False):
+        def paired(method, params=None, request_id=None, target=None, *, other_device=False, backup=False):
             nonlocal peer
             if other_device and peer is None:
                 code = admin(state, "pair-short-code")["code"]
@@ -147,7 +157,10 @@ def paired_gateway(directory, endpoint):
             request = {"version": 1, "request_id": request_id or str(uuid.uuid4()), "method": method, "params": params or {}}
             if target is not None:
                 request["target_id"] = target
-            status, reply = http(origin, context, "/v1/rpc", "POST", request, (peer if other_device else device)["token"])
+            if backup:
+                assert dual_route
+            selected = routes[1]["url"] if backup else origin
+            status, reply = http(selected, context, "/v1/rpc", "POST", request, (peer if other_device else device)["token"])
             if status == 403 and reply.get("error") == "DEVICE_READ_ONLY":
                 raise RuntimeError(method + ": DEVICE_READ_ONLY")
             assert status == 200 and reply["request_id"] == request["request_id"]
@@ -161,6 +174,9 @@ def paired_gateway(directory, endpoint):
         paired.set_access = set_access
         paired.origin, paired.state = origin, state
         paired.gateway_id = http(origin, context, "/v1/gateway")[1]["gateway_id"]
+        assert paired.gateway_id == device["gateway_id"]
+        if dual_route:
+            assert http(routes[1]["url"], context, "/v1/gateway")[1]["gateway_id"] == paired.gateway_id
         yield paired
 
 

@@ -67,7 +67,7 @@ async fn frame(path: &Path) -> Result<Vec<u8>> {
     }
     validate_probe_socket(path)?;
     let mut data = Vec::new();
-    UnixStream::connect(path)
+    connect_local(path)
         .await?
         .take(MAX_JPEG + 1)
         .read_to_end(&mut data)
@@ -128,7 +128,7 @@ async fn interact(path: &Path, command: Value) -> Result<Value> {
         bail!("invalid socket");
     }
     validate_probe_socket(path)?;
-    let mut socket = UnixStream::connect(path).await?;
+    let mut socket = connect_local(path).await?;
     socket.write_all(format!("{command}\n").as_bytes()).await?;
     let mut response = Vec::new();
     socket.take(1_500_001).read_to_end(&mut response).await?;

@@ -26,6 +26,7 @@ struct ConnectionsView: View {
     @Environment(\.scenePhase) private var scenePhase
     @StateObject private var diagnostics = ConnectionDiagnostics()
     @State private var showingAdd = false
+    @State private var opening: DesktopWorkspace?
     @State private var path: [UUID] = []
     @Binding var draft: ConnectionDraft
 
@@ -81,6 +82,12 @@ struct ConnectionsView: View {
                 ConnectionDetailView(profileID: id, diagnostics: diagnostics)
             }
             .sheet(isPresented: $showingAdd) { AddConnectionView(draft: $draft) }
+            .alert(item: $opening) { item in
+                Alert(title: Text("Open \(item.name) on the desktop?"),
+                      message: Text("Complete any sign-in or workspace trust prompts in Zed. Threads stay private until shared."),
+                      primaryButton: .default(Text("Open")) { Task { await session.openDesktop(item) } },
+                      secondaryButton: .cancel())
+            }
         }
         .onChange(of: current) { _, _ in diagnostics.resetChecks() }
         .onChange(of: session.targetID) { _, _ in diagnostics.resetChecks() }
@@ -128,6 +135,26 @@ struct ConnectionsView: View {
             .accessibilityIdentifier("check-connection")
         }
         .listRowBackground(ZLTheme.surface)
+
+        if selected && !session.readOnly && !session.desktopProjects.isEmpty {
+            Section("Open on desktop") {
+                ForEach(session.desktopProjects) { item in
+                    Button {
+                        opening = item
+                    } label: {
+                        HStack {
+                            Label(item.name, systemImage: "folder")
+                            Spacer()
+                            Text(item.kind == "ssh" ? "SSH" : item.kind == "container" ? "Dev Container" : "Local")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                if !session.desktopMessage.isEmpty {
+                    Text(session.desktopMessage).font(.footnote).foregroundStyle(.secondary)
+                }
+            }
+        }
 
         if selected && !session.targets.isEmpty {
             Section("Workspaces") {

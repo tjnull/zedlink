@@ -3968,11 +3968,13 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "socket2",
  "subtle",
  "tokio",
  "url",
  "uuid",
  "web-push",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

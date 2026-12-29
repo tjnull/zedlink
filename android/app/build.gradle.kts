@@ -17,10 +17,10 @@ android {
         applicationId = "dev.zedlink.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 28
-        versionName = "0.2.26"
+        versionCode = 33
+        versionName = "0.2.31"
         if (withFirebase) firebaseResources.forEach { (key, value) -> resValue("string", key, requireNotNull(value)) }
-        buildConfigField("String", "UI_REVISION", "\"2026.12.27.4\"")
+        buildConfigField("String", "UI_REVISION", "\"2026.12.27.9\"")
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
     buildTypes {

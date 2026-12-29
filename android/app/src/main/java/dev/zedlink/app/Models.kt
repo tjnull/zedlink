@@ -135,9 +135,11 @@ data class NativeElicitation(
     val id: String, val message: String, val url: String?, val fields: List<NativeElicitationField>,
 )
 data class NativeQueueEntry(val id: Int, val preview: String, val steer: Boolean)
+data class DesktopWorkspace(val id: String, val name: String, val kind: String)
+
 data class NativeEditReview(
     val changedFiles: Int, val linesAdded: Int, val linesRemoved: Int,
-    val threadId: String, val instanceId: String, val epoch: String, val sequence: Int,
+    val threadId: String, val instanceId: String, val epoch: String, val sequence: Int, val undoToken: String? = null,
 ) {
     fun matches(snapshot: ThreadSnapshot?) = snapshot != null && snapshot.threadId == threadId &&
         snapshot.instanceId == instanceId && snapshot.epoch == epoch && snapshot.lastSequence == sequence
@@ -166,7 +168,7 @@ data class NativeSubagent(val id: String, val title: String, val status: String,
 data class NativeProjectFile(val id: String, val kind: String, val size: Int?)
 data class NativeChange(val id: String, val status: String, val staging: String)
 data class NativeEntryMeta(val kind: String, val callId: String?, val elicitationId: String?,
-    val imageIds: List<String> = emptyList()) {
+    val imageIds: List<String> = emptyList(), val outputAvailable: Boolean = false) {
     companion object {
         fun page(value: org.json.JSONArray?, count: Int): List<NativeEntryMeta?> {
             if (value == null || value.length() != count) return List(count) { null }
@@ -177,7 +179,7 @@ data class NativeEntryMeta(val kind: String, val callId: String?, val elicitatio
                         row.optJSONArray("image_ids")?.let { ids ->
                             (0 until ids.length()).mapNotNull { ids.opt(it) as? String }
                                 .filter { it.toULongOrNull() != null }.distinct()
-                        }.orEmpty())
+                        }.orEmpty(), row.optBoolean("output_available"))
                 }
             }
         }

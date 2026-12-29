@@ -1923,6 +1923,12 @@ private struct SessionRow: View {
                     }
                 }
             }
+            if live, session.capabilities.contains("thread.tool_output"),
+               let meta, meta.outputAvailable, let call = meta.callID {
+                ToolOutputReader(call: call, scope: session.operationScope)
+                    .id(session.operationScope + [call])
+                    .padding(.horizontal, 16)
+            }
             if live, session.capabilities.contains("thread.image"), let meta, !meta.imageIDs.isEmpty {
                 ImageGrid(images: RemoteImage.entries(meta.imageIDs, index: index, scope: session.operationScope))
                     .padding(.horizontal, 16).padding(.bottom, 10)
@@ -2544,9 +2550,36 @@ private struct ConversationSearchSheet: View {
     }
 }
 
+private struct ToolOutputReader: View {
+    let call: String
+    let scope: [String]
+    @EnvironmentObject private var session: SessionManager
+    @State private var output: String?
+    @State private var loading = false
+    @State private var failed = false
+
+    var body: some View {
+        if let output {
+            DisclosureGroup("Tool output") {
+                Text(verbatim: output.isEmpty ? "No text output" : output)
+                    .font(.caption.monospaced()).textSelection(.enabled)
+            }
+        } else {
+            Button(loading ? "Loading…" : failed ? "Retry loading output" : "Load tool output") {
+                loading = true
+                Task {
+                    defer { loading = false }
+                    do { output = try await session.toolOutput(call, scope: scope) }
+                    catch { failed = true }
+                }
+            }.disabled(loading).frame(minHeight: 44)
+        }
+    }
+}
+
 private extension NativeEditReview {
     var summary: String {
-        "Review edits · \(changedFiles) \(changedFiles == 1 ? "file" : "files") · +\(linesAdded) −\(linesRemoved)"
+        changedFiles == 0 && undoToken != nil ? "Undo rejected edits" : "Review edits · \(changedFiles) \(changedFiles == 1 ? "file" : "files") · +\(linesAdded) −\(linesRemoved)"
     }
 }
 
@@ -2556,8 +2589,13 @@ private struct AgentEditDecisions: View {
 
     var body: some View {
         HStack {
-            Button("Reject all", role: .destructive) { Task { await session.resolveEditReview(review, action: "reject_all") } }
-            Button("Keep all") { Task { await session.resolveEditReview(review, action: "keep_all") } }
+            if review.changedFiles > 0 {
+                Button("Reject all", role: .destructive) { Task { await session.resolveEditReview(review, action: "reject_all") } }
+                Button("Keep all") { Task { await session.resolveEditReview(review, action: "keep_all") } }
+            }
+            if review.undoToken != nil {
+                Button("Undo rejection") { Task { await session.resolveEditReview(review, action: "undo_reject") } }
+            }
         }
         .buttonStyle(.bordered)
         .disabled(session.state != .live || !review.matches(session.snapshot) || !session.capabilities.contains("thread.edit_review.respond"))

@@ -116,12 +116,14 @@ def main() -> None:
             "connection_bind": "127.0.0.1:44680",
             "connection_url": "https://localhost:44680",
         })
-        updated = manager.update_connection_from_settings(data, connection_settings)
+        with patch.object(manager, "certificate_health", return_value=(True, "settings fixture")):
+            updated = manager.update_connection_from_settings(data, connection_settings)
         assert updated["primary_route_id"] == "loopback-two"
         assert len(updated["routes"]) == 2
         assert updated["routes"][1]["provider"] == "ssh-local"
         connection_settings["zedlink"]["connection_id"] = "fixture"
-        selected = manager.select_connection_from_settings(updated, connection_settings)
+        with patch.object(manager, "certificate_health", return_value=(True, "settings fixture")):
+            selected = manager.select_connection_from_settings(updated, connection_settings)
         assert selected["primary_route_id"] == "fixture"
         connection_settings["zedlink"].update({
             "connection_provider": "ssh-local",
@@ -129,7 +131,9 @@ def main() -> None:
         })
         prepared = manager.prepare_connection_settings(data, connection_settings)
         assert prepared["zedlink"]["connection_bind"] == "127.0.0.1:44680"
-        assert prepared["zedlink"]["connection_tls_private_key"] == str(root / "key.pem")
+        assert prepared["zedlink"]["connection_tls_private_key"] == ""
+        assert prepared["zedlink"]["connection_tls_certificate"] == ""
+        assert prepared["zedlink"]["connection_url"] == "https://localhost:44680"
         connection_settings["zedlink"]["connection_origin_tls_name"] = "stale.example.test"
         assert "origin_tls_name" not in manager.connection_route_from_settings(connection_settings)
         connection_settings["zedlink"]["connection_bind"] = "8.8.8.8:44680"
@@ -141,16 +145,17 @@ def main() -> None:
             raise AssertionError("public listener was accepted")
 
         checked_settings = {"zedlink": {"connection_id": "fixture"}}
-        response = SimpleNamespace(stdout=json.dumps({"gateway_id": "gateway-fixture"}))
+        response = {"host_ready": True, "checks": []}
         with patch.object(manager, "admin", return_value={"gateway_id": "gateway-fixture"}), \
-             patch.object(manager.subprocess, "run", return_value=response) as request:
+             patch.object(manager, "endpoint_check", return_value=response) as request:
             result = manager.check_selected_connection(data, checked_settings)
         assert "trusted TLS, HTTPS, and gateway identity" in result
-        assert request.call_args.args[0][-1] == "https://localhost:44679/v1/gateway"
+        assert request.call_args.args[0]["url"] == "https://localhost:44679"
+        assert request.call_args.args[1] == "gateway-fixture"
 
-        mismatch = SimpleNamespace(stdout=json.dumps({"gateway_id": "other-gateway"}))
+        mismatch = {"host_ready": False, "checks": [{"status": "fail", "detail": "endpoint belongs to a different ZedLink gateway"}]}
         with patch.object(manager, "admin", return_value={"gateway_id": "gateway-fixture"}), \
-             patch.object(manager.subprocess, "run", return_value=mismatch):
+             patch.object(manager, "endpoint_check", return_value=mismatch):
             try:
                 manager.check_selected_connection(data, checked_settings)
             except ValueError as error:

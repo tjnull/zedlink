@@ -538,6 +538,22 @@ def exercise(root):
                 result = paired(first, "notifications.inbox")["result"]
                 assert result["read"] == first_read and result["preferences"] == prefs
                 assert result["silenced"] == [completions[other["id"]]["id"]]
+                def restrict_to_first():
+                    assert admin(state / "gateway", "device-policy", device["device_id"],
+                                 "only:" + first["id"], "never")["updated"]
+
+                restrict_to_first()
+                scoped = paired(first, "notifications.inbox")["result"]
+                assert scoped["events"] == [completions[first["id"]]]
+                assert scoped["read"] == first_read and scoped["silenced"] == []
+                assert scoped["preferences"] == dict(prefs, muted=[])
+                forbidden = dict(request, method="notifications.update", params={"preferences": prefs})
+                assert http(origin, context, "/v1/rpc", "POST", forbidden, device["token"])[0] == 400
+                assert paired(first, "notifications.update", {"preferences": scoped["preferences"]})["result"]["updated"]
+                assert admin(state / "gateway", "device-policy", device["device_id"], "all", "never")["updated"]
+                restored = paired(first, "notifications.inbox")["result"]
+                assert restored["preferences"] == prefs and restored["events"] == alerts
+                print("PASS scoped device sees only its project and preserves hidden notification preferences")
                 bad = dict(request, method="notifications.update", params={"preferences": dict(prefs, quiet_start=24)})
                 assert http(origin, context, "/v1/rpc", "POST", bad, device["token"])[0] == 400
                 browser_switch(origin, state / "gateway", device["gateway_id"], other["id"], None, completions)
@@ -546,6 +562,7 @@ def exercise(root):
                 until(lambda: inbox() == [completions[first["id"]]])
                 print("PASS authenticated multi-project alert inbox, matching native epochs, deduplication and exposure filtering")
 
+                restrict_to_first()
                 assert admin(state / "gateway", "shutdown")["stopping"]
                 assert gateway.wait(timeout=10) == 0
                 exact = [completions[first["id"]]]
@@ -559,6 +576,10 @@ def exercise(root):
                             return False
 
                     until(gateway_ready)
+                    assert [t["target_id"] for t in overview()] == [first["id"]]
+                    assert paired(first, "notifications.inbox")["result"]["preferences"] == dict(prefs, muted=[])
+                    assert admin(state / "gateway", "device-policy", device["device_id"], "all", "never")["updated"]
+                    print("PASS device project limits survived gateway restart")
                     until(lambda: inbox() == exact)
                     time.sleep(2.2)
                     assert inbox() == exact

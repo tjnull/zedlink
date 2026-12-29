@@ -20,6 +20,107 @@ from test_native_fixture import rpc
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def check_review(paired, scope, project):
+    def read(method, **extra):
+        return paired(method, {**scope, **extra})
+    def expect(code, method, **extra):
+        try:
+            read(method, **extra)
+        except RuntimeError as exc:
+            assert code in str(exc), exc
+        else:
+            raise AssertionError("Unexpected success " + method)
+    full = read("thread.snapshot")
+    small = read("thread.snapshot", compact_tools=True)
+    calls = [m for m in small["entries_meta"] if m.get("output_available")]
+    assert calls
+    call = calls[-1]["call_id"]
+    result = read("thread.tool_output", call_id=call)
+    assert result["call_id"] == call and result["text"] and len(result["text"].encode()) <= 65536
+    assert result["text"].count("output-marker") > 1
+    assert len(json.dumps(full)) > len(json.dumps(small)) + 1024
+    target = paired("instance.list")["default_target_id"]
+    for compact, expected in ((True, small), (False, full)):
+        resumed = paired("session.resume", dict(scope, compact_tools=compact), target=target)
+        assert resumed["snapshot"]["entries_markdown"] == expected["entries_markdown"]
+    history = read("thread.history", compact_tools=True, before_entry_index=small["entry_end_index"])
+    assert any(row.get("call_id") == call and row.get("output_available") for row in history["entries_meta"])
+    assert "output-marker\\noutput-marker" not in json.dumps(history)
+    paired.set_access("view")
+    try:
+        assert read("thread.tool_output", call_id=call) == result
+        expect("DEVICE_READ_ONLY", "thread.edit_review.respond", action="undo_reject")
+    finally:
+        paired.set_access("control")
+    expect("TOOL_NOT_FOUND", "thread.tool_output", call_id="missing")
+    expect("INSTANCE_UNAVAILABLE", "thread.tool_output", call_id=call, epoch="stale")
+    print("PASS paired tool output, snapshot bytes", len(json.dumps(full)), "compact", len(json.dumps(small)))
+    if os.getenv("ZEDLINK_TEST_PERF") == "1":
+        elapsed = {False: [], True: []}
+        for index in range(30):
+            for compact in (bool(index % 2), not bool(index % 2)):
+                start = time.perf_counter()
+                page = read("thread.snapshot", compact_tools=compact)
+                elapsed[compact].append(1000 * (time.perf_counter() - start))
+                for field in ("thread_id", "epoch", "instance_id", "last_sequence", "entry_end_index"):
+                    assert page[field] == full[field]
+        for compact, times in elapsed.items():
+            times.sort()
+            print("30 paired snapshot reads, compact=%s, p50 %.1f ms, p95 %.1f ms" %
+                  (compact, times[14], times[28]))
+    if os.getenv("ZEDLINK_TEST_BROWSER_WORKSPACE") == "1":
+        browser_output(paired, scope["thread_id"], call)
+    path = project / "review.txt"
+    read("thread.send", text="ZEDLINK_FIXTURE_REVIEW")
+    def edit():
+        approvals = read("thread.approvals")["approvals"]
+        if approvals:
+            item = approvals[0]
+            read("approval.respond", approval_id=item["approval_id"], turn_id=item["turn_id"], decision="approve_once")
+        return path.read_text() == "agent edit\n" and read("thread.snapshot")["status"] == "Idle"
+    until(edit)
+    until(lambda: read("thread.edit_review")["pending"])
+    method = "thread.edit_review.respond"
+    read(method, action="reject_all", expected_last_sequence=read("thread.snapshot")["last_sequence"])
+    until(lambda: path.read_text() == "original\n")
+    token = read("thread.edit_review")["undo_token"]
+    assert token
+    undo = dict(action="undo_reject", expected_last_sequence=read("thread.snapshot")["last_sequence"])
+    expect("STALE_SEQUENCE", method, **undo, undo_token="stale")
+    args = dict(scope, **undo, undo_token=token)
+    request_id = str(uuid.uuid4())
+    paired(method, args, request_id)
+    until(lambda: path.read_text() == "agent edit\n")
+    paired(method, args, request_id)
+    assert not read("thread.edit_review")["undo_token"]
+    print("PASS paired reject, stale undo refusal, restored disk contents and replay")
+
+
+def browser_output(paired, thread, call):
+    from test_gateway_transport import webdriver, FirefoxOptions, FirefoxService, WebDriverWait, By, admin
+    from urllib.parse import quote
+    options = FirefoxOptions()
+    options.add_argument("-headless")
+    options.accept_insecure_certs = True
+    options.set_preference("network.proxy.type", 0)
+    with webdriver.Firefox(service=FirefoxService("/usr/bin/geckodriver"), options=options) as browser:
+        wait = WebDriverWait(browser, 15)
+        browser.get(paired.origin + "/?thread=" + quote(thread) + "#gateway=" + paired.gateway_id)
+        wait.until(lambda d: d.find_element(By.ID, "gateway-id").text == paired.gateway_id)
+        browser.find_element(By.ID, "pair-code").send_keys(admin(paired.state, "pair-short-code")["code"])
+        browser.find_element(By.ID, "pair-button").click()
+        def entry():
+            return next((a for a in browser.find_elements(By.CSS_SELECTOR, "[data-output]")
+                         if a.get_attribute("data-output") == call), None)
+        article = wait.until(lambda _: entry())
+        assert "output-marker\noutput-marker" not in article.get_attribute("textContent")
+        article.find_element(By.CSS_SELECTOR, ".tool-details summary").click()
+        wait.until(lambda d: next((button for button in entry().find_elements(By.TAG_NAME, "button")
+                                  if button.text == "Load tool output"), None)).click()
+        wait.until(lambda _: "output-marker\noutput-marker" in entry().get_attribute("textContent"))
+        print("PASS Firefox loaded the selected native tool output on demand")
+
+
 def until(check, timeout=30):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -155,7 +256,7 @@ def image_round_trip(paired, scope):
         request = str(uuid.uuid4())
         params = {**scope, "text": caption, "uploads": [upload]}
         first = paired("thread.send", params, request)
-        assert paired("thread.send", params, request) == first
+        assert paired("thread.send", params, request, backup=True) == first
         def received():
             snapshot = paired("thread.snapshot", scope)
             return snapshot if model.COUNTERS["image"] > before and snapshot["status"] == "Idle" else None
@@ -165,19 +266,22 @@ def image_round_trip(paired, scope):
         images = [(i, row["image_ids"]) for i, row in enumerate(result["entries_meta"]) if row and row.get("image_ids")]
         assert len(images) == (2 if caption else 1)
         index, ids = images[-1]
-        receipt = paired("request.status", {**scope, "original_request_id": request})
+        lookup = {**scope, "original_request_id": request}
+        receipt = paired("request.status", lookup, backup=True)
+        assert paired("request.status", lookup, backup=True, other_device=True)["known"] is False
         assert receipt["known"] and receipt["thread_id"] == scope["thread_id"]
         assert receipt["submission_accepted"] is True
         assert receipt["native_request_id"].endswith(":" + request) and receipt["entry_index"] == index
         target, = paired("instance.list")["targets"]
         resume = {**scope, "pending_request_id": request}
-        assert paired("session.resume", resume, target=target["target_id"])["pending_status"] == receipt
+        assert paired("session.resume", resume, target=target["target_id"], backup=True)["pending_status"] == receipt
         unknown = paired("session.resume", {**resume, "pending_request_id": str(uuid.uuid4())},
                          target=target["target_id"])["pending_status"]
         assert unknown["known"] is False and unknown["outcome"] == "unknown"
         assert model.COUNTERS["image"] == before + 1
         returned = paired("thread.image", {**scope, "entry_index": index, "image_id": ids[0]})
         assert base64.b64decode(returned["data"]) == jpeg.getvalue()
+    print("PASS same device across two TLS routes, one native submission per ID and independent peer receipts")
     print("PASS: image-only and captioned JPEG cross paired HTTPS to native Zed and loopback model once each, with transcript retrieval")
 
 
@@ -334,6 +438,7 @@ def main():
     fixture = Path(tempfile.mkdtemp(prefix='zedlink-native-agent-smoke-'))
     project, profile, probe = (fixture / name for name in ('project', 'profile', 'probe'))
     project.mkdir()
+    (project / "review.txt").write_text("original\n")
     (project / 'aaa').mkdir()
     for index in range(1005):
         (project / 'aaa' / f'{index:04d}.txt').write_text('bounded listing fixture')
@@ -489,6 +594,16 @@ def main():
             else:
                 raise AssertionError('Unsafe directory access was accepted')
             print('PASS: native per-folder browsing beyond global limit, file contents and hidden/traversal/symlink exclusions')
+            if os.environ.get("ZEDLINK_TEST_BROWSER_STOP") == "1":
+                from test_acp_chat_review import paired_gateway
+                directory = fixture / "browser-stop"
+                directory.mkdir(mode=0o700)
+                with paired_gateway(directory, socket_path) as paired:
+                    subprocess.run(["python3", str(ROOT / "tools/test_real_browser_cancel.py"),
+                                    "--base-url", paired.origin, "--gateway-id", paired.gateway_id,
+                                    "--state-dir", paired.state, "--socket", socket_path,
+                                    "--fixture-url", url, "--disposable-localhost"], check=True, timeout=75)
+                return
             for script in ['test_native_fixture.py', 'test_native_cancel.py']:
                 if script == 'test_native_cancel.py':
                     until(lambda: rpc(socket_path, 'thread.snapshot', identity)['status'] == 'Idle', timeout=30)
@@ -539,7 +654,9 @@ def main():
             print('PASS: native creation selects the new thread once and replay preserves desktop selection')
             if os.environ.get('ZEDLINK_TEST_IMAGES') == '1':
                 from test_acp_chat_review import paired_gateway
-                with paired_gateway(fixture, socket_path) as paired:
+                with paired_gateway(fixture, socket_path, dual_route=True) as paired:
+                    if os.environ.get("ZEDLINK_TEST_REVIEW") == "1":
+                        check_review(paired, identity, project)
                     image_round_trip(paired, {**base, 'thread_id': second})
                     if workspace_test:
                         workspace_round_trip(paired, identity, project, probe)

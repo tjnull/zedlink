@@ -285,6 +285,11 @@ def main() -> None:
     state_dir = args.state_dir.resolve(strict=True)
     mode = choose_mode(args.mode)
     identity_response = admin(binary, state_dir, "devices")
+    listeners = identity_response.get("listeners", [])
+    configured = [row for row in listeners if row.get("url")]
+    if configured and not any(row.get("bound") is True and row["url"].rstrip("/") == args.url.rstrip("/")
+                              for row in configured):
+        raise SystemExit("The selected HTTPS listener is unavailable. Check the route and port before pairing.")
     identity = identity_response.get("gateway_id")
     if not isinstance(identity, str):
         raise SystemExit(
