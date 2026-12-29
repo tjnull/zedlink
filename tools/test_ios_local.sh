@@ -45,12 +45,7 @@ case "$mode" in
   build)
     xcodebuild "${arguments[@]}" -destination 'generic/platform=iOS Simulator' build-for-testing
     app="$derived_data/Build/Products/Debug-iphonesimulator/ZedLink.app"
-    for bundle in PlugIns/ZedLinkActivity.appex PlugIns/ZedLinkShare.appex Watch/ZedLinkWatch.app; do
-      [[ -f "$app/$bundle/Info.plist" ]] || { echo "Missing $bundle" >&2; exit 1; }
-    done
-    phone_id="$(plutil -extract CFBundleIdentifier raw "$app/Info.plist")"
-    companion="$(plutil -extract WKCompanionAppBundleIdentifier raw "$app/Watch/ZedLinkWatch.app/Info.plist")"
-    [[ "$phone_id" == "$companion" ]] || { echo 'Watch companion bundle ID mismatch' >&2; exit 1; }
+    python3 tools/test_ios_companions.py "$app"
     ;;
   unit)
     xcodebuild "${arguments[@]}" -destination "$destination" -parallel-testing-enabled NO -only-testing:ZedLinkTests test

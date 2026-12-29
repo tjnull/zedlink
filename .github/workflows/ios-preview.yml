@@ -53,12 +53,15 @@ jobs:
             -only-testing:ZedLinkUITests/OnboardingUITests \
             -only-testing:ZedLinkUITests/SessionsPreviewUITests CODE_SIGNING_ALLOWED=NO test \
             | awk '/Test (Case|Suite)|Executed [0-9]+ tests|warning:|error:|TEST (SUCCEEDED|FAILED)/ {print; fflush()}'
-      - name: Verify embedded Live Activity
+      - name: Verify embedded Live Activity, Share extension and Watch app
         if: ${{ !cancelled() }}
         run: |
           app=/tmp/zedlink-preview-derived/Build/Products/Debug-iphonesimulator/ZedLink.app
-          test "$(plutil -extract NSSupportsLiveActivities raw "$app/Info.plist")" = true
-          test "$(plutil -extract NSExtension.NSExtensionPointIdentifier raw "$app/PlugIns/ZedLinkActivity.appex/Info.plist")" = com.apple.widgetkit-extension
+          if [[ ! -x "$app/ZedLink" && "${{ job.status }}" == failure ]]; then
+            echo "Compilation failed before producing a simulator app. Skipping bundle inspection."
+            exit 0
+          fi
+          python3 tools/test_ios_companions.py "$app"
       - name: Export UI test screenshots
         if: always()
         run: |

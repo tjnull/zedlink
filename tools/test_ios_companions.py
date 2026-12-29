@@ -1,13 +1,45 @@
-"""Check XcodeGen inputs with PyYAML. This does not build or sign any app."""
+"""Check XcodeGen inputs with PyYAML or verify a compiled simulator .app."""
 import json
 import plistlib
 import struct
+import sys
 from pathlib import Path
 
-import yaml
+
+def verify_bundle(app):
+    def product(bundle):
+        with (bundle / "Info.plist").open("rb") as file:
+            info = plistlib.load(file)
+        if not (bundle / info["CFBundleExecutable"]).is_file():
+            raise ValueError(f"Missing executable in {bundle.name}")
+        return info
+
+    phone = product(app)
+    if phone.get("NSSupportsLiveActivities") is not True:
+        raise ValueError("The phone app does not declare Live Activities")
+    identifier = phone["CFBundleIdentifier"]
+    for location, suffix, point in (
+        ("PlugIns/ZedLinkActivity.appex", ".activity", "com.apple.widgetkit-extension"),
+        ("PlugIns/ZedLinkShare.appex", ".share", "com.apple.share-services"),
+        ("Watch/ZedLinkWatch.app", ".watchkitapp", None),
+    ):
+        info = product(app / location)
+        if info["CFBundleIdentifier"] != identifier + suffix:
+            raise ValueError(f"Bundle ID mismatch in {location}")
+        for key in ("CFBundleVersion", "CFBundleShortVersionString"):
+            if info[key] != phone[key]:
+                raise ValueError(f"{key} mismatch in {location}")
+        if point:
+            if info["NSExtension"]["NSExtensionPointIdentifier"] != point:
+                raise ValueError(f"Wrong extension point in {location}")
+        elif info.get("WKCompanionAppBundleIdentifier") != identifier:
+            raise ValueError("Watch companion bundle ID mismatch")
+        print(f"PASS embedded {location} build {info['CFBundleVersion']}")
 
 
-def main():
+def verify_sources():
+    import yaml
+
     root = Path(__file__).resolve().parents[1] / "ios"
     config = yaml.safe_load((root / "project.yml").read_text())
     targets = config["targets"]
@@ -62,4 +94,9 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    if len(sys.argv) == 1:
+        verify_sources()
+    elif len(sys.argv) == 2:
+        verify_bundle(Path(sys.argv[1]))
+    else:
+        sys.exit("Usage: python3 tools/test_ios_companions.py [path/to/ZedLink.app]")
