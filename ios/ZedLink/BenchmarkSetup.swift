@@ -42,56 +42,79 @@ struct BenchmarkSetupPicker: View {
         session.targets.first { $0.id == session.targetID }?.displayName(in: session.targets) ?? "Workspace"
     }
 
+    // Selecting a thread is part of setup. Only a workspace change should close the sheet.
+    private var workspaceScope: [String] { Array(session.operationScope.dropLast()) }
+
     var body: some View {
-        NavigationStack {
-            List {
-                if let choice {
-                    Section {
-                        LabeledContent(choice.group ?? "Provider", value: choice.name)
-                        Button("Change model") { self.choice = nil; error = "" }
-                    } header: { Text("Choose a Zed Agent session") }
-                    footer: { Text("Changing a model affects this conversation on desktop too. You’ll review the test separately.") }
-                } else {
-                    Picker("Browse", selection: $browsingModels) {
-                        Text("Models").tag(true)
-                        Text("Sessions").tag(false)
-                    }.pickerStyle(.segmented)
-                }
-                if session.demoPreview { Text("Demo · Sample data only").font(.footnote).foregroundStyle(.secondary) }
-                if !error.isEmpty { Text(error).font(.footnote).foregroundStyle(ZLTheme.warning) }
-                if loading || applying {
-                    ProgressView(applying ? "Checking desktop setup…" : "Reading desktop models…")
-                } else if browsingModels && choice == nil {
-                    models
-                } else {
-                    sessions
-                }
-            }
-            .zlGroupedList()
-            .disabled(applying)
-            .navigationTitle(workspace).navigationBarTitleDisplayMode(.inline)
-            .searchable(text: $query, prompt: "Model, provider or session")
-            .onChange(of: browsingModels) { _, _ in query = ""; error = "" }
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") { dismiss() }.disabled(applying)
-                }
-            }
-            .confirmationDialog("Change the model in this conversation?", isPresented: Binding(
-                get: { confirming != nil }, set: { if !$0 { confirming = nil } }
-            ), titleVisibility: .visible, presenting: confirming) { thread in
-                Button("Use " + (choice?.name ?? "model")) { apply(thread) }
-            } message: { thread in
-                Text(thread.title + " · " + (choice?.group ?? "") + " · " + (choice?.name ?? ""))
-            }
-            .confirmationDialog("Create a shared Zed Agent session in " + workspace + "?",
-                                isPresented: $creating, titleVisibility: .visible) {
-                Button(choice.map { "Create with " + $0.name } ?? "Create session") { apply(nil) }
-            } message: { Text("Zed will open a new conversation for benchmarks. No prompt will be sent.") }
+        NavigationStack { setupDialogs }
+            .interactiveDismissDisabled(applying)
+            .task { await load() }
+            .onChange(of: workspaceScope) { _, _ in dismiss() }
+    }
+
+    @ViewBuilder private var browseHeader: some View {
+        if let choice {
+            Section {
+                LabeledContent(choice.group ?? "Provider", value: choice.name)
+                Button("Change model") { self.choice = nil; error = "" }
+            } header: { Text("Choose a Zed Agent session") }
+            footer: { Text("Changing a model affects this conversation on desktop too. You’ll review the test separately.") }
+        } else {
+            Picker("Browse", selection: $browsingModels) {
+                Text("Models").tag(true)
+                Text("Sessions").tag(false)
+            }.pickerStyle(.segmented)
         }
-        .interactiveDismissDisabled(applying)
-        .task { await load() }
-        .onChange(of: session.operationScope.dropLast()) { _, _ in dismiss() }
+    }
+
+    @ViewBuilder private var results: some View {
+        if loading || applying {
+            ProgressView(applying ? "Checking desktop setup…" : "Reading desktop models…")
+        } else if browsingModels && choice == nil {
+            models
+        } else {
+            sessions
+        }
+    }
+
+    private var setupList: some View {
+        List {
+            browseHeader
+            if session.demoPreview { Text("Demo · Sample data only").font(.footnote).foregroundStyle(.secondary) }
+            if !error.isEmpty { Text(error).font(.footnote).foregroundStyle(ZLTheme.warning) }
+            results
+        }
+        .zlGroupedList()
+        .disabled(applying)
+        .navigationTitle(workspace).navigationBarTitleDisplayMode(.inline)
+        .searchable(text: $query, prompt: "Model, provider or session")
+        .onChange(of: browsingModels) { _, _ in query = ""; error = "" }
+        .toolbar {
+            ToolbarItem(placement: .cancellationAction) {
+                Button("Cancel") { dismiss() }.disabled(applying)
+            }
+        }
+    }
+
+    private var confirmingModel: Binding<Bool> {
+        Binding(get: { confirming != nil }, set: { if !$0 { confirming = nil } })
+    }
+
+    private var modelDialog: some View {
+        setupList.confirmationDialog("Change the model in this conversation?", isPresented: confirmingModel,
+                                     titleVisibility: .visible, presenting: confirming) { thread in
+            Button("Use " + (choice?.name ?? "model")) { apply(thread) }
+        } message: { thread in
+            Text(verbatim: [thread.title, choice?.group, choice?.name].compactMap { $0 }.joined(separator: " · "))
+        }
+    }
+
+    private var setupDialogs: some View {
+        let title = "Create a shared Zed Agent session in " + workspace + "?"
+        let action = choice.map { "Create with " + $0.name } ?? "Create session"
+        return modelDialog.confirmationDialog(title, isPresented: $creating, titleVisibility: .visible) {
+            Button(action) { apply(nil) }
+        } message: { Text("Zed will open a new conversation for benchmarks. No prompt will be sent.") }
     }
 
     @ViewBuilder private var models: some View {
