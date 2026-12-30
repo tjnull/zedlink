@@ -1,6 +1,16 @@
 import SwiftUI
 import UIKit
 
+enum TerminalDisplay {
+    static let sizes = [12, 15, 18, 21, 24]
+
+    static func zoom(_ current: Int, scale: CGFloat) -> Int {
+        guard scale.isFinite, scale > 0 else { return current }
+        let target = CGFloat(current) * scale
+        return sizes.min { abs(CGFloat($0) - target) < abs(CGFloat($1) - target) } ?? current
+    }
+}
+
 enum TerminalSubmission {
     static let limit = 16 * 1024
 
@@ -100,9 +110,12 @@ struct TerminalComposer: View {
     @Binding var input: String
     let scope: [String]
     let pointSize: CGFloat
+    let immersive: Bool
     @State private var review: Submission?
     @State private var feedback = ""
     @State private var showingKeys = false
+    @State private var showingPad = false
+    @State private var snippets = false
     @State private var liveKeys = false
     @State private var buffer = ""
     @State private var writer: Task<Void, Never>?
@@ -139,12 +152,14 @@ struct TerminalComposer: View {
             }
         }
         .onChange(of: scene) { _, phase in if phase != .active { resetKeyboard() } }
+        .sheet(isPresented: $snippets) { CommandSnippets(scope: scope, draft: $input) }
         .onDisappear { resetKeyboard() }
     }
 
     private func resetKeyboard() {
         writer?.cancel()
         writer = nil
+        showingPad = false
         liveKeys = false
         masked = false
         secret = ""
@@ -152,11 +167,33 @@ struct TerminalComposer: View {
         focused = false
     }
 
+    private var padButton: some View {
+        Button { showingPad.toggle() } label: {
+            Image(systemName: "dpad").frame(width: 44, height: 44)
+        }
+        .accessibilityLabel("Directional pad").accessibilityIdentifier("terminal-pad")
+        .popover(isPresented: $showingPad) {
+            VStack {
+                HStack {
+                    Text("Keys go directly to Zed").font(.caption)
+                    Button { showingPad = false } label: {
+                        Image(systemName: "xmark").frame(width: 44, height: 44)
+                    }.accessibilityLabel("Close directional pad").accessibilityIdentifier("close-terminal-pad")
+                }
+                TerminalPad { label, code in
+                    if liveKeys { enqueue(code) }
+                    else { stage(code, label: label, usesDraft: false) }
+                }.disabled(!canSend && !liveKeys)
+            }.padding(8).presentationCompactAdaptation(.popover)
+        }
+    }
+
     private var liveKeyboard: some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack {
                 Label("Direct · keys go to Zed", systemImage: "bolt.fill").font(.caption.bold()).foregroundStyle(mint)
                 Spacer()
+                padButton
                 Button("Done") { resetKeyboard() }.disabled(writer != nil).frame(minHeight: 44)
             }
             DirectKeyField { key in enqueue(key) }
@@ -219,7 +256,7 @@ struct TerminalComposer: View {
 
     private var draftKeyboard: some View {
         VStack(spacing: 4) {
-            if showingKeys && !compact {
+            if showingKeys && !compact && !immersive {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 6) {
                         key("Tab", suffix: "\t", usesDraft: true)
@@ -230,13 +267,18 @@ struct TerminalComposer: View {
                     }
                 }
             }
-            if !compact {
+            if !compact && !immersive {
                 HStack(spacing: 2) {
                     Button { showingKeys.toggle() } label: {
                         Label("Keys", systemImage: "command").font(.subheadline.bold())
                             .foregroundStyle(showingKeys ? mint : .white).frame(minHeight: 44)
                     }.accessibilityHint("Shows Tab, arrows, control keys and Type only")
+                    padButton
                     Menu {
+                        Button("Workspace snippets", systemImage: "text.badge.plus") {
+                            focused = false
+                            snippets = true
+                        }
                         Button("Direct keys", systemImage: "bolt") { focused = false; liveKeys = true }
                             .disabled(!canSend)
                         Button("Hidden input", systemImage: "eye.slash") { focused = false; masked = true }
@@ -263,7 +305,7 @@ struct TerminalComposer: View {
                             Image(systemName: "xmark.circle").frame(width: 44, height: 44)
                         }.accessibilityLabel("Clear terminal draft").accessibilityIdentifier("clear-terminal-draft")
                     }
-                    VoiceDraftButton(text: $input, scope: scope.joined(separator: "."))
+                    VoiceDraftButton(text: $input, scope: scope.joined(separator: "."), technical: true)
                     if focused { hideKeyboard }
                 }
             }
@@ -272,8 +314,9 @@ struct TerminalComposer: View {
                     .font(.caption).foregroundStyle(.orange)
             }
             HStack(alignment: .bottom, spacing: 6) {
-                if compact { hideKeyboard }
-                else {
+                if immersive || compact { padButton }
+                if compact || (immersive && focused) { hideKeyboard }
+                else if !immersive {
                     Image(systemName: "chevron.right").font(.headline).foregroundStyle(mint)
                         .frame(height: 46).accessibilityHidden(true)
                 }

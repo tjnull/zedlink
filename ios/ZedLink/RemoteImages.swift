@@ -288,6 +288,7 @@ private struct DesktopPreview: View {
                 if frame != nil {
                     HStack(spacing: 6) {
                         Button("Back", systemImage: "chevron.left") { send(["action": "back"]) }
+                        Button("Forward", systemImage: "chevron.right") { send(["action": "forward"]) }
                         Button("Home", systemImage: "house") { send(["action": "home"]) }
                         Spacer()
                         Button("Up", systemImage: "arrow.up") { send(["action": "scroll", "direction": -1]) }

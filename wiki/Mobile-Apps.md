@@ -6,6 +6,41 @@ The SwiftUI and Jetpack Compose apps are native clients for the same ZedLink gat
 
 The [UI assessment below](#ui-assessment-of-zed-mobile) compares ZedLink with another Zed Android companion. The source implementation status and remaining device gates are recorded beneath it.
 
+## iOS workspace tools in development
+
+These features require the updated iOS client. Desktop previews and quota reports also require the matching gateway. They are pending native iOS validation.
+
+### Find and follow work
+
+Open **Home** from Sessions with the house button or ⌘K. Search for a project, machine, agent or conversation across the current connection and monitored machines. Search also matches terminals in the active project. Archived and removed conversations stay hidden.
+
+- **Workspace terminals** opens a terminal full screen. Enable **Show live output** to sample up to three matches every five seconds while Home is active. Each sample shows the last three nonempty lines. Output may contain secrets. Leaving the foreground disables previews.
+- **Model usage & hardware** shows the active conversation's reported token counts and capacity. Host counters require opt-in through `python3 tools/zedlink_manager.py configure-host`. The gateway host can differ from the inference machine. Provider limits appear only for fresh matching reports.
+- **Coordinate agents** holds instructions and up to eight destinations in memory. Confirm a destination to prepare a draft. Review and send from that conversation, then return to Home for the next one. Existing drafts block insertion. Each destination keeps its normal approvals.
+- Tap the speaker beside an assistant reply to read it aloud. Tap again to stop. Playback stops when the reply disappears or the app leaves the foreground.
+
+### Share files and dictate drafts
+
+Use the Share Sheet or **+ → Shared items** in a conversation. Review the content and remove secrets before sending. UTF-8 logs, configs and copyable text PDFs become excerpts of up to 2,800 UTF-8 bytes. The reader accepts files up to 12 MiB and checks up to 20 PDF pages. Scanned and encrypted PDFs need a separate text export. Unused drafts expire on the next inbox check after 24 hours.
+
+Ask Siri to “Draft a message in ZedLink”. The authenticated shortcut accepts an optional destination label. Choose the actual conversation and review the message in Shared items when parked. The shortcut cannot send or approve work.
+
+Enable **Share agent counts with Siri and widgets** in Settings. Ask Siri to “Check agent status in ZedLink” or add the **Agent status** widget. On compatible iOS 26 CarPlay systems, select the car in Settings → General → CarPlay and add the small widget. Only the latest running and attention counts and sample time are shared. The freshness window is 90 seconds. Widget refresh timing depends on iOS. This uses WidgetKit and Siri, with no dedicated in-car app. Provision `group.dev.zedlink.app` for the app, Share extension and widget.
+
+### View a development page or virtual device
+
+Start a publisher on the same Unix host as the gateway. Set `STATE` to the gateway's private directory containing `admin.sock`. Substitute the exposed project ID for `default`. Run only the command for the desired preview.
+
+```sh
+python3 tools/share_localhost.py http://localhost:3000/ --target default --state-dir "$STATE"
+python3 tools/share_simulator.py ios "$SIMULATOR_UDID" --target default --state-dir "$STATE"
+python3 tools/share_simulator.py android emulator-5554 --target default --state-dir "$STATE"
+```
+
+Select a shared conversation and open **Desktop previews** in Home or the conversation menu. Only explicitly published services appear. Pages containing a query or fragment stay out of discovery. Use `--interactive` for a trusted interactive page. Stop each publisher with Ctrl+C. An abrupt kill can leave a stale socket behind.
+
+Virtual devices require Pillow, a loopback Appium server on port 4723 and a booted, disposable device. Use Xcode, simctl and the XCUITest driver on macOS for iOS, or adb and UiAutomator2 for Android. Leave Appium bound to 127.0.0.1. The first paired controller and conversation to open the device claim it until the publisher stops. Viewing is the default. **Adding `--control` allows taps and swipes across the entire virtual device.** Keep personal data and accounts off that device. Refresh before interacting with a frame older than 15 seconds. If a gesture times out, inspect the next frame before deciding whether to repeat it.
+
 ## Release status
 
 | Client | Install path | Current boundary |
@@ -317,6 +352,41 @@ The operating system chooses whether an alert appears on iPhone or Watch. ZedLin
 ### Optional background push
 
 For iPhone alerts outside the app, the desktop gateway uses Apple Push Notification service (APNs). The gateway, Zed window and shared session must remain available. Local tests alone cannot verify background delivery.
+
+#### Automated iPhone push test
+
+Use a manager-operated gateway with a working private HTTPS profile. The test uses the current registration and sends one generic notification. It does not run a model or act on a Zed thread. No public listener or hosted build is needed.
+
+1. In Apple Developer, [enable Push Notifications](https://developer.apple.com/documentation/usernotifications/registering-your-app-with-apns) on the phone App ID. Use a bundle ID your team controls. The default is `dev.zedlink.app`. Provision `group.<bundle-id>` for the app and its `.share` extension. A team Account Holder or Admin can [create an APNs key](https://developer.apple.com/help/account/keys/create-a-private-key). For this Debug test, select Sandbox and restrict the key to the phone topic where available. Save the downloaded `.p8` securely outside the checkout on the gateway workstation. Keep a private backup. The Mac installer needs only the Team ID, bundle ID and device UDID.
+2. On the Mac, sign into Xcode, install the iOS and watchOS SDKs and XcodeGen, and connect a trusted iPhone with Developer Mode enabled. Get its UDID from Xcode’s Devices and Simulators window. Run the following from the checkout or the unpacked Mac test kit. Replace the quoted values in both commands.
+
+```sh
+python3 tools/apns_install.py --team "YOUR_TEAM_ID" --udid "IPHONE_UDID" --topic "YOUR_BUNDLE_ID"
+```
+
+The installer stages a temporary copy in the Mac user cache, applies the bundle prefix and App Group, generates the project, and builds Debug with Xcode automatic signing. Xcode can register the device and update provisioning on your team. The installer checks the embedded products, code signatures and signed development entitlement before installing and launching the app. This replaces any installed copy with the same bundle ID. Resolve any Apple account or capability errors in Xcode. The Linux preview lacks the entitlement.
+
+3. On the gateway workstation, run this from the repository root in a private terminal. Use a permanent absolute key path. Omit `--pair` if already paired. If your Apple filename differs from `AuthKey_KEYID.p8`, supply `--key-id` or answer the prompt.
+
+```sh
+python3 tools/apns.py setup --team "YOUR_TEAM_ID" --key "/private/path/AuthKey_KEYID.p8" --topic "YOUR_BUNDLE_ID" --pair
+```
+
+Setup sets the selected key to mode 0600 in place, builds the gateway offline with one worker, checks local signing, saves the path and IDs, and restarts the managed gateway. Restart briefly interrupts connections and clears activity subscriptions. The optional QR replaces any pending pairing challenge. Use **Scan workstation QR** in ZedLink and verify the address and gateway identity. Avoid saving the terminal output. With `--setup-only`, setup stops before the test. Running setup without signing arguments reuses saved settings. For an externally managed service use the manual environment below and restart through its service manager.
+
+4. Keep the test gateway selected. In the iPhone app open **Settings → Notifications → Enable alerts**, accept iOS permission and retry registration if needed. Select the intended pairing number in the terminal. Lock the phone immediately, wait ten seconds and tap the notification. Unlock ZedLink with its private route available. Leave the phone’s own test button alone during this run. A second test replaces the previous result after the send completes.
+5. The terminal reports Apple acceptance and the matching tap separately. A timeout leaves the tap unconfirmed. Check the selected gateway, Focus and Watch routing. The receipt expires five minutes after scheduling. A tap can also come from Notification Center, so verify the Lock Screen visually. Then use an explicitly shared disposable native thread. Trigger a permission request, review and deny it once, and confirm a single completion alert when the turn finishes. Verify that each alert opens that same thread.
+
+To check the configuration without sending, or repeat only the test, run the desired command.
+
+```sh
+python3 tools/apns.py doctor
+python3 tools/apns.py test
+```
+
+`test` defaults to sandbox. Use `--environment production` only with a production signed app and matching APNs key. The gateway loads a single provider key at a time. `--device` accepts the pairing UUID shown in the picker, which is different from the iPhone UDID. `--timeout` sets each wait to 30–300 seconds, default 180. The tool never retries a notification automatically.
+
+#### Manual setup and web alternative
 
 1. Sign the iOS app with [Push Notifications enabled for its App ID](https://developer.apple.com/documentation/usernotifications/registering-your-app-with-apns). The default app ID is `dev.zedlink.app`. Match the build's `APNS_ENVIRONMENT` to the signing profile. Development uses the sandbox, and production uses the production provider. A simulator preview or unsigned build cannot verify the signed phone configuration.
 2. Keep the Apple APNs signing key outside the checkout on the workstation. Restrict the file to the owner with mode 0600. Never paste the key contents into a command or chat.

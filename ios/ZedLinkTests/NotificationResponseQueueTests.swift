@@ -101,6 +101,28 @@ import XCTest
         XCTAssertNil(queue.claim())
     }
 
+    func testBackgroundTapStaysOnItsGatewayAndExpires() throws {
+        let suite = "tap-test-" + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(true, forKey: "zedlink.approvalNotifications")
+        let notifications = ApprovalNotifications(defaults: defaults)
+        let gateway = UUID().uuidString
+        let receipt = UUID()
+        let now = Date()
+        var tap = ["type": "push", "gateway": gateway, "test_receipt": receipt.uuidString]
+        notifications.recordTestTap(tap, now: now)
+        XCTAssertNil(notifications.testTap(for: gateway))
+        tap["type"] = "push_test"
+        notifications.recordTestTap(tap, now: now)
+        XCTAssertNil(notifications.testTap(for: UUID().uuidString))
+        XCTAssertNil(notifications.testTap(for: gateway, now: now.addingTimeInterval(301)))
+        notifications.finishTestTap(UUID())
+        XCTAssertEqual(notifications.testTap(for: gateway.lowercased()), receipt)
+        notifications.finishTestTap(receipt)
+        XCTAssertNil(notifications.testTap(for: gateway))
+    }
+
     func testOlderPushAndDeliveryTestCanOpen() throws {
         let suite = "notification-test-\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))

@@ -1,4 +1,5 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct SharedItemsView: View {
     @EnvironmentObject private var session: SessionManager
@@ -7,6 +8,8 @@ struct SharedItemsView: View {
     @State private var issue = ""
     @State private var scope: [String] = []
     @State private var imported = Set<UUID>()
+    @State private var importing = false
+    @State private var reading = false
     let canImport: Bool
 
     var body: some View {
@@ -16,11 +19,15 @@ struct SharedItemsView: View {
                     if !issue.isEmpty { Text(issue).foregroundStyle(ZLTheme.warning) }
                     if entries.isEmpty && issue.isEmpty {
                         ContentUnavailableView("No shared items", systemImage: "square.and.arrow.down",
-                            description: Text("Choose ZedLink in the iOS Share Sheet to save a link, text or one image."))
+                            description: Text("Choose ZedLink in the iOS Share Sheet to save a link, text, a photo or a PDF or text file excerpt."))
                     }
                     ForEach(entries) { item in
                         VStack(alignment: .leading, spacing: 10) {
                             Text(item.created, style: .relative).font(.caption).foregroundStyle(.secondary)
+                            if let destination = item.destination {
+                                Label("Intended for " + destination, systemImage: "person.crop.circle")
+                                    .foregroundStyle(ZLTheme.focus)
+                            }
                             if let data = item.jpeg, let image = UIImage(data: data) {
                                 Image(uiImage: image).resizable().scaledToFit().frame(maxHeight: 180)
                                     .accessibilityLabel("Shared image")
@@ -44,7 +51,25 @@ struct SharedItemsView: View {
             }
             .navigationTitle("Shared items")
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("Import file", systemImage: "doc.badge.plus") { importing = true }
+                        .disabled(reading).accessibilityIdentifier("import-document")
+                }
+                ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
+            }
+            .fileImporter(isPresented: $importing, allowedContentTypes: [.data]) { result in
+                guard let url = try? result.get() else { return }
+                reading = true
+                Task {
+                    defer { reading = false }
+                    let item = await Task.detached(priority: .userInitiated) { SharedDocument.read(url) }.value
+                    guard let item else { issue = ShareInbox.Failure.invalid.localizedDescription; return }
+                    do { try ShareInbox().save(item); reload() }
+                    catch { issue = error.localizedDescription }
+                }
+            }
+            .overlay { if reading { ProgressView("Reading file…").padding().background(.regularMaterial) } }
             .onAppear { scope = session.operationScope; reload() }
             .refreshable { reload() }
             .onChange(of: session.operationScope) { _, _ in if canImport { dismiss() } }
@@ -78,7 +103,7 @@ struct SharedItemsView: View {
                     issue = "Shorten your existing draft first. The combined message exceeds the send limit."
                     return
                 }
-                guard !session.draft.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("/") else {
+                guard !value.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("/") else {
                     issue = "Finish your slash command before importing text."
                     return
                 }

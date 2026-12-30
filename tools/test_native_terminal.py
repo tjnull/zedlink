@@ -111,6 +111,10 @@ def main():
             styled = rpc(socket_path, "terminal.snapshot", params)
             color_runs = [run for run in styled["styled_runs"] if "COLOR_OK" in run["text"]]
             assert color_runs and color_runs[0]["bold"] and color_runs[0]["foreground"].startswith("#"), color_runs
+            if os.environ.get("ZEDLINK_TEST_TERMINAL_GRID") == "1":
+                assert not color_runs[0]["default_foreground"]
+                assert color_runs[0]["default_background"]
+                assert any(run["default_foreground"] for run in styled["styled_runs"])
             styled_text = "".join(run["text"] for run in styled["styled_runs"])
             assert "📁" in styled_text and "\uf07b" in styled_text and "e\u0301" in styled_text and "界" in styled_text
             assert not styled["styles_truncated"]
@@ -128,6 +132,38 @@ def main():
                     raise AssertionError("Missing streamed terminal output")
                 assert "STREAM_OK" in rpc(socket_path, "terminal.snapshot", params)["content"]
                 print(f"PASS: paired TLS input to real Zed and WSS output in {time.monotonic() - start:.3f}s")
+                stream.close()
+                with gateway.events(params) as resumed:
+                    restored = json.loads(resumed.recv(timeout=5))["result"]
+                    assert restored["terminal"]["terminal_id"] == terminal
+                    assert restored["content"].count("STREAM_OK") == 1
+                    print("PASS: reopened the same native terminal without resubmitting the command")
+                if os.environ.get("ZEDLINK_TEST_TERMINAL_GRID") == "1":
+                    # Measure the PTY independently of scrollback reflow and RPC acceptance.
+                    sizes = [(42, 35), (42, 17), (86, 9)]
+                    def read_grid(filename, request):
+                        report = project / filename
+                        gateway("terminal.input", {**request, "input": f"stty size > {report.name}\r"})
+                        for _ in range(50):
+                            if report.exists() and report.stat().st_size:
+                                break
+                            time.sleep(0.1)
+                        height, width = map(int, report.read_text().split())
+                        return width, height
+                    original = read_grid("desktop-grid.txt", params)
+                    observed = []
+                    for index, (columns, rows) in enumerate(sizes):
+                        request = {**params, "columns": columns, "rows": rows}
+                        result = gateway("terminal.resize", request)
+                        assert result["outcome"] == "accepted"
+                        assert (result["columns"], result["rows"]) == (columns, rows)
+                        time.sleep(0.35)
+                        observed.append(read_grid(f"grid-{index}.txt", request))
+                    assert observed == sizes, f"PTY columns and rows: requested {sizes}, observed {observed}"
+                    print("PASS: native terminal grid readback for portrait, keyboard and landscape sizes")
+                    time.sleep(16)
+                    assert read_grid("restored-grid.txt", params) == original
+                    print("PASS: desktop grid restored after phone resize expired")
             send("exit\r")
             print("PASS: real isolated Zed terminal Enter, Tab completion, history, Ctrl C, input replay, colors, wide Unicode and shell icons")
         finally:

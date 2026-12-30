@@ -98,11 +98,29 @@ def check_paired_registration(root, env):
             print("PASS paired concurrent activity registration, rotation, scoped stop and capacity")
         finally:
             assert http(origin, context, activity, "DELETE", None, device["token"])[0] == 200
+        identifier = device["device_id"]
+        assert admin(state, "apns-test", identifier, "production") == {"error": "ENVIRONMENT_MISMATCH"}
+        assert admin(state, "apns-test", str(uuid.uuid4()), "sandbox") == {"error": "UNAUTHENTICATED"}
         assert request("/test", "POST", {"delay_seconds": 20})[0] == 400
         assert request("/test", "POST", {"delay_seconds": 10}) == (200, {"scheduled": True})
         assert request("/test", "POST", {"delay_seconds": 10})[0] == 409
         assert request(method="POST", data=registration)[0] == 200
         assert request()[1]["last_test"] == "scheduled"
+        assert admin(state, "apns-test", identifier, "sandbox") == {"error": "TEST_PENDING"}
+        assert request(method="POST", data={**registration, "token": "cd" * 32})[0] == 200
+        assert "last_test" not in request()[1]
+        test_id = admin(state, "apns-test", identifier, "sandbox")["test_id"]
+        snapshot = admin(state, "apns-status")
+        assert snapshot["topic"] == "dev.fixture.app"
+        row, = snapshot["devices"]
+        assert row["id"] == identifier and row["test_id"] == test_id and row["result"] == "scheduled"
+        assert not row["opened"] and "token" not in row and "receipt" not in row
+        assert request("/test", "POST", {"delay_seconds": 10})[0] == 409
+        assert http(origin, context, path + "/opened", "POST", {"receipt": test_id})[0] == 401
+        assert request("/opened", "POST", {"receipt": test_id})[0] == 409
+        assert request()[1]["opened"] is False
+        assert "test_receipt" not in request()[1]
+        print("PASS private scheduling, rotation, duplicate suppression and rejection of forged taps")
         assert request(method="DELETE")[0] == 200
         assert registrations() == dict(apple=False, firebase=False)
         print("PASS APNs and Firebase provider discovery, registration and removal over paired HTTPS")

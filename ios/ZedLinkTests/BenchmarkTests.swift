@@ -3,6 +3,34 @@ import CryptoKit
 @testable import ZedLink
 
 final class BenchmarkTests: XCTestCase {
+    func testBenchmarkModelIdentityAndScope() throws {
+        let models = [
+            ["provider_id": "lab", "id": "brain", "name": "Brain 256K"],
+            ["provider_id": "other", "id": "brain", "name": "Brain 256K"]
+        ]
+        func plan(_ provider: String, thread: String = "native") -> BenchmarkPlan {
+            let settings = NativeThreadSettings.parse([
+                "configuration_owner": "zed", "models": models,
+                "model": ["provider_id": provider, "id": "brain"]
+            ])
+            return BenchmarkPlan(scope: [thread], kind: .model, skill: "",
+                                 model: settings.modelName ?? "", harness: "Zed Agent",
+                                 configuration: settings, title: "Synthetic workspace")
+        }
+        let reviewed = plan("lab")
+        XCTAssertEqual(reviewed.setup, "Brain 256K · lab · Zed Agent")
+        let selector = try XCTUnwrap(reviewed.configuration?.benchmarkSelector)
+        XCTAssertEqual(selector.choices.filter { $0.matches("LAB") }.map(\.id), ["lab\nbrain"])
+        XCTAssertEqual(selector.choices.filter { $0.matches("256k") }.count, 2)
+        XCTAssertTrue(plan("lab").matchesReviewedSetup(reviewed))
+        XCTAssertFalse(plan("other").matchesReviewedSetup(reviewed))
+        XCTAssertFalse(plan("lab", thread: "different").matchesReviewedSetup(reviewed))
+        XCTAssertNil(plan("removed").configuration?.benchmarkProvider)
+        let external = NativeThreadSettings.parse(["configuration_owner": "external_agent", "models": models])
+        XCTAssertNil(external.benchmarkSelector)
+        XCTAssertNil(external.benchmarkProvider)
+    }
+
     private func makeRun(_ kind: BenchmarkKind) -> BenchmarkRun {
         let plan = BenchmarkPlan(scope: ["fixture"], kind: kind, skill: "math", model: "Test",
                                  harness: "Fixture", configuration: nil, title: "Fixture")

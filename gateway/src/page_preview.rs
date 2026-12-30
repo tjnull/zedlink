@@ -81,7 +81,69 @@ async fn frame(path: &Path) -> Result<Vec<u8>> {
     Ok(data)
 }
 
-fn control_request(params: &Value, device: Uuid) -> Option<Value> {
+fn simulator_name(target: &str, platform: &str) -> Option<String> {
+    if !matches!(platform, "ios" | "android") {
+        return None;
+    }
+    let key = Sha256::digest(format!("{target}\n{platform}").as_bytes());
+    Some(format!("sim-{}.sock", hex::encode(&key[..12])))
+}
+
+fn available(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| !m.file_type().is_symlink())
+        && validate_probe_socket(path).is_ok()
+}
+
+// Only enumerate publisher registrations inside the private gateway directory.
+// Never probe ports or return the local socket paths.
+fn catalog(directory: &Path, target: &str) -> Value {
+    let mut pages = std::collections::BTreeMap::new();
+    if let Ok(entries) = fs::read_dir(directory) {
+        for entry in entries.flatten().take(1024) {
+            let path = entry.path();
+            if path.extension().is_none_or(|ext| ext != "listing")
+                || !fs::symlink_metadata(&path).is_ok_and(|m| m.is_file() && m.len() <= 2048)
+            {
+                continue;
+            }
+            let Ok(url) = fs::read_to_string(&path) else {
+                continue;
+            };
+            if url.contains(['?', '#']) {
+                continue;
+            }
+            let Some(name) = socket_name(target, &url) else {
+                continue;
+            };
+            let socket = path.with_extension("sock");
+            let live = name.replacen("page-", "live-", 1);
+            let interactive = socket == directory.join(live);
+            if (!interactive && socket != directory.join(name)) || !available(&socket) {
+                continue;
+            }
+            pages
+                .entry(url)
+                .and_modify(|value| *value |= interactive)
+                .or_insert(interactive);
+            if pages.len() >= 32 {
+                break;
+            }
+        }
+    }
+    let devices: Vec<_> = ["ios", "android"]
+        .into_iter()
+        .filter(|os| {
+            simulator_name(target, os).is_some_and(|name| available(&directory.join(name)))
+        })
+        .collect();
+    let pages: Vec<_> = pages
+        .into_iter()
+        .map(|(url, interactive)| json!({"url":url,"interactive":interactive}))
+        .collect();
+    json!({"pages":pages,"simulators":devices})
+}
+
+fn control_request(params: &Value, device: Uuid, simulator: bool) -> Option<Value> {
     let identity = json!([
         device,
         params["instance_id"],
@@ -96,8 +158,19 @@ fn control_request(params: &Value, device: Uuid) -> Option<Value> {
         }
         request["frame"] = json!(frame);
         request["action"] = action.clone();
+        if simulator {
+            let coordinates = match action.as_str()? {
+                "tap" => &["x", "y"][..],
+                "swipe" => &["x", "y", "end_x", "end_y"][..],
+                _ => return None,
+            };
+            for &field in coordinates {
+                request[field] = json!(params[field].as_f64().filter(|n| (0.0..=1.0).contains(n))?);
+            }
+            return Some(request);
+        }
         match action.as_str()? {
-            "back" | "home" => (),
+            "back" | "forward" | "home" => (),
             "scroll" if matches!(params["direction"].as_i64(), Some(-1 | 1)) => {
                 request["direction"] = params["direction"].clone()
             }
@@ -140,6 +213,7 @@ async fn interact(path: &Path, command: Value) -> Result<Value> {
 
 pub(super) async fn render(
     state: &Gateway,
+    method: &str,
     target: Option<&str>,
     params: &Value,
     device: Uuid,
@@ -156,66 +230,78 @@ pub(super) async fn render(
     let Some(target) = target.filter(|id| state.target(Some(id)).is_ok()) else {
         return error("UNKNOWN_TARGET");
     };
-    let Some(name) = params["url"]
-        .as_str()
-        .and_then(|url| socket_name(target, url))
-    else {
-        return error("INVALID_PREVIEW_URL");
-    };
     let Ok(_permit) = state.0.preview_limit.try_acquire() else {
         return error("RENDER_BUSY");
     };
     if !exposed(state, target, params).await {
         return error("PREVIEW_ACCESS_DENIED");
     }
-    let interactive = state.0.directory.join(name.replacen("page-", "live-", 1));
-    let result = if params["interactive"] == true && interactive.exists() {
-        let Some(command) = control_request(params, device) else {
-            return error("INVALID_REQUEST");
-        };
-        if !state
-            .0
-            .persisted
-            .lock()
-            .await
-            .devices
-            .iter()
-            .any(|d| d.id == device && !d.read_only)
-        {
-            return error("PREVIEW_ACCESS_DENIED");
-        }
-        let Ok(Ok(reply)) =
-            tokio::time::timeout(Duration::from_secs(9), interact(&interactive, command)).await
-        else {
-            return error("PREVIEW_UNCONFIRMED");
-        };
-        if let Some(code) = reply["error"].as_str() {
-            return error(match code {
-                "STALE_PREVIEW"
-                | "PREVIEW_ACCESS_DENIED"
-                | "PREVIEW_IN_USE"
-                | "INVALID_REQUEST" => code,
-                _ => "PREVIEW_UNCONFIRMED",
-            });
-        }
-        if reply["interactive"] != true
-            || reply["mime_type"] != "image/jpeg"
-            || !reply["data"].is_string()
-            || !reply["frame"].is_string()
-            || !reply["controls"].as_array().is_some_and(|c| c.len() <= 64)
-        {
-            return error("PREVIEW_UNCONFIRMED");
-        }
-        reply
+    let simulator = method == "simulator.preview";
+    let result = if method == "page.list" {
+        catalog(&state.0.directory, target)
     } else {
-        if params.get("action").is_some() {
-            return error("PAGE_NOT_SHARED");
-        }
-        let path = state.0.directory.join(name);
-        let Ok(Ok(bytes)) = tokio::time::timeout(Duration::from_secs(4), frame(&path)).await else {
-            return error("PAGE_NOT_SHARED");
+        let name = if simulator {
+            params["platform"]
+                .as_str()
+                .and_then(|os| simulator_name(target, os))
+        } else {
+            params["url"]
+                .as_str()
+                .and_then(|url| socket_name(target, url))
         };
-        json!({"mime_type":"image/jpeg","data":STANDARD.encode(bytes)})
+        let Some(name) = name else {
+            return error("INVALID_PREVIEW_URL");
+        };
+        let interactive = state.0.directory.join(name.replacen("page-", "live-", 1));
+        if simulator || (params["interactive"] == true && interactive.exists()) {
+            let Some(command) = control_request(params, device, simulator) else {
+                return error("INVALID_REQUEST");
+            };
+            if !state
+                .0
+                .persisted
+                .lock()
+                .await
+                .devices
+                .iter()
+                .any(|d| d.id == device && !d.read_only)
+            {
+                return error("PREVIEW_ACCESS_DENIED");
+            }
+            let Ok(Ok(reply)) =
+                tokio::time::timeout(Duration::from_secs(9), interact(&interactive, command)).await
+            else {
+                return error("PREVIEW_UNCONFIRMED");
+            };
+            if let Some(code) = reply["error"].as_str() {
+                return error(match code {
+                    "STALE_PREVIEW"
+                    | "PREVIEW_ACCESS_DENIED"
+                    | "PREVIEW_IN_USE"
+                    | "INVALID_REQUEST" => code,
+                    _ => "PREVIEW_UNCONFIRMED",
+                });
+            }
+            if reply["interactive"] != true
+                || reply["mime_type"] != "image/jpeg"
+                || !reply["data"].is_string()
+                || !reply["frame"].is_string()
+                || !reply["controls"].as_array().is_some_and(|c| c.len() <= 64)
+            {
+                return error("PREVIEW_UNCONFIRMED");
+            }
+            reply
+        } else {
+            if params.get("action").is_some() {
+                return error("PAGE_NOT_SHARED");
+            }
+            let path = state.0.directory.join(name);
+            let Ok(Ok(bytes)) = tokio::time::timeout(Duration::from_secs(4), frame(&path)).await
+            else {
+                return error("PAGE_NOT_SHARED");
+            };
+            json!({"mime_type":"image/jpeg","data":STANDARD.encode(bytes)})
+        }
     };
     if !exposed(state, target, params).await
         || !state
@@ -247,19 +333,41 @@ mod tests {
         let device = Uuid::new_v4();
         let mut p =
             json!({"frame":"a".repeat(32),"action":"text","index":0,"value":"test","url":"unused"});
-        let command = control_request(&p, device).unwrap();
+        let command = control_request(&p, device, false).unwrap();
         assert!(command.get("url").is_none());
         assert_ne!(
             command["scope"],
-            control_request(&p, Uuid::new_v4()).unwrap()["scope"]
+            control_request(&p, Uuid::new_v4(), false).unwrap()["scope"]
         );
         p["value"] = json!(char::from_u32(0xe004).unwrap().to_string());
-        assert!(control_request(&p, device).is_none());
+        assert!(control_request(&p, device, false).is_none());
         p["action"] = json!("navigate");
-        assert!(control_request(&p, device).is_none());
+        assert!(control_request(&p, device, false).is_none());
+        p["action"] = json!("forward");
+        let command = control_request(&p, device, false).unwrap();
+        assert_eq!(command["action"], "forward");
+        assert!(command.get("url").is_none());
         p["action"] = json!("click");
         p["index"] = json!(64);
-        assert!(control_request(&p, device).is_none());
+        assert!(control_request(&p, device, false).is_none());
+    }
+
+    #[test]
+    fn simulator_controls_require_bounded_points_and_frame() {
+        let device = Uuid::new_v4();
+        let mut p = json!({"action":"tap","x":0.0,"y":1.0,"frame":"a".repeat(32)});
+        assert!(control_request(&p, device, true).is_some());
+        assert!(control_request(&p, device, false).is_none());
+        p["action"] = json!("swipe");
+        assert!(control_request(&p, device, true).is_none());
+        p["end_x"] = json!(0.5);
+        p["end_y"] = json!(1.001);
+        assert!(control_request(&p, device, true).is_none());
+        p["end_y"] = json!(0.5);
+        assert!(control_request(&p, device, true).is_some());
+        assert_ne!(simulator_name("a", "ios"), simulator_name("b", "ios"));
+        assert!(simulator_name("a", "other").is_none());
+        assert!(!viewer_method("page.list") && !viewer_method("simulator.preview"));
     }
 
     #[test]

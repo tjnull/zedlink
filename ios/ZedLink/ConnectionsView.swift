@@ -93,6 +93,13 @@ struct ConnectionsView: View {
         .onChange(of: session.targetID) { _, _ in diagnostics.resetChecks() }
         .onChange(of: session.instanceID) { _, _ in diagnostics.resetChecks() }
         .onChange(of: session.epoch) { _, _ in diagnostics.resetChecks() }
+        #if DEBUG
+        .onAppear {
+            if session.demoPreview, let current {
+                diagnostics.loadPreview(for: current)
+            }
+        }
+        #endif
     }
 
     @ViewBuilder private func overview(_ profile: ConnectionProfile) -> some View {
@@ -118,23 +125,23 @@ struct ConnectionsView: View {
                 path.append(profile.id)
                 Task { await diagnostics.checkConnection(profile, session: session) }
             } label: {
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 8) {
-                        checkLabel.fixedSize(horizontal: true, vertical: false)
-                        Spacer(minLength: 0)
-                        lastCheck(profile)
-                    }
-                    VStack(alignment: .leading, spacing: 4) {
-                        checkLabel
-                        lastCheck(profile)
-                    }
-                }
-                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                ConnectionCheckLabel(profile: profile, diagnostics: diagnostics)
             }
+            .buttonStyle(.plain)
+            .listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 4, trailing: 16))
             .disabled(diagnostics.checking || session.demoPreview || session.state == .connecting)
             .accessibilityIdentifier("check-connection")
+            .accessibilityHint("Opens details and tests the connection")
         }
-        .listRowBackground(ZLTheme.surface)
+        .listRowBackground(ZLTheme.background)
+
+        if selected && !session.targets.isEmpty {
+            Section("Workspaces") {
+                ForEach(workspaces) { target in
+                    WorkspaceRouteRow(target: target)
+                }
+            }
+        }
 
         if selected && !session.readOnly && !session.desktopProjects.isEmpty {
             Section("Open on desktop") {
@@ -156,14 +163,6 @@ struct ConnectionsView: View {
             }
         }
 
-        if selected && !session.targets.isEmpty {
-            Section("Workspaces") {
-                ForEach(session.targets) { target in
-                    WorkspaceRouteRow(target: target)
-                }
-            }
-        }
-
         let snapshot = diagnostics.checkedProfile == profile && diagnostics.hasSessions
         if live || snapshot {
             Section {
@@ -173,25 +172,13 @@ struct ConnectionsView: View {
         }
     }
 
-    private var checkLabel: some View {
-        Label("Check connection", systemImage: "waveform.path.ecg")
-    }
-
-    @ViewBuilder private func lastCheck(_ profile: ConnectionProfile) -> some View {
-        if diagnostics.checkedProfile == profile {
-            if diagnostics.checking {
-                ProgressView().controlSize(.small)
-            } else if let date = diagnostics.checkedAt {
-                HStack(spacing: 5) {
-                    Image(systemName: diagnostics.failed ? "exclamationmark.triangle" : "checkmark")
-                        .foregroundStyle(diagnostics.failed ? ZLTheme.warning : ZLTheme.healthy)
-                        .accessibilityLabel(diagnostics.failed ? "Last check failed" : "Last check passed")
-                    Text(date, style: .time).foregroundStyle(ZLTheme.muted)
-                }
-                .font(.caption)
-                .fixedSize(horizontal: true, vertical: false)
-            }
+    private var workspaces: [ZedTarget] {
+        let selected = session.targetID
+        func rank(_ target: ZedTarget) -> Int {
+            guard target.available && !target.stale else { return 2 }
+            return target.id == selected ? 0 : 1
         }
+        return session.targets.sorted { rank($0) < rank($1) }
     }
 
     private func savedRoute(_ profile: ConnectionProfile) -> some View {
@@ -233,6 +220,55 @@ private struct ConnectionPreviewNotice: View {
     }
 }
 
+private struct ConnectionCheckLabel: View {
+    let profile: ConnectionProfile
+    @ObservedObject var diagnostics: ConnectionDiagnostics
+
+    private var matches: Bool { diagnostics.checkedProfile == profile }
+    private var running: Bool { matches && diagnostics.checking }
+
+    private var result: String? {
+        guard matches, !running, let date = diagnostics.checkedAt else { return nil }
+        let time = date.formatted(date: Calendar.current.isDateInToday(date) ? .omitted : .abbreviated,
+                                  time: .shortened)
+        return diagnostics.failed ? "Failed · \(time)" : "Passed · \(time)"
+    }
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Group {
+                if running {
+                    ProgressView().controlSize(.small)
+                } else {
+                    Image(systemName: "waveform.path.ecg")
+                }
+            }
+            .frame(width: 24)
+            .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(running ? "Checking connection…" : "Check connection")
+                    .font(.subheadline.weight(.medium))
+                if let result {
+                    Text(result)
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(diagnostics.failed ? ZLTheme.warning : ZLTheme.healthy)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            Image(systemName: "chevron.right")
+                .font(.footnote.weight(.semibold)).foregroundStyle(ZLTheme.muted)
+                .accessibilityHidden(true)
+        }
+        .foregroundStyle(ZLTheme.focus)
+        .fixedSize(horizontal: false, vertical: true)
+        .frame(minHeight: 44)
+        .contentShape(Rectangle())
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(running ? "Checking connection" : "Check connection")
+        .accessibilityValue(result ?? "")
+    }
+}
+
 private struct ConnectionHeading: View {
     @EnvironmentObject private var session: SessionManager
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
@@ -244,7 +280,7 @@ private struct ConnectionHeading: View {
 
     private var name: some View {
         Text(profile.name)
-            .font(compact ? .headline : .title2.weight(.semibold))
+            .font(detail ? .title2.weight(.semibold) : .headline)
             .foregroundStyle(ZLTheme.ink)
             .accessibilityIdentifier("connection-name")
             .lineLimit(detail ? nil : 2)
@@ -262,30 +298,38 @@ private struct ConnectionHeading: View {
         }
     }
 
+    private var desktop: String? {
+        profile.id == session.profile?.id ? session.desktopDescription : nil
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 12) {
-                    name.fixedSize(horizontal: true, vertical: false)
+        VStack(alignment: .leading, spacing: 6) {
+            if dynamicTypeSize.isAccessibilitySize {
+                name
+                status
+            } else {
+                HStack(spacing: 10) {
+                    name
                     Spacer(minLength: 0)
                     status
                 }
-                VStack(alignment: .leading, spacing: 6) {
-                    name
-                    status
-                }
             }
-            if profile.id == session.profile?.id, let desktop = session.desktopDescription {
-                Text(desktop).font(.subheadline.weight(.medium)).fixedSize(horizontal: false, vertical: true)
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Image(systemName: "desktopcomputer").foregroundStyle(ZLTheme.focus)
+                    .accessibilityHidden(true)
+                Text([desktop, profile.route.rawValue, viewOnly ? "View only" : nil]
+                    .compactMap { $0 }.joined(separator: " · "))
+                    .foregroundStyle(ZLTheme.muted)
             }
-            Label(viewOnly ? "\(profile.route.rawValue) · View only" : profile.route.rawValue,
-                  systemImage: "desktopcomputer")
-                .font(.subheadline.weight(.medium)).foregroundStyle(ZLTheme.focus)
-            Text(verbatim: profile.endpoint)
-                .font(.footnote.monospaced()).foregroundStyle(ZLTheme.muted)
-                .lineLimit(detail || dynamicTypeSize.isAccessibilitySize ? nil : 1)
-                .truncationMode(.middle)
-                .fixedSize(horizontal: false, vertical: true)
+            .font(.subheadline)
+            .fixedSize(horizontal: false, vertical: true)
+            if detail || compact || desktop == nil {
+                Text(verbatim: profile.endpoint)
+                    .font(.footnote.monospaced()).foregroundStyle(ZLTheme.muted)
+                    .lineLimit(detail || dynamicTypeSize.isAccessibilitySize ? nil : 1)
+                    .truncationMode(.middle)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.vertical, compact ? 4 : 10)
@@ -349,10 +393,10 @@ private struct WorkspaceRouteRow: View {
                 VStack(alignment: .leading, spacing: 3) {
                     Text(target.displayName(in: session.targets)).font(.body.weight(.medium))
                         .foregroundStyle(ZLTheme.ink).lineLimit(2)
-                    if let host = target.desktopDescription {
+                    if let host = target.desktopDescription, host != session.desktopDescription {
                         Text(host).font(.caption).foregroundStyle(ZLTheme.muted)
                     }
-                    Text(caption).font(.caption).foregroundStyle(ZLTheme.muted)
+                    Text(caption).font(.caption).foregroundStyle(active ? ZLTheme.focus : ZLTheme.muted)
                 }
                 Spacer(minLength: 0)
                 if active {
@@ -406,6 +450,19 @@ private struct ConnectionSessions: View {
 
     var failed: Bool { checks.contains { !$0.passed } }
     var hasSessions: Bool { checks.contains { $0.id == .sessions && $0.passed } }
+
+    #if DEBUG
+    func loadPreview(for profile: ConnectionProfile) {
+        let args = ProcessInfo.processInfo.arguments
+        let failed = args.contains("--zedlink-check-failed")
+        guard failed || args.contains("--zedlink-check-passed") else { return }
+        checkedProfile = profile
+        checkedAt = Date()
+        checks = failed
+            ? [ConnectionCheck(id: .https, detail: "Demo gateway unreachable", passed: false)]
+            : CheckStage.allCases.map { ConnectionCheck(id: $0, detail: "Demo check passed", passed: true) }
+    }
+    #endif
 
     func resetChecks() {
         checkRun = UUID()

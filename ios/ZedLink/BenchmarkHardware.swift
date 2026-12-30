@@ -1,6 +1,21 @@
 import SwiftUI
 
+struct ProviderLimit: Decodable, Equatable {
+    let provider: String
+    let unit: String
+    let limit: Int
+    let remaining: Int
+    let observed: Int
+    let reset: Int
+
+    func matches(_ name: String?, at now: Int) -> Bool {
+        provider == name && ["tokens", "requests"].contains(unit) && limit > 0 && limit <= 1_000_000_000_000 &&
+            remaining >= 0 && remaining <= limit && observed >= now - 300 && observed <= now && reset > now
+    }
+}
+
 struct HardwareSample: Decodable, Equatable {
+    let providerLimits: [ProviderLimit]?
     struct GPU: Decodable, Equatable {
         let index: Int
         let busyPercent: Int?

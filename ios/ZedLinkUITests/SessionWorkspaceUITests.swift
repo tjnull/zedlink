@@ -14,7 +14,9 @@ final class SessionWorkspaceUITests: XCTestCase {
         guard let thread = environment["ZEDLINK_E2E_THREAD_ID"], !thread.isEmpty else {
             throw XCTSkip("Set ZEDLINK_E2E_THREAD_ID to an exposed disposable thread, after pairing this simulator.")
         }
-        let app = XCUIApplication(); app.launch()
+        let app = XCUIApplication()
+        app.launchArguments += ["-zedlink.terminalStartFocused", "NO"]
+        app.launch()
         let shared = app.buttons["session-filter-Shared"]
         XCTAssertTrue(shared.waitForExistence(timeout: 10))
         shared.tap()
@@ -27,6 +29,24 @@ final class SessionWorkspaceUITests: XCTestCase {
         return app
     }
 
+    func testChatTerminalShortcutKeepsConversationOpen() throws {
+        let app = try openDisposableSession()
+        let shortcut = app.buttons["chat-terminal"]
+        guard shortcut.waitForExistence(timeout: 5) else {
+            throw XCTSkip("Expose terminal viewing in the disposable Zed workspace.")
+        }
+        shortcut.tap()
+        let close = app.buttons["close-terminal"]
+        XCTAssertTrue(close.waitForExistence(timeout: 10))
+        let capture = XCTAttachment(screenshot: app.screenshot())
+        capture.name = "Terminal-from-chat"
+        capture.lifetime = .keepAlways
+        add(capture)
+        close.tap()
+        XCTAssertTrue(close.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(app.descendants(matching: .any).matching(identifier: "composer").firstMatch.waitForExistence(timeout: 5))
+    }
+
     func testSessionNavigationAndWorkspaceViews() throws {
         let app = try openDisposableSession()
         app.buttons["open-changes"].tap()
@@ -36,9 +56,14 @@ final class SessionWorkspaceUITests: XCTestCase {
         for page in ["files", "changes", "terminal", "debug", "activity"] {
             let tab = app.buttons["workspace-" + page]
             XCTAssertTrue(tab.waitForExistence(timeout: 5)); tab.tap()
-            XCTAssertTrue(app.buttons["close-workspace"].exists)
+            if page == "terminal" {
+                XCTAssertTrue(app.buttons["close-terminal"].waitForExistence(timeout: 5))
+            } else {
+                XCTAssertTrue(app.buttons["close-workspace"].waitForExistence(timeout: 5))
+            }
             let capture = XCTAttachment(screenshot: app.screenshot())
             capture.name = "Workspace-" + page; capture.lifetime = .keepAlways; add(capture)
+            if page == "terminal" { app.buttons["close-terminal"].tap() }
         }
         app.buttons["close-workspace"].tap()
         XCTAssertTrue(app.descendants(matching: .any).matching(identifier: "composer").firstMatch.waitForExistence(timeout: 5))

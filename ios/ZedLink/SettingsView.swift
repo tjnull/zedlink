@@ -6,9 +6,11 @@ struct SettingsView: View {
     @EnvironmentObject private var session: SessionManager
     @ObservedObject private var notifications = ApprovalNotifications.shared
     @AppStorage("zedlink.appearance") private var appearance = "dark"
+    @AppStorage("zedlink.voiceSummary") private var voiceSummary = false
     @State private var showingSharedItems = false
     @AppStorage("zedlink.terminalWrap") private var wrapOutput = true
     @AppStorage("zedlink.terminalSize") private var terminalSize = 15
+    @AppStorage("zedlink.terminalStartFocused") private var terminalStartFocused = false
 
     var body: some View {
         NavigationStack {
@@ -70,15 +72,20 @@ struct SettingsView: View {
                             .font(.footnote).foregroundStyle(.secondary)
                     }
                 }
+                Section {
+                    Toggle("Share agent counts with Siri and widgets", isOn: $voiceSummary)
+                    Text("Add the small Agent status widget to CarPlay in iPhone Settings. It shows anonymous counts from the current workspace. Samples expire after 90 seconds.")
+                    Text("Ask Siri to check agent status in ZedLink or draft a message in ZedLink. Review voice drafts under Shared items when parked.")
+                } header: { Text("Siri & CarPlay") }
                 Section("Terminal") {
-                    Text("$ git status --short").font(.system(size: CGFloat(terminalSize), design: .monospaced))
-                        .foregroundStyle(Color.mint).padding(12).frame(maxWidth: .infinity, alignment: .leading)
-                        .background(Color.black, in: RoundedRectangle(cornerRadius: 8))
-                        .accessibilityLabel("Terminal size preview")
+                    TerminalPreferences(size: terminalSize)
                     Picker("Text size", selection: $terminalSize) {
-                        ForEach([12, 15, 18, 21, 24], id: \.self) { size in Text("\(size) pt").tag(size) }
+                        ForEach(TerminalDisplay.sizes, id: \.self) { size in Text("\(size) pt").tag(size) }
                     }
                     Toggle("Wrap long lines", isOn: $wrapOutput)
+                    Toggle("Start with controls hidden", isOn: $terminalStartFocused)
+                    Text("Pinch to resize text. Tap the arrows beside the command line to restore controls.")
+                        .font(.footnote).foregroundStyle(.secondary)
                 }
                 Section("Connection health") {
                     NavigationLink { ConnectionDiagnosticsView() } label: {

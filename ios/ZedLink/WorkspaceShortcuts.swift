@@ -57,9 +57,39 @@ struct OpenZedSessions: AppIntent {
 
 struct WorkspaceShortcuts: AppShortcutsProvider {
     static var appShortcuts: [AppShortcut] {
+        AppShortcut(intent: SpeakAgentSummary(), phrases: ["Check agent status in \(.applicationName)"],
+                    shortTitle: "Agent status", systemImageName: "waveform")
+        AppShortcut(intent: CaptureAgentDraft(), phrases: ["Draft a message in \(.applicationName)"],
+                    shortTitle: "Dictate draft", systemImageName: "mic")
         AppShortcut(intent: ReviewZedActivity(), phrases: ["Review activity in \(.applicationName)"],
                     shortTitle: "Review activity", systemImageName: "bell")
         AppShortcut(intent: OpenZedSessions(), phrases: ["Open sessions in \(.applicationName)"],
                     shortTitle: "Open sessions", systemImageName: "bubble.left.and.bubble.right")
+    }
+}
+
+struct SpeakAgentSummary: AppIntent {
+    static var title: LocalizedStringResource = "Check agent status"
+    func perform() async throws -> some IntentResult & ProvidesDialog {
+        guard UserDefaults.standard.bool(forKey: "zedlink.voiceSummary"),
+              let counts = AgentSummary.read() else {
+            return .result(dialog: "No recent agent counts. Check Siri and CarPlay settings in ZedLink when parked.")
+        }
+        return .result(dialog: "Last update. \(counts.running) running. \(counts.attention) need attention.")
+    }
+}
+
+struct CaptureAgentDraft: AppIntent {
+    static var title: LocalizedStringResource = "Save a message for an agent"
+    static var authenticationPolicy: IntentAuthenticationPolicy { .requiresAuthentication }
+    @Parameter(title: "Message", requestValueDialog: "What would you like to save for review?")
+    var message: String
+    @Parameter(title: "Agent or project") var recipient: String?
+
+    func perform() async throws -> some IntentResult & ProvidesDialog {
+        let item = SharedDraft(text: message, destination: recipient)
+        guard item.valid else { return .result(dialog: "The message is empty or too long. Nothing was saved.") }
+        try ShareInbox().save(item)
+        return .result(dialog: "Saved in Shared items. Choose the conversation and review it before sending.")
     }
 }

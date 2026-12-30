@@ -1,4 +1,5 @@
 import Foundation
+import PDFKit
 
 /// The extension can only stage a local draft. It has no access to device tokens.
 struct SharedDraft: Codable, Identifiable, Equatable {
@@ -6,18 +7,21 @@ struct SharedDraft: Codable, Identifiable, Equatable {
     let created: Date
     let text: String
     let jpeg: Data?
+    let destination: String?
 
-    init(text: String = "", jpeg: Data? = nil, now: Date = Date()) {
+    init(text: String = "", jpeg: Data? = nil, destination: String? = nil, now: Date = Date()) {
         id = UUID()
         created = now
         self.text = text
         self.jpeg = jpeg
+        self.destination = destination
     }
 
     var valid: Bool {
         let forbidden = text.unicodeScalars.contains {
             ($0.value < 32 && ![9, 10, 13].contains($0.value)) || $0.value == 127
         }
+        if let destination, destination.utf8.count > 160 || destination.rangeOfCharacter(from: .controlCharacters) != nil { return false }
         guard !forbidden, text.utf8.count <= 3000 else { return false }
         if let jpeg { return jpeg.starts(with: [0xff, 0xd8]) && jpeg.count <= 1_048_576 }
         return !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -31,7 +35,7 @@ struct ShareInbox {
             switch self {
             case .unavailable: "Shared storage unavailable. Check the app group in both signed targets."
             case .full: "Review or delete a shared item in ZedLink before adding more."
-            case .invalid: "Share a single photo, a web link or plain text up to 3,000 UTF-8 bytes."
+            case .invalid: "Choose one photo, web link, text PDF, UTF-8 file or short message. Encrypted and scanned PDFs need a text export."
             }
         }
     }
@@ -78,4 +82,44 @@ struct ShareInbox {
     }
 
     func remove(_ id: UUID) throws { try FileManager.default.removeItem(at: file(id)) }
+}
+
+enum SharedDocument {
+    static func read(_ url: URL, requireScope: Bool = false) -> SharedDraft? {
+        guard url.isFileURL else { return nil }
+        let access = url.startAccessingSecurityScopedResource()
+        guard access || !requireScope else { return nil }
+        defer { if access { url.stopAccessingSecurityScopedResource() } }
+        guard let info = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]),
+              info.isRegularFile == true, info.isSymbolicLink != true, let size = info.fileSize,
+              size > 0, size <= 12 * 1024 * 1024, let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? handle.close() }
+        guard let data = try? handle.read(upToCount: size), data.count == size else { return nil }
+        if data.starts(with: Data("%PDF-".utf8)) {
+            guard let pdf = PDFDocument(data: data), !pdf.isEncrypted, pdf.allowsCopying else { return nil }
+            var text = ""
+            for index in 0..<min(pdf.pageCount, 20) {
+                text += (pdf.page(at: index)?.string ?? "") + "\n"
+                if text.utf8.count > 2800 { break }
+            }
+            return excerpt(text, name: url.lastPathComponent, partial: pdf.pageCount > 20)
+        }
+        guard let text = String(data: data, encoding: .utf8) else { return nil }
+        return excerpt(text, name: url.lastPathComponent, partial: false)
+    }
+
+    static func excerpt(_ text: String, name: String, partial: Bool) -> SharedDraft? {
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        var content = ""
+        var count = 0
+        for scalar in text.unicodeScalars {
+            count += String(scalar).utf8.count
+            if count > 2800 { break }
+            content.unicodeScalars.append(scalar)
+        }
+        let title = name.utf8.count <= 100 ? name : "Shared file"
+        let label = partial || count > 2800 ? "Excerpt from " : "File "
+        let item = SharedDraft(text: label + title + "\n" + content)
+        return item.valid ? item : nil
+    }
 }

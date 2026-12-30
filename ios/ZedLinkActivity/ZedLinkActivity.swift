@@ -6,6 +6,7 @@ import WidgetKit
     var body: some Widget {
         ZedLinkActivity()
         WorkspaceShortcutsWidget()
+        AgentSummaryWidget()
     }
 }
 
@@ -104,5 +105,45 @@ private struct WorkspaceShortcutsWidget: Widget {
             .frame(maxWidth: .infinity, minHeight: 64)
             .background(.quaternary, in: RoundedRectangle(cornerRadius: 12))
         }
+    }
+}
+
+private struct SummaryEntry: TimelineEntry {
+    let date: Date
+    let counts: AgentSummary?
+}
+
+private struct SummaryTimeline: TimelineProvider {
+    func placeholder(in context: Context) -> SummaryEntry { SummaryEntry(date: .now, counts: nil) }
+    func getSnapshot(in context: Context, completion: @escaping (SummaryEntry) -> Void) {
+        completion(SummaryEntry(date: .now, counts: AgentSummary.read()))
+    }
+    func getTimeline(in context: Context, completion: @escaping (Timeline<SummaryEntry>) -> Void) {
+        let now = Date()
+        let value = AgentSummary.read(now: now)
+        var entries = [SummaryEntry(date: now, counts: value)]
+        if let value { entries.append(SummaryEntry(date: value.expiry, counts: nil)) }
+        completion(Timeline(entries: entries, policy: .atEnd))
+    }
+}
+
+private struct AgentSummaryWidget: Widget {
+    var body: some WidgetConfiguration {
+        StaticConfiguration(kind: AgentSummary.kind, provider: SummaryTimeline()) { entry in
+            VStack(alignment: .leading, spacing: 6) {
+                Label("ZedLink", systemImage: "link").font(.headline)
+                if let summary = entry.counts {
+                    Text("\(summary.running) running").bold().foregroundStyle(.mint)
+                    Text("\(summary.attention) to review").bold().foregroundStyle(.orange)
+                    Text(summary.sampled, style: .time).font(.caption).foregroundStyle(.secondary)
+                } else {
+                    Text("No recent status").font(.subheadline)
+                }
+            }.minimumScaleFactor(0.8).privacySensitive()
+                .containerBackground(.background, for: .widget)
+        }
+        .configurationDisplayName("Agent status")
+        .description("Recent anonymous counts for the current workspace.")
+        .supportedFamilies([.systemSmall])
     }
 }

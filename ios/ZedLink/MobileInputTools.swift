@@ -18,8 +18,9 @@ private final class DraftDictation: ObservableObject {
     private var finishTimeout: Task<Void, Never>?
     private var audioActive = false
 
-    func start() async {
+    func start(technical: Bool) async {
         guard !starting, !finishing else { return }
+        ReplySpeaker.shared.stop()
         guard !listening else { finish(); return }
         stop()
         let current = generation
@@ -46,6 +47,11 @@ private final class DraftDictation: ObservableObject {
             audioActive = true
             let request = SFSpeechAudioBufferRecognitionRequest()
             request.requiresOnDeviceRecognition = true
+            request.contextualStrings = TechnicalDictation.vocabulary
+            if technical {
+                request.taskHint = .confirmation
+                request.addsPunctuation = false
+            }
             request.shouldReportPartialResults = true
             self.request = request
             let node = engine.inputNode
@@ -94,9 +100,23 @@ private final class DraftDictation: ObservableObject {
     }
 }
 
+enum TechnicalDictation {
+    static let vocabulary = ["ZedLink", "Zed Agent", "Codex", "ACP", "LLM", "Tailscale", "localhost",
+                             "Git", "GitHub", "SwiftUI", "Xcode", "Rust", "Cargo", "npm", "Docker",
+                             "Kubernetes", "SSH", "tmux", "JSON", "YAML", "TypeScript", "Python"]
+    static func command(_ phrase: String) -> String {
+        var result = phrase
+        for (word, symbol) in [("double dash ", "--"), ("forward slash ", "/"), ("underscore ", "_")] {
+            result = result.replacingOccurrences(of: word, with: symbol, options: .caseInsensitive)
+        }
+        return result
+    }
+}
+
 struct VoiceDraftButton: View {
     @Binding var text: String
     let scope: String
+    var technical = false
     @StateObject private var dictation = DraftDictation()
     @State private var original = ""
     @State private var lastApplied = ""
@@ -105,7 +125,7 @@ struct VoiceDraftButton: View {
     var body: some View {
         Button {
             if dictation.listening { dictation.finish() }
-            else { original = text; lastApplied = text; Task { await dictation.start() } }
+            else { original = text; lastApplied = text; Task { await dictation.start(technical: technical) } }
         } label: {
             Group {
                 if dictation.starting || dictation.finishing { ProgressView().controlSize(.small) }
@@ -115,7 +135,8 @@ struct VoiceDraftButton: View {
         .accessibilityLabel(dictation.starting ? "Preparing dictation" : dictation.finishing ? "Finishing dictation" : dictation.listening ? "Stop dictation" : "Dictate draft text")
         .onChange(of: dictation.transcript) { _, value in
             guard text == lastApplied else { dictation.stop(); return }
-            lastApplied = String((original + (original.isEmpty || value.isEmpty ? "" : " ") + value).prefix(3000))
+            let addition = technical ? TechnicalDictation.command(value) : value
+            lastApplied = original + (original.isEmpty || addition.isEmpty ? "" : " ") + String(addition.prefix(3000))
             text = lastApplied
         }
         .onChange(of: scope) { _, _ in dictation.stop() }
@@ -169,5 +190,56 @@ struct RemoteClipboardView: View {
     private func transfer(_ value: String?) {
         busy = true
         Task { defer { busy = false }; if let result = await session.transferClipboard(value) { text = result; status = value == nil ? "Ready to review." : "Desktop clipboard updated." } else { status = session.issue } }
+    }
+}
+
+@MainActor final class ReplySpeaker: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
+    static let shared = ReplySpeaker()
+    private let voice = AVSpeechSynthesizer()
+    private var utterance: AVSpeechUtterance?
+    @Published private(set) var active: UUID?
+
+    override init() {
+        super.init()
+        voice.delegate = self
+    }
+
+    func toggle(_ id: UUID, text: String) {
+        let cancel = active == id
+        stop()
+        guard !cancel, !text.isEmpty else { return }
+        let line = AVSpeechUtterance(string: text)
+        utterance = line
+        active = id
+        voice.speak(line)
+    }
+
+    func stop() {
+        active = nil
+        utterance = nil
+        voice.stopSpeaking(at: .immediate)
+    }
+
+    nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
+        Task { @MainActor in
+            if self.utterance === utterance { self.active = nil; self.utterance = nil }
+        }
+    }
+}
+
+struct ReadReplyButton: View {
+    let text: String
+    @ObservedObject private var reader = ReplySpeaker.shared
+    @State private var id = UUID()
+    @Environment(\.scenePhase) private var phase
+    private var speaking: Bool { reader.active == id }
+    var body: some View {
+        Button { reader.toggle(id, text: text) } label: {
+            Image(systemName: speaking ? "stop.fill" : "speaker.wave.2")
+                .frame(width: 44, height: 44)
+        }
+        .accessibilityLabel(speaking ? "Stop reading" : "Read reply aloud")
+        .onChange(of: phase) { _, value in if value != .active && speaking { reader.stop() } }
+        .onDisappear { if speaking { reader.stop() } }
     }
 }

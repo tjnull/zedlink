@@ -50,8 +50,15 @@ struct BenchmarkPlan: Identifiable, Equatable {
         "ZedLink benchmark \(id.uuidString)\n" + kind.instructions(skill: skill) + (kind == .custom ? "\n" + customTask : "")
     }
     var setup: String {
-        [model, harness, configuration?.effortName, configuration?.profileID, kind == .skill ? skill : nil, kind == .custom ? caseName : nil]
+        [model, configuration?.benchmarkProvider, harness, configuration?.effortName, configuration?.profileID, kind == .skill ? skill : nil, kind == .custom ? caseName : nil]
             .compactMap { $0 }.joined(separator: " · ")
+    }
+
+    func matchesReviewedSetup(_ reviewed: Self) -> Bool {
+        scope == reviewed.scope && kind == reviewed.kind && setup == reviewed.setup &&
+            title == reviewed.title && configuration?.external == reviewed.configuration?.external &&
+            configuration?.thinkingEnabled == reviewed.configuration?.thinkingEnabled &&
+            configuration?.selectors.map(\.current) == reviewed.configuration?.selectors.map(\.current)
     }
 }
 
@@ -131,12 +138,20 @@ extension SessionManager {
     }
 
     var benchmarkBlocker: String? {
+        if let reason = benchmarkSessionBlocker { return reason }
+        guard let settings = threadSettings else { return "Refresh Agent settings." }
+        if !settings.external && settings.benchmarkProvider == nil { return "Choose a model available in Zed." }
+        return nil
+    }
+
+    var benchmarkSessionBlocker: String? {
         guard state == .live, !demoPreview, !readOnly else { return "Connect with control access to a live desktop." }
-        guard let snapshot, snapshot.threadID == selectedThreadID else { return "Open a shared session first." }
+        guard let snapshot, snapshot.threadID == selectedThreadID else { return "Choose a model or shared session first." }
+        guard controlsIssue.isEmpty else { return "Refresh the model and session controls in Agent settings." }
         guard canSend, pending == nil else { return "Review delivery and send access in Sessions." }
         guard snapshot.status == "Idle", !snapshot.isBusy, snapshot.pendingApprovals.isEmpty,
               elicitations.isEmpty, queuedMessages.isEmpty else { return "Wait for the session and queue to finish." }
-        guard draft.isEmpty, attachments.isEmpty, contextPaths.isEmpty else { return "Finish the current draft in Sessions first." }
+        guard draft.isEmpty, draftSaveIssue == nil, attachments.isEmpty, contextPaths.isEmpty else { return "Finish the current draft in Sessions first." }
         return nil
     }
 
@@ -157,6 +172,7 @@ struct BenchmarkView: View {
     @State private var caseName = ""
     @State private var approved: BenchmarkPlan?
     @State private var settings = false
+    @State private var choosing = false
     @State private var reviewing = false
     let openSession: () -> Void
 
@@ -173,25 +189,7 @@ struct BenchmarkView: View {
     var body: some View {
         let plan = reviewedPlan
         List {
-            Section {
-                VStack(alignment: .leading, spacing: 9) {
-                    Label(plan.title, systemImage: "desktopcomputer").font(.headline)
-                    Text(plan.setup).font(.subheadline).foregroundStyle(ZLTheme.focus)
-                    if let host = session.desktopDescription { Text(host).font(.caption).foregroundStyle(ZLTheme.muted) }
-                    if let configuration = session.threadSettings, let used = configuration.usedTokens,
-                       let total = configuration.maxTokens, total > 0, used >= 0 {
-                        ProgressView(value: Double(min(used, total)), total: Double(total)) {
-                            Text("Context · \(used) of \(total) tokens").font(.caption.monospacedDigit())
-                        }.tint(Double(used) / Double(total) > 0.85 ? ZLTheme.warning : ZLTheme.focus)
-                    }
-                    if session.threadSettings != nil {
-                        Button("Agent settings", systemImage: "slider.horizontal.3") { settings = true }
-                            .buttonStyle(.borderless).disabled(session.benchmarkRun != nil)
-                    }
-                    Button("Open Sessions", action: openSession).buttonStyle(.borderless)
-                }.padding(.vertical, 4)
-            } header: { Text("Desktop session") }
-            if !session.demoPreview, session.state == .live { BenchmarkHardwarePanel() }
+            setupSection(plan)
             if let run = session.benchmarkRun {
                 Section("Measuring · \(run.plan.kind.rawValue)") {
                     Text(run.outcome)
@@ -222,7 +220,7 @@ struct BenchmarkView: View {
                         TextField("Installed skill name", text: $skill).textInputAutocapitalization(.never).autocorrectionDisabled()
                     }
                     Text(kind.instructions(skill: skill.isEmpty ? "selected" : skill)).font(.subheadline)
-                    Text("One real message in this session. Use a disposable project and confirm the model is local on your desktop. Approvals and network latency count toward elapsed time.")
+                    Text("One real message in this session. Use a disposable project and verify the provider in Zed. External providers can incur charges. Approvals and network latency count toward elapsed time.")
                         .font(.footnote).foregroundStyle(ZLTheme.muted)
                     if let blocker = session.benchmarkBlocker { Text(blocker).font(.footnote).foregroundStyle(ZLTheme.warning) }
                     Button("Review benchmark", systemImage: "play.fill") { approved = plan }
@@ -231,39 +229,21 @@ struct BenchmarkView: View {
                 }
             }
             if !session.benchmarkIssue.isEmpty { Text(session.benchmarkIssue).foregroundStyle(ZLTheme.warning) }
+            if !session.demoPreview, session.state == .live { BenchmarkHardwarePanel() }
             if let archive = session.benchmarkArchive {
                 BenchmarkHistory(archive: archive, kind: kind, recent: session.benchmarkResults)
                     .id(archive.name)
             }
-            Section("Compare · \(kind.rawValue)") {
-                let runs = session.benchmarkResults.filter { $0.plan.kind == kind }
-                if runs.isEmpty {
-                    Text("Results appear here after a run. Switch models in Agent settings to compare the same task.")
-                        .font(.footnote).foregroundStyle(ZLTheme.muted)
-                } else {
-                    let longest = max(0.001, runs.compactMap(\.duration).max() ?? 0)
-                    ForEach(runs) { run in
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text(run.plan.setup).font(.subheadline.bold())
-                            Text(run.outcome).font(.caption.weight(.medium)).foregroundStyle(run.passed ? ZLTheme.healthy : ZLTheme.warning)
-                            ProgressView(value: run.duration ?? 0, total: longest).tint(run.passed ? ZLTheme.healthy : ZLTheme.muted)
-                            Text("Total \(seconds(run.duration)) · First reply \(seconds(run.firstReply))")
-                            Text("\(run.tools) tool calls · \(run.children) new agents")
-                            if run.hardware.samples > 0 { Text(run.hardware.summary) }
-                        }.font(.caption.monospacedDigit()).padding(.vertical, 5)
-                    }
-                    Text("Bars compare elapsed time. First reply measures the first observed answer. Evidence comes from visible Zed entries. This list covers the current session.")
-                        .font(.caption).foregroundStyle(ZLTheme.muted)
-                    Button("Clear results", role: .destructive) { session.clearBenchmarks() }
-                }
-            }
+            comparison
         }
         .zlGroupedList()
+        .sheet(isPresented: $choosing) { BenchmarkSetupPicker() }
+        .refreshable { await session.refreshSessionControls() }
         .sheet(isPresented: $settings) { SessionModelControls() }
         .confirmationDialog("Run with the desktop’s current model?", isPresented: Binding(
             get: { approved != nil }, set: { if !$0 { approved = nil } }
         ), titleVisibility: .visible, presenting: approved) { reviewed in
-            Button("I verified the local setup · Run once") {
+            Button("I verified this setup · Run once") {
                 reviewing = true
                 Task { await session.startBenchmark(reviewed); reviewing = false }
             }
@@ -271,6 +251,65 @@ struct BenchmarkView: View {
             Text("\(reviewed.title)\n\(reviewed.setup)\n\n\(reviewed.prompt)")
         }
         .onChange(of: session.operationScope) { _, _ in approved = nil; settings = false; taskText = ""; expected = ""; caseName = "" }
+    }
+
+    private func setupSection(_ plan: BenchmarkPlan) -> some View {
+        Section {
+            VStack(alignment: .leading, spacing: 9) {
+                if session.selectedThreadID != nil {
+                    Text(plan.model).font(.title3.weight(.semibold))
+                    Text([plan.configuration?.benchmarkProvider, plan.harness, plan.configuration?.effortName, plan.configuration?.profileID]
+                        .compactMap { $0 }.joined(separator: " · ")).font(.subheadline).foregroundStyle(ZLTheme.focus)
+                    Label(plan.title, systemImage: "bubble.left").font(.subheadline).lineLimit(2)
+                } else {
+                    Label("Choose a benchmark setup", systemImage: "cpu").font(.headline)
+                }
+                if let host = session.desktopDescription { Text(host).font(.caption).foregroundStyle(ZLTheme.muted) }
+                if session.threadSettings?.external != false {
+                    Text("For local models, choose a shared Zed Agent session or create one here.")
+                        .font(.footnote).foregroundStyle(ZLTheme.muted)
+                }
+                Button("Choose setup", systemImage: "cpu") { choosing = true }
+                    .buttonStyle(.borderless).disabled(!session.canChooseBenchmarkSetup || reviewing)
+                    .accessibilityIdentifier("benchmark-setup")
+                if let configuration = session.threadSettings, let used = configuration.usedTokens,
+                   let total = configuration.maxTokens, total > 0, used >= 0 {
+                    ProgressView(value: Double(min(used, total)), total: Double(total)) {
+                        Text("Context · \(used) of \(total) tokens").font(.caption.monospacedDigit())
+                    }.tint(Double(used) / Double(total) > 0.85 ? ZLTheme.warning : ZLTheme.focus)
+                }
+                if session.selectedThreadID != nil {
+                    Button("Agent settings", systemImage: "slider.horizontal.3") { settings = true }
+                        .buttonStyle(.borderless).disabled(session.benchmarkRun != nil)
+                }
+                Button(session.selectedThreadID == nil ? "Open Sessions" : "Open conversation", action: openSession).buttonStyle(.borderless)
+            }.padding(.vertical, 4)
+        } header: { Text("Desktop session") }
+    }
+
+    private var comparison: some View {
+        Section("Compare · \(kind.rawValue)") {
+            let runs = session.benchmarkResults.filter { $0.kind == kind.rawValue }
+            if runs.isEmpty {
+                Text("Results appear here after a run. Choose another setup to compare the same task across sessions.")
+                    .font(.footnote).foregroundStyle(ZLTheme.muted)
+            } else {
+                let longest = max(0.001, runs.map(\.seconds).max() ?? 0)
+                ForEach(runs) { run in
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(run.setup).font(.subheadline.bold())
+                        Text(run.outcome ?? (run.passed ? "Passed" : "Failed")).font(.caption.weight(.medium)).foregroundStyle(run.passed ? ZLTheme.healthy : ZLTheme.warning)
+                        ProgressView(value: run.seconds, total: longest).tint(run.passed ? ZLTheme.healthy : ZLTheme.muted)
+                        Text("Total \(seconds(run.seconds)) · First reply \(seconds(run.firstReply))")
+                        Text("\(run.tools) tool calls · \(run.agents) new agents")
+                        if let hardware = run.hardware { Text(hardware.summary) }
+                    }.font(.caption.monospacedDigit()).padding(.vertical, 5)
+                }
+                Text("Bars compare elapsed time. First reply measures the first observed answer. Evidence comes from visible Zed entries. The last 20 measurements stay here across sessions in this workspace until disconnect.")
+                    .font(.caption).foregroundStyle(ZLTheme.muted)
+                Button("Clear recent results", role: .destructive) { session.clearBenchmarks() }
+            }
+        }
     }
 
     private func seconds(_ value: TimeInterval?) -> String {

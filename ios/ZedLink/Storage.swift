@@ -258,8 +258,10 @@ enum DeliveryReceipts {
         let id = profile.id.uuidString
         defaults.removeObject(forKey: "zedlink.target.\(id)")
         let selection = "zedlink.selected.\(profile.gatewayID.lowercased())."
+        let profilePrefixes = ["benchmarks", "draft", "pending", "commands", "terminal", "terminalDraft", "terminalCreate"]
+            .map { "zedlink.\($0).\(id)." }
         for key in defaults.dictionaryRepresentation().keys {
-            if key.hasPrefix("zedlink.benchmarks.\(id).") || key.hasPrefix("zedlink.draft.\(id).") || key.hasPrefix("zedlink.pending.\(id).") ||
+            if profilePrefixes.contains(where: { key.hasPrefix($0) }) ||
                 (lastRoute && (key.hasPrefix(selection) || key.hasPrefix(DeliveryReceipts.prefix(profile)))) {
                 defaults.removeObject(forKey: key)
             }

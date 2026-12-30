@@ -109,3 +109,91 @@ final class CompanionTests: XCTestCase {
         XCTAssertTrue(try XCTUnwrap(BenchmarkSample.export([sample])).contains("peakVRAMMiB"))
     }
 }
+
+extension CompanionTests {
+    func testHomeCatalogAndTerminalBounds() throws {
+        XCTAssertEqual(HomeTerminal.tail("one\ntwo\nthree\nfour\n"), "two\nthree\nfour")
+        XCTAssertEqual(HomeTerminal.tail(String(repeating: "a", count: 300)).count, 120)
+        let page = try XCTUnwrap(PublishedPage(["url": "http://localhost:3000/app", "interactive": true]))
+        XCTAssertTrue(page.interactive)
+        for url in ["http://localhost:3000/?key=value", "http://localhost:1234/#token",
+                    "https://example.invalid", "http://localhost.example.invalid"] {
+            XCTAssertNil(PublishedPage(["url": url]))
+        }
+    }
+
+    func testSimulatorGestureUsesDisplayedFrameAndBounds() throws {
+        let size = CGSize(width: 180, height: 360)
+        let center = CGPoint(x: 90, y: 180)
+        let tap = try XCTUnwrap(SimulatorGesture.request(from: center, to: center, size: size, frame: "a"))
+        XCTAssertEqual(tap["action"] as? String, "tap")
+        XCTAssertEqual(tap["frame"] as? String, "a")
+        XCTAssertEqual(tap["x"] as? Double, 0.5)
+        XCTAssertNil(tap["end_x"])
+        let swipe = try XCTUnwrap(SimulatorGesture.request(from: center, to: .zero, size: size, frame: "b"))
+        XCTAssertEqual(swipe["action"] as? String, "swipe")
+        XCTAssertEqual(swipe["end_y"] as? Double, 0)
+        XCTAssertNil(SimulatorGesture.request(from: center, to: CGPoint(x: -1, y: 0), size: size, frame: "a"))
+        XCTAssertNil(SimulatorGesture.request(from: center, to: center, size: size, frame: ""))
+        XCTAssertNil(SimulatorGesture.request(from: .zero, to: .zero, size: .zero, frame: "a"))
+    }
+
+    @MainActor func testPlanSeparatesMachinesAndBoundsDrafts() {
+        let plan = AgentPlan()
+        let thread = NativeThread(id: "same", title: "Shared", status: "Idle", currentTurnID: nil)
+        let target = ZedTarget(id: "same", label: "Project", available: true, instanceID: "i", epoch: "e")
+        for index in 0..<9 {
+            let profile = ConnectionProfile(name: "Machine", route: .local, endpoint: "https://test.invalid", gatewayID: String(index))
+            plan.toggle(MachineSession(profile: profile, target: target, thread: thread))
+        }
+        XCTAssertEqual(plan.destinations.count, 8)
+        if let first = plan.destinations.first { plan.toggle(first) }
+        XCTAssertEqual(plan.destinations.count, 7)
+        XCTAssertFalse(AgentPlan.canDraft("  /run"))
+        XCTAssertFalse(AgentPlan.canDraft("  "))
+        XCTAssertFalse(AgentPlan.canDraft(String(repeating: "a", count: 3001)))
+        XCTAssertTrue(AgentPlan.canDraft("Review the migration"))
+        plan.clear()
+        XCTAssertTrue(plan.destinations.isEmpty)
+    }
+
+    func testAnonymousWidgetExpiryAndProviderFreshness() throws {
+        let now = Date(timeIntervalSince1970: 2000)
+        let summary = AgentSummary(sampled: now, running: 3, attention: 1)
+        let data = try JSONEncoder().encode(summary)
+        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        XCTAssertEqual(Set(object.keys), ["sampled", "running", "attention"])
+        XCTAssertTrue(summary.current(at: now))
+        XCTAssertFalse(summary.current(at: now.addingTimeInterval(-1)))
+        XCTAssertFalse(summary.current(at: now.addingTimeInterval(90)))
+        let limit = ProviderLimit(provider: "local", unit: "tokens", limit: 3000, remaining: 2000, observed: 2000, reset: 3000)
+        XCTAssertTrue(limit.matches("local", at: 2300))
+        XCTAssertFalse(limit.matches("local", at: 2301))
+        XCTAssertFalse(limit.matches("other", at: 2000))
+        XCTAssertFalse(limit.matches("local", at: 1999))
+    }
+
+    @MainActor func testDocumentExcerptsAndShortcutDestination() throws {
+        let text = String(repeating: "界", count: 1000)
+        let excerpt = try XCTUnwrap(SharedDocument.excerpt(text, name: "test.log", partial: false))
+        XCTAssertTrue(excerpt.text.hasPrefix("Excerpt from test.log\n"))
+        XCTAssertTrue(excerpt.text.hasSuffix(String(repeating: "界", count: 933)))
+        XCTAssertTrue(excerpt.valid)
+        XCTAssertNil(SharedDocument.excerpt("binary\u{0}data", name: "demo", partial: false))
+        let draft = SharedDraft(text: "Check this", destination: "API")
+        XCTAssertEqual(try JSONDecoder().decode(SharedDraft.self, from: JSONEncoder().encode(draft)), draft)
+        XCTAssertFalse(SharedDraft(text: "Review", destination: "API\nServer").valid)
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        try Data([0xff, 0xfe]).write(to: url)
+        XCTAssertNil(SharedDocument.read(url))
+        try Data("log level = info".utf8).write(to: url)
+        XCTAssertTrue(try XCTUnwrap(SharedDocument.read(url)).text.contains("log level = info"))
+        let renderer = UIGraphicsPDFRenderer(bounds: CGRect(x: 0, y: 0, width: 300, height: 100))
+        try renderer.pdfData { context in
+            context.beginPage()
+            ("Fixture PDF" as NSString).draw(at: CGPoint(x: 10, y: 10), withAttributes: [.font: UIFont.systemFont(ofSize: 14)])
+        }.write(to: url)
+        XCTAssertTrue(try XCTUnwrap(SharedDocument.read(url)).text.contains("Fixture PDF"))
+    }
+}

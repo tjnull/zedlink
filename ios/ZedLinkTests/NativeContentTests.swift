@@ -74,6 +74,41 @@ final class ComposerFollowUpTests: XCTestCase {
 }
 
 final class TerminalInputTests: XCTestCase {
+    func testSnippetStorageAndCommandSafety() {
+        let first = ["connection", "project", "instance", "epoch", "terminal"]
+        let other = ["connection", "project", "new", "new", "different"]
+        XCTAssertEqual(CommandSnippet.storageKey(first), CommandSnippet.storageKey(other))
+        XCTAssertNotEqual(CommandSnippet.storageKey(first), CommandSnippet.storageKey(["connection", "other", "i", "e", "t"]))
+        XCTAssertNil(CommandSnippet.storageKey([]))
+        XCTAssertTrue(CommandSnippet(name: "Check", command: "git status").valid)
+        XCTAssertFalse(CommandSnippet(name: "Two", command: "one\ntwo").valid)
+        XCTAssertFalse(CommandSnippet(name: "Control", command: "test\u{1b}").valid)
+        XCTAssertEqual(TechnicalDictation.command("git status double dash short"), "git status --short")
+        XCTAssertEqual(TechnicalDictation.command("forward slash tmp"), "/tmp")
+    }
+
+    func testReviewAndPromptNavigationStayScopedToLoadedLines() throws {
+        let marks = PromptMark.marks(["## User\n\nOne", "## Assistant\n\nReply", "## User (checkpoint)\n\nTwo"], startingAt: 40)
+        XCTAssertEqual(marks.map(\.id), [40, 42])
+        XCTAssertEqual(marks.map(\.title), ["One", "Two"])
+        let line = ReviewLine(id: 19, text: "+let result = value")
+        let comment = ReviewComment(file: "App.swift", line: line, scope: ["fixture"], revision: "test")
+        let next = try XCTUnwrap(comment.appending("Check this assignment", to: "Existing draft"))
+        XCTAssertTrue(next.hasPrefix("Existing draft\n\nReview App.swift · diff line 19"))
+        XCTAssertTrue(next.hasSuffix("Check this assignment"))
+        XCTAssertNil(comment.appending("", to: ""))
+        XCTAssertNil(comment.appending("comment", to: String(repeating: "x", count: PendingSend.maximumPromptBytes)))
+    }
+
+    func testTerminalZoomUsesTheSameSizesAsSettings() {
+        XCTAssertEqual(TerminalDisplay.zoom(15, scale: 1.2), 18)
+        XCTAssertEqual(TerminalDisplay.zoom(15, scale: 0.8), 12)
+        XCTAssertEqual(TerminalDisplay.zoom(15, scale: 1.01), 15)
+        XCTAssertEqual(TerminalDisplay.zoom(12, scale: 0.2), 12)
+        XCTAssertEqual(TerminalDisplay.zoom(24, scale: 3), 24)
+        XCTAssertEqual(TerminalDisplay.zoom(18, scale: .nan), 18)
+    }
+
     @MainActor func testKeyboardDoesNotRewriteCommands() {
         let view = UITextView()
         TerminalSubmission.configure(view)
@@ -434,16 +469,20 @@ final class NativeContentTests: XCTestCase {
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
         let profile = ConnectionProfile(name: "Local", route: .local, endpoint: "https://demo.invalid", gatewayID: "DEMO")
-        let local = ["zedlink.draft.\(profile.id).a.t", "zedlink.pending.\(profile.id).a", "zedlink.target.\(profile.id)"]
+        let commands = try XCTUnwrap(CommandSnippet.storageKey([profile.id.uuidString, "a", "i", "e", "term"]))
+        let local = ["zedlink.draft.\(profile.id).a.t", "zedlink.pending.\(profile.id).a", "zedlink.target.\(profile.id)",
+                     commands, "zedlink.terminal.\(profile.id).a.i.e", "zedlink.terminalDraft.\(profile.id).a.i.e.term",
+                     "zedlink.terminalCreate.\(profile.id).a.i.e.t"]
         let shared = "zedlink.selected.demo.a"
         let other = "zedlink.draft.\(UUID()).a.t"
-        for key in local + [shared, other] { defaults.set("fixture", forKey: key) }
+        let preserved = [other, "zedlink.commands.\(UUID()).a", "zedlink.terminalPalette"]
+        for key in local + [shared] + preserved { defaults.set("fixture", forKey: key) }
         ProfileStore.forgetSessionData(profile, lastRoute: false, defaults: defaults)
         for key in local { XCTAssertNil(defaults.object(forKey: key)) }
         XCTAssertNotNil(defaults.object(forKey: shared))
         ProfileStore.forgetSessionData(profile, lastRoute: true, defaults: defaults)
         XCTAssertNil(defaults.object(forKey: shared))
-        XCTAssertNotNil(defaults.object(forKey: other))
+        for key in preserved { XCTAssertNotNil(defaults.object(forKey: key)) }
     }
 
     func testQueueRowsUseStableHandlesAndKeepLegacyEntriesReadOnly() throws {
