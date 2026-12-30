@@ -18,16 +18,14 @@ There is no documented stable App Store or Play Store release. Treat native pack
 
 The current iOS and Android source can display fenced Mermaid charts and layouts from an Agent reply through a bounded, paired-gateway PNG render request. Both keep the Mermaid source available to copy. This has passed a local gateway renderer test; the apps and an actual ACP conversation have not yet been checked on a phone with this change.
 
-## iOS 1.0.26 (27) local candidate
+## iOS 1.0.26 (27) internal TestFlight
 
 This source update needs an iOS 17+ phone, a paired watchOS 10+ Watch for the companion, and Xcode with both platform SDKs. Enable the App Group `group.dev.zedlink.app` on the phone and Share extension provisioning profiles. Sign the app and its three embedded products. The earlier simulator result above covers a previous version.
 
-[Release status for 1.0.26 (27)](iOS-Release-1.0.26.md): TJ's existing simulator
-run passed 91 unit and 20 selected UI tests and checked all three embedded
-products. All four device executables linked locally and seven selected tests
-passed on macOS. Asset catalog compilation timed out. Four-product packaging
-automation is prepared; App Group provisioning and local Xcode service access
-still block signed packaging and TestFlight delivery.
+[Build 27](iOS-Release-1.0.26.md) is available on internal TestFlight.
+The local simulator and CI each passed 91 unit and 20 UI tests. The local
+run skipped 11 paired-gateway tests. The signed IPA passed checks for all
+four products. External testers still await Apple beta review of build 23.
 
 | Feature | How to try it |
 | --- | --- |

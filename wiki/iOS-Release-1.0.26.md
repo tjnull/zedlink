@@ -1,9 +1,8 @@
 # ZedLink iOS 1.0.26 (27) release status
 
-Updated December 29, 2026. **Build 27 has not been uploaded to TestFlight.**
-TJ's completed simulator run passed 111 tests and checked all three embedded
-products. All four device executables also linked on the Mac. Signed
-packaging remains blocked by local execution services and App Group provisioning.
+**Build 27 is available on internal TestFlight.** Apple processed 1.0.26 (27)
+and confirmed access for the internal group. The external ZedLink Testers group
+still has build 23 awaiting beta review.
 
 ## Source
 
@@ -78,8 +77,8 @@ SDK version. Passing the installed SDK path to the Clang linker driver with
 watchOS 10.0 minimum for the Watch, and SDK 26.5 for all four binaries.
 
 The companion checker passed on a diagnostic app layout containing those
-executables and locally expanded property lists. Both asset catalog compiles
-timed out. This layout lacks a completed Xcode archive and distribution signatures.
+executables and locally expanded property lists. The initial asset catalog compiles
+timed out. The subsequent signed Xcode archive below supersedes this diagnostic build.
 
 Seven existing test methods ran successfully with macOS XCTest using portable
 Swift sources and extracted declarations. They cover Share inbox retention,
@@ -108,55 +107,41 @@ the repository; see [packaging setup](iOS-Packaging.md).
 
 Seven local packaging regression tests pass, including rejection of missing groups,
 wrong certificates, development/ad hoc profiles, stale Watch versions and simulator
-products. These tests validate the release checks; native archive/export has not run
-successfully in this executor. The IPA verifier checks the Mach-O platform
+products. The local archive, export and signature checks also passed. The IPA verifier checks the Mach-O platform
 and SDK against the bundle metadata. The check passed for both executables in
 the earlier build 23 IPA and all four build 27 diagnostic executables. XcodeGen
 also produced the expected four Release profile mappings in an isolated dry run
 with synthetic identifiers.
 
-## Provisioning progress and remaining gates
+## Local simulator and signed distribution
 
-Apple API readback confirmed the new Share and Watch bundle IDs were missing.
-Both are now registered. The Watch App Store profile is created and installed;
-its CMS content signature and expected certificate/entitlements were checked.
-macOS trust/signing verification remains a separate uncompleted gate.
+After a Mac restart and installation of the watchOS 26.5 runtime, Xcode 26.6
+completed the local iOS 26.5 simulator run at `c7e4539`.
+91 unit and 20 UI tests passed with zero failures. The 11 paired-gateway tests
+were skipped locally. The embedded Share, Live Activity and Watch products
+passed the companion checks on both the simulator app and the device archive.
 
-The Share App ID has the App Groups capability enabled. **The group is not yet
-assigned**, and no incomplete Share profile was issued. The phone's existing
-production-push profile has no App Group grant. Its current profile was preserved
-until group assignment can be completed and replacement profiles obtained.
+The phone and Share profiles both grant `group.dev.zedlink.app`. The phone
+retains production push. Four profiles were validated before local archive
+and export. The verifier passes the optional certificate prefix directly to
+`codesign` with an equals sign. The archive used `7f4a6b7cb63bd965c27e5f49e8c8ebac40f85c76`
+with unchanged iOS inputs from the simulator run.
 
-Register/assign `group.dev.zedlink.app` to the phone and Share App IDs using the
-Developer portal or Xcode, then regenerate those two profiles. Enabling the
-capability alone does not assign a group. Apple's [capability instructions](https://developer.apple.com/help/account/identifiers/enable-app-capabilities)
-describe the assignment and affected profile regeneration.
+All four exported products passed strict signature, distribution certificate,
+profile, entitlement, device SDK, platform, identifier and version checks.
+IPA SHA-256 is `e187a2ad684ba252e5ac735de10334a17e9883bfe808e0e712b69c4517880027`.
 
-### Local execution blocker
+## TestFlight
 
-The full `xcodebuild build` aborts with SIGABRT (subprocess -6 / shell status 134)
-before target compilation. CoreSimulator service lookup is refused. The logs also
-report unavailable file-event/cache services. A fresh `xcodebuild -list` probe at
-23:42 UTC also aborted with -6. The generic build, dedicated QA simulator run,
-and automatic provisioning attempt all stopped in CoreDevice discovery at
-`xpc_add_bundle`. Local iOS simulator testing, signing, installation, and
-TestFlight upload remain incomplete. The successful simulator evidence above
-comes from TJ's existing GitHub run.
+Apple reported **1.0.26 (27) VALID / IN_BETA_TESTING** at 20:57 Eastern on
+December 29, 2026. Upload warning 90725 flags the iOS 27 SDK requirement
+for uploads starting in April 2027.
+The internal group's build assignment and the testing notes were verified.
+Internal availability does not confirm a physical installation.
 
-Resume in a Mac desktop execution session with working native services. Run the
-applicable unit/UI checks on isolated data and the existing companion verifier
-against the actual device app. Complete App Group assignment and both affected
-profiles, then use the four-product packaging path. Verify the signed IPA before
-uploading and read back Apple processing and exact tester-group access afterward.
-
-## Apple status, rechecked December 29 Eastern time
-
-Latest uploaded build remains **1.0.22 (23)**, **VALID / IN_BETA_TESTING** internally.
-Its external state is **WAITING_FOR_BETA_REVIEW**. The newer source versions do
-not establish delivery of builds 24 through 27.
-
-ZedLink-only public enrollment: https://testflight.apple.com/join/zsq5tjtX
-
-Public downloads await Apple's beta approval. Physical Watch synchronization,
-Share Sheet operation, push/Live Activity delivery and live gateway behavior remain
-unverified for this candidate. Android/Google Play delivery requires separate evidence.
+The [ZedLink Testers enrollment link](https://testflight.apple.com/join/zsq5tjtX) is enabled.
+Build 23 remains **WAITING_FOR_BETA_REVIEW** for this separate external group.
+Build 27 is **READY_FOR_BETA_SUBMISSION** and has only been distributed internally.
+Public downloads remain unconfirmed. Physical Watch synchronization, Share
+Sheet operation, push and Live Activity delivery, and a live gateway round trip
+still need device checks. Android and Google Play delivery remain separate.
