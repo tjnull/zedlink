@@ -146,13 +146,13 @@ struct CommandSnippets: View {
     @Binding var draft: String
     @State private var entries: [CommandSnippet] = []
     @State private var item = CommandSnippet(name: "", command: "")
-    @State private var error = ""
+    @State private var storageIssue = ""
     @State private var loaded = false
 
     var body: some View {
         NavigationStack {
             List {
-                if !error.isEmpty { Text(error).foregroundStyle(.orange) }
+                if !storageIssue.isEmpty { Text(storageIssue).foregroundStyle(.orange) }
                 Section {
                     TextField("Name", text: $item.name)
                     TextField("One-line command", text: $item.command, axis: .vertical)
@@ -192,7 +192,7 @@ struct CommandSnippets: View {
                     if !text.isEmpty { entries = try JSONDecoder().decode([CommandSnippet].self, from: Data(text.utf8)) }
                     item.command = draft
                     loaded = true
-                } catch { error = "Unlock this device to read your snippets." }
+                } catch { storageIssue = "Unlock this device to read your snippets." }
             }
         }
     }
@@ -203,8 +203,8 @@ struct CommandSnippets: View {
             let text = String(decoding: try JSONEncoder().encode(updated), as: UTF8.self)
             try LocalVault.shared.saveDraft(updated.isEmpty ? "" : text, name: key)
             entries = updated
-            error = ""
+            storageIssue = ""
             return true
-        } catch { error = "Couldn’t save changes. Unlock your device and try again."; return false }
+        } catch { storageIssue = "Couldn’t save changes. Unlock your device and try again."; return false }
     }
 }
