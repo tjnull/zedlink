@@ -226,7 +226,8 @@ def verify_ipa(ipa, out, config, report):
             check_profile(profile, identifier, config)
             require(profile["UUID"] == report["profiles"][identifier]["uuid"], f"Unexpected exported profile: {target}")
             certificate_prefix = root / (target + "-certificate-")
-            run(["codesign", "-d", "--extract-certificates", certificate_prefix, bundle], stderr=subprocess.DEVNULL)
+            # codesign treats a space-separated optional prefix as another input file.
+            run(["codesign", "-d", f"--extract-certificates={certificate_prefix}", bundle], stderr=subprocess.DEVNULL)
             signer = hashlib.sha1(Path(str(certificate_prefix) + "0").read_bytes()).hexdigest().upper()
             require(signer == config["signing_identity"].upper(), f"Unexpected signing certificate: {target}")
             checks.append({"target": target, "bundle": identifier, "version": report["version"],
