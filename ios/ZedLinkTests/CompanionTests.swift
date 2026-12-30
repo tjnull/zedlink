@@ -188,12 +188,14 @@ extension CompanionTests {
         try Data([0xff, 0xfe]).write(to: url)
         XCTAssertNil(SharedDocument.read(url))
         try Data("log level = info".utf8).write(to: url)
-        XCTAssertTrue(try XCTUnwrap(SharedDocument.read(url)).text.contains("log level = info"))
+        let log = try XCTUnwrap(SharedDocument.read(url))
+        XCTAssertEqual(log.text, "File " + url.lastPathComponent + "\nlog level = info")
         let renderer = UIGraphicsPDFRenderer(bounds: CGRect(x: 0, y: 0, width: 300, height: 100))
         try renderer.pdfData { context in
             context.beginPage()
             ("Fixture PDF" as NSString).draw(at: CGPoint(x: 10, y: 10), withAttributes: [.font: UIFont.systemFont(ofSize: 14)])
         }.write(to: url)
-        XCTAssertTrue(try XCTUnwrap(SharedDocument.read(url)).text.contains("Fixture PDF"))
+        let document = try XCTUnwrap(SharedDocument.read(url))
+        XCTAssertTrue(document.text.contains("Fixture PDF"), document.text)
     }
 }

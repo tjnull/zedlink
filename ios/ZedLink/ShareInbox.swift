@@ -90,11 +90,23 @@ enum SharedDocument {
         let access = url.startAccessingSecurityScopedResource()
         guard access || !requireScope else { return nil }
         defer { if access { url.stopAccessingSecurityScopedResource() } }
-        guard let info = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]),
-              info.isRegularFile == true, info.isSymbolicLink != true, let size = info.fileSize,
-              size > 0, size <= 12 * 1024 * 1024, let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+        // A file provider can replace the contents at the same URL. Read the
+        // current file's length from its handle, independent of URL metadata caches.
+        var source = url
+        source.removeAllCachedResourceValues()
+        guard let info = try? source.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
+              info.isRegularFile == true, info.isSymbolicLink != true,
+              let handle = try? FileHandle(forReadingFrom: source) else { return nil }
         defer { try? handle.close() }
-        guard let data = try? handle.read(upToCount: size), data.count == size else { return nil }
+        let data: Data
+        do {
+            let length = try handle.seekToEnd()
+            guard length > 0, length <= 12 * 1024 * 1024 else { return nil }
+            try handle.seek(toOffset: 0)
+            guard let bytes = try handle.read(upToCount: Int(length) + 1),
+                  bytes.count == Int(length) else { return nil }
+            data = bytes
+        } catch { return nil }
         if data.starts(with: Data("%PDF-".utf8)) {
             guard let pdf = PDFDocument(data: data), !pdf.isEncrypted, pdf.allowsCopying else { return nil }
             var text = ""
