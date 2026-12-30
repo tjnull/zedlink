@@ -42,7 +42,9 @@ companion-checker or workflow difference from that commit blocks preparation.
   and final IPA verification under the shared build lock. Use a fresh output
   directory; a prior `prepare` attempt is retained rather than overwritten.
 - `verify` repeats checks on the existing exported IPA and its saved preflight
-  record. It never marks the build uploaded or device-tested.
+  record. It compares the executable platform and SDK from `vtool -show-build`
+  with the device target and `DTSDKName` for each product. It never marks the
+  build uploaded or device-tested.
 
 After a verified IPA exists, the private uploader must check its hash and all four
 bundle records, ensure the exact version/build is unused in Apple, and retain its

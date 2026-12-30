@@ -24,7 +24,8 @@ This source update needs an iOS 17+ phone, a paired watchOS 10+ Watch for the co
 
 [Release status for 1.0.26 (27)](iOS-Release-1.0.26.md): TJ's existing simulator
 run passed 91 unit and 20 selected UI tests and checked all three embedded
-products. Mac native object compilation also passed. Four-product packaging
+products. All four device executables linked locally and seven selected tests
+passed on macOS. Asset catalog compilation timed out. Four-product packaging
 automation is prepared; App Group provisioning and local Xcode service access
 still block signed packaging and TestFlight delivery.
 

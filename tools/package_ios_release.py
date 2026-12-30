@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import re
 import shlex
 import shutil
 import subprocess
@@ -85,6 +86,20 @@ def check_profile(profile, identifier, config, now=None):
             "signing_identity must be the distribution certificate SHA-1 fingerprint")
     require(any(hashlib.sha1(c).hexdigest().upper() == certificate
                 for c in profile["DeveloperCertificates"]), f"Wrong certificate: {identifier}")
+
+
+def check_device_binary(target, load_commands, sdk_name):
+    """Match every Mach-O slice to its device platform and Info.plist SDK."""
+    platform = "watchos" if target == "ZedLinkWatch" else "iphoneos"
+    expected = "WATCHOS" if platform == "watchos" else "IOS"
+    sdk = re.fullmatch(platform + r"(\d+(?:\.\d+)*)", sdk_name)
+    require(sdk is not None, f"Missing or incorrect device SDK: {target}")
+    slices = load_commands.split("cmd LC_BUILD_VERSION")[1:]
+    require(slices, f"Missing build version in executable: {target}")
+    for section in slices:
+        fields = dict(re.findall(r"^\s*(platform|sdk)\s+(\S+)", section, re.M))
+        require(fields.get("platform") == expected, f"Wrong executable platform: {target}")
+        require(fields.get("sdk") == sdk.group(1), f"Executable SDK mismatch: {target}")
 
 
 def check_info(info, target, version, build):
@@ -202,6 +217,8 @@ def verify_ipa(ipa, out, config, report):
             check_info(info, target, report["version"], report["build"])
             executable = bundle / info["CFBundleExecutable"]
             require(executable.is_file(), f"Missing executable: {target}")
+            check_device_binary(target, run(["xcrun", "vtool", "-show-build", executable], text=True),
+                                info.get("DTSDKName", ""))
             run(["codesign", "--verify", "--deep", "--strict", bundle], stderr=subprocess.STDOUT)
             ent = plistlib.loads(run(["codesign", "-d", "--entitlements", ":-", bundle], stderr=subprocess.DEVNULL))
             check_entitlements(ent, identifier, config["team_id"])

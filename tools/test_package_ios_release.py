@@ -4,7 +4,7 @@ import datetime as dt
 import hashlib
 import unittest
 
-from package_ios_release import GROUP, GROUP_KEY, PRODUCTS, check_info, check_profile
+from package_ios_release import GROUP, GROUP_KEY, PRODUCTS, check_device_binary, check_info, check_profile
 
 
 class ReleaseGateTests(unittest.TestCase):
@@ -26,6 +26,16 @@ class ReleaseGateTests(unittest.TestCase):
 
     def check(self, profile, identifier):
         check_profile(profile, identifier, self.config, self.now)
+
+    def test_device_metadata_cannot_hide_a_simulator_slice_or_wrong_sdk(self):
+        device = "cmd LC_BUILD_VERSION\n platform IOS\n minos 17.0\n sdk 26.5\n"
+        watch = device.replace("IOS", "WATCHOS")
+        check_device_binary("ZedLink", device, "iphoneos26.5")
+        check_device_binary("ZedLinkWatch", watch, "watchos26.5")
+        for output in ("", watch, device.replace("26.5", "17.0"),
+                       device.replace("IOS", "IOSSIMULATOR") + device):
+            with self.subTest(output=output), self.assertRaises(ValueError):
+                check_device_binary("ZedLink", output, "iphoneos26.5")
 
     def test_four_distribution_profiles(self):
         for identifier, _ in PRODUCTS.values():

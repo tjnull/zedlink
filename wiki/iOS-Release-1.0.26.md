@@ -2,7 +2,7 @@
 
 Updated December 29, 2026. **Build 27 has not been uploaded to TestFlight.**
 TJ's completed simulator run passed 111 tests and checked all three embedded
-products. Mac object compilation also passed for all four targets. Signed
+products. All four device executables also linked on the Mac. Signed
 packaging remains blocked by local execution services and App Group provisioning.
 
 ## Source
@@ -68,6 +68,25 @@ APNs condition. Existing `ApprovalNotifications.swift` Sendable warnings remain.
 | Share extension | `f65551980f71e5a9c355d78e01c021451678ec51c827cfb142de307984fd5832` |
 | Watch app | `096b15a39da3b1fb52f3926dfb3611d8a4f91ff8444049980a9166a99bec829a` |
 
+### Local device linking and host tests
+
+On December 29 Eastern time, the Mac linked the four verified object files with
+the installed Apple toolchain. The first direct link used the minimum OS as the
+SDK version. Passing the installed SDK path to the Clang linker driver with
+`-Xclang-linker -isysroot -Xclang-linker <sdk-path>` corrected this. Apple's
+`vtool -show-build` confirmed iOS 17.0 minimum for the phone and extensions,
+watchOS 10.0 minimum for the Watch, and SDK 26.5 for all four binaries.
+
+The companion checker passed on a diagnostic app layout containing those
+executables and locally expanded property lists. Both asset catalog compiles
+timed out. This layout lacks a completed Xcode archive and distribution signatures.
+
+Seven existing test methods ran successfully with macOS XCTest using portable
+Swift sources and extracted declarations. They cover Share inbox retention,
+Watch summary fields and expiry, model selection, and notification deduplication.
+These overlap the CI suite. The Share test used a temporary directory and did
+not exercise a provisioned App Group on a device.
+
 ## Four-product release automation
 
 The new [packaging helper](../tools/package_ios_release.py) handles the phone,
@@ -87,10 +106,14 @@ An IPA verification receipt is written only after these gates pass. The helper
 does not upload. Account-specific configuration, profiles and receipts stay outside
 the repository; see [packaging setup](iOS-Packaging.md).
 
-Six local packaging regression tests pass, including rejection of missing groups,
+Seven local packaging regression tests pass, including rejection of missing groups,
 wrong certificates, development/ad hoc profiles, stale Watch versions and simulator
 products. These tests validate the release checks; native archive/export has not run
-successfully in this executor.
+successfully in this executor. The IPA verifier checks the Mach-O platform
+and SDK against the bundle metadata. The check passed for both executables in
+the earlier build 23 IPA and all four build 27 diagnostic executables. XcodeGen
+also produced the expected four Release profile mappings in an isolated dry run
+with synthetic identifiers.
 
 ## Provisioning progress and remaining gates
 
@@ -114,9 +137,10 @@ describe the assignment and affected profile regeneration.
 The full `xcodebuild build` aborts with SIGABRT (subprocess -6 / shell status 134)
 before target compilation. CoreSimulator service lookup is refused. The logs also
 report unavailable file-event/cache services. A fresh `xcodebuild -list` probe at
-23:42 UTC also aborted with -6; even project discovery is affected. No simulator
-tests, linked application, asset packaging, signed archive/export, device installation
-or TestFlight upload completed locally. The successful simulator evidence above
+23:42 UTC also aborted with -6. The generic build, dedicated QA simulator run,
+and automatic provisioning attempt all stopped in CoreDevice discovery at
+`xpc_add_bundle`. Local iOS simulator testing, signing, installation, and
+TestFlight upload remain incomplete. The successful simulator evidence above
 comes from TJ's existing GitHub run.
 
 Resume in a Mac desktop execution session with working native services. Run the
@@ -125,7 +149,7 @@ against the actual device app. Complete App Group assignment and both affected
 profiles, then use the four-product packaging path. Verify the signed IPA before
 uploading and read back Apple processing and exact tester-group access afterward.
 
-## Apple status, checked 22:18 UTC
+## Apple status, rechecked December 29 Eastern time
 
 Latest uploaded build remains **1.0.22 (23)**, **VALID / IN_BETA_TESTING** internally.
 Its external state is **WAITING_FOR_BETA_REVIEW**. The newer source versions do
