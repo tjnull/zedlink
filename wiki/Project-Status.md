@@ -11,7 +11,7 @@ ZedLink is public development software. Shared protocol support does not prove t
 | Linux host and browser/PWA | Most complete path; authenticated gateway fixtures and isolated native Zed tests exist |
 | Same-thread remote control | Demonstrated for explicitly exposed native Agent threads; Zed remains authoritative |
 | iPhone Safari | A physical same-thread round trip over trusted Tailscale HTTPS has been recorded |
-| iOS native app | [Build 28](iOS-Release-1.0.27.md) is on internal TestFlight. 126 local tests passed and 12 paired-gateway tests were skipped. Builds 23 and 27 await external beta review. |
+| iOS native app | [Build 28](iOS-Release-1.0.27.md) is on internal TestFlight. 126 local tests passed and 12 paired-gateway tests were skipped. Builds 23, 27 and 28 await external beta review. Public enrollment is pending. |
 | Android native app | Source and development build metadata implemented; current terminal input/layout and speech fixes need fresh device validation |
 | Background native notifications | APNs and optional Android FCM integration in source. Provider configuration and physical delivery remain unverified |
 | Apple Watch | The signed companion ships in internal TestFlight build 28. Physical Watch synchronization still needs testing. |

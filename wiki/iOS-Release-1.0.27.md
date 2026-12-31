@@ -40,6 +40,8 @@ Live Activities while a task is running.
 ## External testing
 
 [ZedLink Testers](https://testflight.apple.com/join/zsq5tjtX) is the separate
-external group. Builds 23 and 27 are waiting for beta review. The link is
-enabled and the join page still declines enrollment. Build 28 is ready for
-external submission and has not been submitted for that separate review.
+external group. On December 30, Apple accepted build 28 for external review.
+Builds 23, 27 and 28 are waiting for beta review. The link is enabled with
+no device filters or tester cap. Automatic notifications are on. The public
+page still declined enrollment after submission. Check the page again
+after Apple approves an external build before sharing the link publicly.
