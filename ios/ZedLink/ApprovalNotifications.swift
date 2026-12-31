@@ -63,6 +63,27 @@ final class ZedLinkAPNsDelegate: NSObject, UIApplicationDelegate {
         pushHistory = Array(([entry] + pushHistory).sorted { $0.date > $1.date }.prefix(40))
     }
 
+    // Only an actual remote notification response can set this. Foreground
+    // presentation and Notification Center scans are observations, not taps.
+    private var pendingTap: (gateway: UUID, receipt: UUID, expires: Date)?
+
+    func recordTestTap(_ data: [String: String], now: Date = Date()) {
+        guard enabled, data["type"] == "push_test",
+              let gateway = UUID(uuidString: data["gateway"] ?? ""),
+              let receipt = UUID(uuidString: data["test_receipt"] ?? "") else { return }
+        pendingTap = (gateway, receipt, now.addingTimeInterval(300))
+    }
+
+    func testTap(for gateway: String, now: Date = Date()) -> UUID? {
+        guard enabled, let tap = pendingTap, tap.expires > now,
+              UUID(uuidString: gateway) == tap.gateway else { return nil }
+        return tap.receipt
+    }
+
+    func finishTestTap(_ receipt: UUID) {
+        if pendingTap?.receipt == receipt { pendingTap = nil }
+    }
+
     private func observeDeliveredTest(_ notification: UNNotification, foreground: Bool = false) {
         let request = notification.request
         guard request.trigger is UNPushNotificationTrigger,
@@ -240,6 +261,7 @@ final class ZedLinkAPNsDelegate: NSObject, UIApplicationDelegate {
         remoteToken = nil
         setNativePushStatus("Removal pending gateway reconnect…")
         status = blocked ? "Blocked in iPhone Settings" : "Local Agent alerts disabled"
+        pendingTap = nil
         responses.clear()
         let center = UNUserNotificationCenter.current()
         center.getPendingNotificationRequests { requests in
@@ -466,11 +488,15 @@ final class ZedLinkAPNsDelegate: NSObject, UIApplicationDelegate {
         let data = response.notification.request.content.userInfo.reduce(into: [String: String]()) { result, pair in
             if let key = pair.key as? String, let value = pair.value as? String { result[key] = value }
         }
+        let routing = data.filter { $0.key != "test_receipt" }
         Task { @MainActor in
             self.observeDeliveredTest(response.notification)
             if response.actionIdentifier != UNNotificationDismissActionIdentifier {
-                let id = data["event"].map { (data["gateway"] ?? "") + ":" + $0 } ?? response.notification.request.identifier
-                self.responses.enqueue(id: id, data: data, action: self.enabled ? response.actionIdentifier : "review")
+                if response.notification.request.trigger is UNPushNotificationTrigger {
+                    self.recordTestTap(data)
+                }
+                let id = routing["event"].map { (routing["gateway"] ?? "") + ":" + $0 } ?? response.notification.request.identifier
+                self.responses.enqueue(id: id, data: routing, action: self.enabled ? response.actionIdentifier : "review")
             }
             // Acknowledge OS delivery promptly; network readiness is handled by the app.
             completionHandler()

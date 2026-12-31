@@ -85,14 +85,22 @@ def main():
                 const done=arguments[0];
                 rpc("machine.metrics",{}).then(done,()=>done(null));
             """)
+        counter = dict(provider="local", unit="tokens", limit=2048, remaining=1078,
+                       observed=int(time.time()), reset=int(time.time()) + 3600)
+        stale = {**counter, "observed": counter["observed"] - 1000}
+        write_private_text(a[2] / "provider-limits.json", json.dumps([stale, counter]))
         assert counters() == {"enabled": False, "sample": None}
         policy = json.loads((a[2] / "host.json").read_bytes())
         policy["benchmark_metrics"] = True
         write_private_text(a[2] / "host.json", json.dumps(policy))
         first = counters()
         assert first["enabled"] and "wake" not in first["sample"]
+        assert first["sample"]["provider_limits"] == [counter]
+        write_private_text(a[2] / "provider-limits.json", json.dumps([{**counter, "unexpected": "fixture"}]))
         time.sleep(1.1)
         measured = counters()["sample"]
+        assert "provider_limits" not in measured
+        print("PASS opt-in provider quota, stale sample exclusion and unexpected-field rejection")
         assert 0 <= measured["cpu_percent"] <= 100 and measured["logical_cpus"] > 0
         assert 0 <= measured["memory_used_mib"] <= measured["memory_total_mib"]
         assert 0 <= measured["swap_used_mib"] <= measured["swap_total_mib"]

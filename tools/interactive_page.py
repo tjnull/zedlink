@@ -87,6 +87,8 @@ class PageSession:
             self.frame = None  # Consume even if the browser or connection fails.
             if action == "back":
                 browser.back()
+            elif action == "forward":
+                browser.forward()
             elif action == "home":
                 browser.get(self.page)
             elif action == "scroll":

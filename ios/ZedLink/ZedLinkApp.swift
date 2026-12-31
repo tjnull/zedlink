@@ -1,4 +1,5 @@
 import SwiftUI
+import WidgetKit
 
 @main @MainActor struct ZedLinkApp: App {
     @UIApplicationDelegateAdaptor(ZedLinkAPNsDelegate.self) private var pushDelegate
@@ -11,6 +12,7 @@ import SwiftUI
     @Environment(\.scenePhase) private var scenePhase
     @AppStorage("zedlink.appearance") private var appearance = "dark"
     @AppStorage("zedlink.watchSummary") private var shareWatchSummary = false
+    @AppStorage("zedlink.voiceSummary") private var voiceSummary = false
     @State private var selectedTab = 0
     @ObservedObject private var launch = WorkspaceLaunch.shared
     @State private var sessionsPath: [String] = []
@@ -50,17 +52,25 @@ import SwiftUI
                     do { try await Task.sleep(for: .seconds(8)) } catch { return }
                 }
             }
-            .task(id: [String(shareWatchSummary), String(lock.locked), String(scenePhase == .active),
+            .task(id: [String(shareWatchSummary), String(voiceSummary), String(lock.locked), String(scenePhase == .active),
                         session.state == .live ? "live" : "offline"] + session.operationScope) {
-                guard shareWatchSummary, !lock.locked, session.state == .live, !session.demoPreview else {
+                if !shareWatchSummary && WatchRelay.shared.report.connected { WatchRelay.shared.publish(.unavailable) }
+                if !voiceSummary || lock.locked || session.state != .live || session.demoPreview {
+                    updateSummary(nil)
+                }
+                guard shareWatchSummary || voiceSummary, !lock.locked, session.state == .live, !session.demoPreview else {
                     if !session.demoPreview { WatchRelay.shared.publish(.unavailable) }
                     return
                 }
                 guard scenePhase == .active else { return }
                 while !Task.isCancelled {
                     let snapshot = await session.watchSnapshot()
-                    guard !Task.isCancelled, shareWatchSummary, !lock.locked, scenePhase == .active else { return }
-                    WatchRelay.shared.publish(snapshot)
+                    guard !Task.isCancelled, !lock.locked, scenePhase == .active else { return }
+                    if shareWatchSummary { WatchRelay.shared.publish(snapshot) }
+                    if voiceSummary {
+                        updateSummary(snapshot.connected ? AgentSummary(sampled: snapshot.sampled,
+                            running: snapshot.running, attention: snapshot.attention) : nil)
+                    }
                     do { try await Task.sleep(for: .seconds(25)) } catch { return }
                 }
             }
@@ -92,6 +102,19 @@ import SwiftUI
         }
     }
 
+    private func updateSummary(_ summary: AgentSummary?) {
+        guard let defaults = UserDefaults(suiteName: AgentSummary.suite) else { return }
+        let old = AgentSummary.read()
+        if let summary, let data = try? JSONEncoder().encode(summary) {
+            defaults.set(data, forKey: AgentSummary.kind)
+        } else {
+            defaults.removeObject(forKey: AgentSummary.kind)
+        }
+        if old?.running != summary?.running || old?.attention != summary?.attention || summary == nil {
+            WidgetCenter.shared.reloadTimelines(ofKind: AgentSummary.kind)
+        }
+    }
+
     private func openShortcut() {
         guard !lock.locked, let destination = launch.destination else { return }
         launch.destination = nil
@@ -111,6 +134,9 @@ import SwiftUI
                     if let id = session.selectedThreadID { sessionsPath = [id] }
                     selectedTab = 0
                 }.navigationTitle("Benchmarks")
+                .onChange(of: session.selectedThreadID) { _, _ in
+                    if selectedTab == 4 { sessionsPath = [] }
+                }
             }
             .tabItem { Label("Benchmarks", systemImage: "gauge.with.dots.needle.67percent") }.tag(4)
             ConnectionsView(draft: $connectionDraft)
@@ -119,7 +145,7 @@ import SwiftUI
                 .tabItem { Label("Settings", systemImage: "gearshape") }.tag(2)
         }
         #if DEBUG
-        .sheet(isPresented: .constant(ProcessInfo.processInfo.arguments.contains("--zedlink-terminal-demo"))) {
+        .fullScreenCover(isPresented: .constant(ProcessInfo.processInfo.arguments.contains("--zedlink-terminal-demo"))) {
             NativeTerminalScreen().environmentObject(session)
         }
         .sheet(isPresented: .constant(ProcessInfo.processInfo.arguments.contains("--zedlink-model-demo"))) {

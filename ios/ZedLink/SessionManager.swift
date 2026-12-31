@@ -3,6 +3,7 @@ import Combine
 import Network
 
 @MainActor final class SessionManager: ObservableObject {
+    let agentPlan = AgentPlan()
     @Published private(set) var profile: ConnectionProfile?
     @Published private(set) var readOnly = false
     @Published private(set) var desktopProjects: [DesktopWorkspace] = []
@@ -208,7 +209,7 @@ import Network
             if newValue != selectedThreadID {
                 saveDraftFiles()
                 benchmarkRun = nil
-                clearBenchmarks()
+                benchmarkIssue = ""
             }
         }
         didSet {
@@ -282,7 +283,7 @@ import Network
             do { try await Task.sleep(for: .seconds(2)) } catch { return }
         }
     }
-    @Published private(set) var benchmarkResults: [BenchmarkRun] = []
+    @Published private(set) var benchmarkResults: [BenchmarkSample] = []
     @Published private(set) var benchmarkIssue = ""
     private var preparingBenchmark = false
     @Published private(set) var pending: PendingSend?
@@ -392,7 +393,7 @@ import Network
         pausedSends.removeAll()
     }
 
-    private func resetConnection() {
+    private func resetConnection(retainTerminalDrafts: Bool = false) {
         pushRetry?.cancel(); pushRetry = nil
         pushSync = nil; pushSyncRequested = false
         ApprovalNotifications.shared.setNativePushStatus("Connect to a gateway to check Apple Push.")
@@ -405,7 +406,7 @@ import Network
         diffRequest = UUID(); workspaceRequest = UUID(); searchRequest = UUID()
         requestedTerminalID = nil
         requestedTerminalSize = nil
-        terminalDrafts.removeAll()
+        if !retainTerminalDrafts { terminalDrafts.removeAll() }
         terminalHistory.removeAll()
         hardwareSample = nil
         hardwareStatus = "Checking desktop counters…"
@@ -495,7 +496,7 @@ import Network
         let previousPending = sameProfile && sameTarget ? pending : nil
         if previousPending == nil { retryCredential = nil }
         let previousTarget = sameGateway ? targetID : nil
-        if sameProfile { resetConnection() } else { disconnect() }
+        if sameProfile { resetConnection(retainTerminalDrafts: sameTarget) } else { disconnect() }
         draft = ""
         let current = generation
         targets = previousTargets.map { target in
@@ -786,6 +787,16 @@ import Network
             #endif
             try await gateway.registerAPNs(token: token, environment: environment)
             guard current == generation, notifications.enabled, notifications.permitted else { return }
+            if let receipt = notifications.testTap(for: profile.gatewayID) {
+                do {
+                    try await gateway.acknowledgeTestTap(receipt)
+                    notifications.finishTestTap(receipt)
+                    notifications.observeTest(gateway: profile.gatewayID, date: Date(), title: "Gateway confirmed test tap")
+                } catch GatewayFailure.native("STALE_TEST") {
+                    notifications.finishTestTap(receipt)
+                }
+                guard current == generation else { return }
+            }
             let registered = try await gateway.apnsStatus()
             guard current == generation, notifications.enabled, notifications.permitted,
                   token == notifications.remoteToken else { return }
@@ -793,6 +804,7 @@ import Network
             let message: String
             switch registered.test {
             case "scheduled": message = "Test scheduled. Lock the iPhone now."
+            case "accepted" where registered.opened: message = "Apple accepted the test and the gateway confirmed your tap."
             case "accepted": message = "Apple accepted the last test. If it didn’t appear, check Lock Screen alerts, Focus and Apple Watch."
             case "failed": message = "The last test failed. Check the APNs key, signing environment and gateway network."
             case "expired": message = "Apple rejected this device token. Check the signed build and register again."
@@ -1020,7 +1032,7 @@ import Network
         ])
     }
 
-    func openMachine(_ row: MachineSession) async -> Bool {
+    func openMachine(_ row: MachineSession, navigate: Bool = true) async -> Bool {
         guard state != .connecting, !demoPreview, canLeaveWorkspace else { return false }
         guard attachments.isEmpty, contextPaths.isEmpty, !sending else {
             issue = "Finish sending or remove attachments and context before switching machines."
@@ -1045,7 +1057,7 @@ import Network
         if snapshot?.threadID != row.thread.id || selectedThreadID != row.thread.id { await select(row.thread.id) }
         guard generation == connected, selectedThreadID == row.thread.id, snapshot?.threadID == row.thread.id,
               snapshot?.epoch == epoch, snapshot?.instanceID == instanceID else { return false }
-        notificationThreadID = row.thread.id
+        if navigate { notificationThreadID = row.thread.id }
         return true
     }
 
@@ -1209,6 +1221,12 @@ import Network
             ZedTarget(id: "demo-workspace", label: "Orbit Notes", available: true, instanceID: "demo-notes", epoch: "demo-epoch"),
             ZedTarget(id: "demo-api", label: "Orbit API", available: true, instanceID: "demo-instance", epoch: "demo-epoch", sessions: [sharedReview])
         ]
+        let args = ProcessInfo.processInfo.arguments
+        if args.contains("--zedlink-check-passed") || args.contains("--zedlink-check-failed") {
+            targets[0].desktopName = "Studio"
+            targets[0].desktopOS = "Linux"
+            targets.insert(ZedTarget(id: "demo-offline", label: "Offline project", available: false), at: 0)
+        }
         capabilities = ["thread.create", "thread.attachments", "thread.attachments.image_only", "thread.cancel"]
         if ProcessInfo.processInfo.arguments.contains("--zedlink-terminal-demo") {
             capabilities.insert("terminal.input")
@@ -1223,25 +1241,28 @@ import Network
         ])].compactMap { $0 }
         state = .live
         threads = [
-            NativeThread(id: "demo-review", title: "Review deployment changes", status: "Generating", currentTurnID: 1, agentName: "Claude Code", approvalCount: 2, inputCount: 0),
+            NativeThread(id: "demo-review", title: "Review deployment changes", status: "Generating", currentTurnID: 1, agentName: "Claude Code", isExternalACP: true, approvalCount: 2, inputCount: 0),
             NativeThread(id: "demo-nav", title: "Improve project navigation", status: "Generating", currentTurnID: 2, agentName: "Zed Agent", approvalCount: 0, inputCount: 0),
-            NativeThread(id: "demo-retry", title: "Check the integration tests", status: "Generating", currentTurnID: 3, agentName: "Codex", retrying: true, approvalCount: 0, inputCount: 0),
-            NativeThread(id: "demo-docs", title: "Update the project documentation", status: "Idle", currentTurnID: nil, agentName: "Codex", approvalCount: 0, inputCount: 0, desktopSelected: true),
+            NativeThread(id: "demo-retry", title: "Check the integration tests", status: "Generating", currentTurnID: 3, agentName: "Codex", isExternalACP: true, retrying: true, approvalCount: 0, inputCount: 0),
+            NativeThread(id: "demo-docs", title: "Update the project documentation", status: "Idle", currentTurnID: nil, agentName: "Codex", isExternalACP: true, approvalCount: 0, inputCount: 0, desktopSelected: true),
             NativeThread(id: "demo-failed", title: "Investigate a failed test run", status: "Idle", currentTurnID: nil, agentName: "Zed Agent", failed: true, approvalCount: 0, inputCount: 0),
         ]
+        if args.contains("--zedlink-benchmark-demo") {
+            threads.append(NativeThread(id: "demo-benchmark", title: "Local test project", status: "Idle", currentTurnID: nil))
+        }
     }
     #endif
 
     func loadCreateOptions() async {
         #if DEBUG
         if demoPreview {
-            createAgents = [AgentOption(id: "zed-agent", name: "Zed Agent", kind: "zed"),
+            createAgents = [AgentOption(id: "Zed Agent", name: "Zed Agent", kind: "zed"),
                             AgentOption(id: "sample", name: "Codex", kind: "external_acp")]
             return
         }
         #endif
         guard capabilities.contains("thread.create.options"), let client, let instanceID, let epoch else {
-            createAgents = [AgentOption(id: "zed-agent", name: "Zed Agent", kind: "zed")]
+            createAgents = [AgentOption(id: "Zed Agent", name: "Zed Agent", kind: "zed")]
             return
         }
         let current = generation
@@ -1373,6 +1394,13 @@ import Network
         }
         #if DEBUG
         if demoPreview, let thread = threads.first(where: { $0.id == id }) {
+            if ProcessInfo.processInfo.arguments.contains("--zedlink-benchmark-demo") {
+                if thread.isExternalACP {
+                    threadSettings = .parse(["configuration_owner": "external_agent"])
+                } else {
+                    threadSettings = try? await benchmarkCatalog(threadID: id)
+                }
+            }
             let messages = [
                 "## User\n\nCan you check the setup guide?",
                 "## Assistant\n\nThe guide covers installation and pairing. A screenshot of **Connections** would help readers find the QR scanner."
@@ -2079,9 +2107,15 @@ import Network
                     let result = try await client.rpc("terminal.list", params: ["instance_id": instanceID ?? "", "epoch": epoch ?? ""])
                     guard current() else { return }
                     terminals = (result["terminals"] as? [[String: Any]] ?? []).compactMap(Self.decodeTerminal)
+                    let prefix = Array(terminalInputScope.prefix(4))
+                    let liveIDs = Set(terminals.map(\.id))
+                    terminalDrafts = terminalDrafts.filter { key, _ in
+                        key.count == 5 && key.starts(with: prefix) && liveIDs.contains(key[4])
+                    }
                     if terminalSnapshot == nil {
-                        let key = "zedlink.terminal.\([profile?.id.uuidString ?? "", targetID ?? "", instanceID ?? "", epoch ?? ""].joined(separator: "."))"
-                        if let saved = UserDefaults.standard.string(forKey: key), let terminal = terminals.first(where: { $0.id == saved }) { await loadTerminal(terminal) }
+                        if let saved = savedTerminalID, let terminal = terminals.first(where: { $0.id == saved }) {
+                            await loadTerminal(terminal)
+                        }
                     }
                     if let selected = terminalSnapshot?.terminal.id, !terminals.contains(where: { $0.id == selected }) {
                         terminalSnapshot = nil
@@ -2208,6 +2242,9 @@ import Network
     var terminalInputScope: [String] {
         [profile?.id.uuidString ?? "", targetID ?? "", instanceID ?? "", epoch ?? "", terminalSnapshot?.terminal.id ?? ""]
     }
+    var savedTerminalID: String? {
+        UserDefaults.standard.string(forKey: "zedlink.terminal." + terminalInputScope.prefix(4).joined(separator: "."))
+    }
     var canSendTerminalInput: Bool {
         state == .live && !readOnly && !creatingTerminal && terminalSnapshot != nil &&
             requestedTerminalID == terminalSnapshot?.terminal.id && capabilities.contains("terminal.input")
@@ -2278,7 +2315,11 @@ import Network
         guard let row = result["terminal"] as? [String: Any], let decoded = Self.decodeTerminal(row) else { throw GatewayFailure.invalidResponse }
         let runs = (result["styled_runs"] as? [[String: Any]] ?? []).prefix(2048).compactMap { row -> NativeTerminalRun? in
             guard let text = row["text"] as? String else { return nil }
-            return NativeTerminalRun(text: text, foreground: row["foreground"] as? String ?? "", background: row["background"] as? String ?? "", bold: row["bold"] as? Bool ?? false, italic: row["italic"] as? Bool ?? false, underline: row["underline"] as? Bool ?? false, dim: row["dim"] as? Bool ?? false)
+            let foreground = row["default_foreground"] as? Bool == true ? "" : (row["foreground"] as? String ?? "")
+            let background = row["default_background"] as? Bool == true ? "" : (row["background"] as? String ?? "")
+            return NativeTerminalRun(text: text, foreground: foreground, background: background,
+                                     bold: row["bold"] as? Bool ?? false, italic: row["italic"] as? Bool ?? false,
+                                     underline: row["underline"] as? Bool ?? false, dim: row["dim"] as? Bool ?? false)
         }
         guard decoded.id == terminal.id else { throw GatewayFailure.invalidResponse }
         let next = NativeTerminalSnapshot(terminal: decoded, content: result["content"] as? String ?? "", truncated: result["truncated"] as? Bool ?? false, styledRuns: Array(runs))
@@ -2330,7 +2371,7 @@ import Network
     }
 
     func resizeTerminal(columns: Int, rows: Int) async {
-        guard state == .live, let client, let terminal = terminalSnapshot?.terminal,
+        guard state == .live, !readOnly, let client, let terminal = terminalSnapshot?.terminal,
               capabilities.contains("terminal.resize") else { return }
         let columns = min(max(columns, 24), 120), rows = min(max(rows, 8), 80)
         if let prior = requestedTerminalSize,
@@ -2901,6 +2942,33 @@ import Network
         await send(localConfirmed: true)
     }
 
+    var canChooseBenchmarkSetup: Bool {
+        state == .live && !readOnly && !preparingBenchmark && benchmarkRun == nil &&
+            pending == nil && !sending && !updatingModel && !changingQueue && !creatingThread
+    }
+
+    // Native Zed exposes its registry through an explicitly shared native thread.
+    // Reading the catalog must never select a thread or change the desktop model.
+    func benchmarkCatalog(threadID: String) async throws -> NativeThreadSettings {
+        guard state == .live, threads.contains(where: { $0.id == threadID && !$0.isExternalACP })
+        else { throw GatewayFailure.invalidResponse }
+        #if DEBUG
+        if demoPreview {
+            return .parse(["model": ["provider_id": "demo", "id": "brain"],
+                           "models": [["provider_id": "demo", "id": "brain", "name": "Brain 256K · Demo"]]])
+        }
+        #endif
+        guard let client, let instanceID, let epoch, capabilities.contains("thread.settings")
+        else { throw GatewayFailure.invalidResponse }
+        let scope = operationScope
+        let result = try await client.rpc("thread.settings", params: [
+            "instance_id": instanceID, "epoch": epoch, "thread_id": threadID
+        ])
+        guard scope == operationScope, result["thread_id"] as? String == threadID,
+              result["configuration_owner"] as? String == "zed" else { throw GatewayFailure.invalidResponse }
+        return .parse(result)
+    }
+
     func startBenchmark(_ plan: BenchmarkPlan) async {
         guard !preparingBenchmark, benchmarkRun == nil, benchmarkBlocker == nil,
               plan.scope == operationScope, let threadID = selectedThreadID,
@@ -2917,8 +2985,7 @@ import Network
         var current = benchmarkPlan(plan.kind, skill: plan.skill)
         current.caseName = plan.caseName
         guard !Task.isCancelled, foregroundActive, benchmarkBlocker == nil, controlsIssue.isEmpty,
-              current.setup == plan.setup, current.title == plan.title,
-              current.configuration?.selectors.map(\.current) == plan.configuration?.selectors.map(\.current),
+              current.matchesReviewedSetup(plan),
               let token = client?.token, let profile, let instanceID, let epoch, let snapshot else {
             benchmarkIssue = "The session or setup changed. Review it again. Nothing sent."
             return
@@ -2946,12 +3013,11 @@ import Network
     private func observeBenchmark(_ current: ThreadSnapshot) {
         guard var run = benchmarkRun, run.plan.scope == operationScope, run.accepted else { return }
         run.observe(current, now: ProcessInfo.processInfo.systemUptime)
-        if run.duration != nil {
-            if let sample = BenchmarkSample(run) {
-                do { try benchmarkArchive?.remember(sample) }
-                catch { benchmarkIssue = "Run finished, but its history could not be saved." }
-            }
-            benchmarkResults = Array(([run] + benchmarkResults).prefix(20))
+        if let sample = BenchmarkSample(run) {
+            do { try benchmarkArchive?.remember(sample) }
+            catch { benchmarkIssue = "Run finished, but its history could not be saved." }
+            // Retain only summaries across threads. Disconnect clears the workspace.
+            benchmarkResults = Array(([sample] + benchmarkResults).prefix(20))
             benchmarkRun = nil
         } else { benchmarkRun = run }
     }
@@ -3237,5 +3303,78 @@ import Network
             retryCredential = client?.token
         }
         delivery = receipt == nil ? "" : "Previous send has uncertain delivery. Check its status before another send."
+    }
+}
+
+extension SessionManager {
+    // Home reads a separate snapshot so polling never changes the selected input destination.
+    func homeTerminals(lines: Bool, query: String) async throws -> [HomeTerminal] {
+        guard foregroundActive, state == .live, !demoPreview, !readOnly,
+              capabilities.contains("terminal.list"), let client, let instanceID, let epoch else { return [] }
+        let scope = operationScope
+        let identity = ["instance_id": instanceID, "epoch": epoch]
+        let list = try await client.rpc("terminal.list", params: identity)
+        try checkIdentity(list)
+        let terminals = (list["terminals"] as? [[String: Any]] ?? []).compactMap(Self.decodeTerminal)
+        var result: [HomeTerminal] = []
+        for terminal in terminals where query.isEmpty || terminal.title.localizedCaseInsensitiveContains(query) {
+            try Task.checkCancellation()
+            guard scope == operationScope, foregroundActive, !readOnly, state == .live else { throw CancellationError() }
+            var sample: String?
+            if lines && result.count < 3 && capabilities.contains("terminal.snapshot") {
+                var params = identity
+                params["terminal_id"] = terminal.id
+                let value = try await client.rpc("terminal.snapshot", params: params)
+                try checkIdentity(value)
+                guard (value["terminal"] as? [String: Any])?["terminal_id"] as? String == terminal.id else {
+                    throw GatewayFailure.invalidResponse
+                }
+                sample = HomeTerminal.tail(value["content"] as? String ?? "")
+            }
+            result.append(HomeTerminal(terminal: terminal, scope: scope, sample: sample))
+        }
+        guard scope == operationScope, state == .live, !readOnly, foregroundActive else { throw CancellationError() }
+        return result
+    }
+
+    func openHomeTerminal(_ row: HomeTerminal) async -> Bool {
+        guard row.scope == operationScope, state == .live, !readOnly else { return false }
+        await loadProjectContext(page: .terminal)
+        guard row.scope == operationScope, state == .live, !readOnly,
+              let terminal = terminals.first(where: { $0.id == row.id }) else { return false }
+        await loadTerminal(terminal)
+        return operationScope == row.scope && terminalSnapshot?.terminal.id == row.id &&
+            state == .live && requestedTerminalID == row.id
+    }
+
+    func desktopPreview(_ scope: [String], platform: String? = nil,
+                        gesture: [String: Any] = [:]) async throws -> [String: Any] {
+        let method = platform == nil ? "page.list" : "simulator.preview"
+        guard scope == operationScope, foregroundActive, state == .live, !readOnly,
+              capabilities.contains(method), let client, let instanceID, let epoch, let selectedThreadID
+        else { throw CancellationError() }
+        var request = gesture
+        request["platform"] = platform
+        request["instance_id"] = instanceID
+        request["epoch"] = epoch
+        request["thread_id"] = selectedThreadID
+        let result = try await client.rpc(method, params: request)
+        try Task.checkCancellation()
+        guard foregroundActive, scope == operationScope, !readOnly, state == .live else { throw CancellationError() }
+        return result
+    }
+}
+
+extension SessionManager {
+    func homeUsage() async throws -> NativeThreadSettings {
+        guard foregroundActive, state == .live, let client, let instanceID, let epoch,
+              capabilities.contains("thread.settings"), let selectedThreadID else { throw CancellationError() }
+        let scope = operationScope
+        let result = try await client.rpc("thread.settings", params: ["instance_id": instanceID,
+            "epoch": epoch, "thread_id": selectedThreadID])
+        // thread.settings validates instance and epoch on the desktop and echoes the thread ID.
+        guard scope == operationScope, state == .live, foregroundActive,
+              result["thread_id"] as? String == selectedThreadID else { throw CancellationError() }
+        return .parse(result)
     }
 }

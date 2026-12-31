@@ -33,6 +33,7 @@ struct SessionsView: View {
     @Environment(\.dynamicTypeSize) private var typeSize
     @Environment(\.verticalSizeClass) private var verticalSize
     @State private var sidebarShared = false
+    @State private var sideTool: WorkspaceSideTool?
     private var scopedProject: ZedTarget? {
         session.targets.first { $0.id == projectID }
     }
@@ -151,6 +152,7 @@ struct SessionsView: View {
                         Button { showHome = true } label: {
                             Image(systemName: "house")
                         }.accessibilityLabel("Dashboard").accessibilityIdentifier("session-dashboard")
+                        .keyboardShortcut("k", modifiers: .command)
                         Button { searching = true; searchFocused = true } label: {
                             Image(systemName: "magnifyingglass")
                         }.accessibilityLabel("Search sessions").accessibilityIdentifier("session-search")
@@ -212,6 +214,7 @@ struct SessionsView: View {
                         dismissZedLinkKeyboard()
                         showingNewSession = false
                         showWorkspaces = false
+                        showHome = false
                         selectedTab = 0
                         navigationPath = [thread]
                         session.notificationThreadID = nil
@@ -235,14 +238,15 @@ struct SessionsView: View {
 
     private func conversationDestination(_ thread: String) -> some View {
         GeometryReader { window in
+            let wide = window.size.width >= 840 && verticalSize != .compact && !typeSize.isAccessibilitySize
             HStack(spacing: 0) {
-                if let width = ConversationLayout.sidebarWidth(available: window.size.width,
+                if (!wide || sideTool == nil), let width = ConversationLayout.sidebarWidth(available: window.size.width,
                     compactHeight: verticalSize == .compact, accessibilityText: typeSize.isAccessibilitySize) {
                     sessionSidebar(thread).frame(width: width)
                     Divider()
                 }
                 // Keep the conversation at the same structural position across a fold.
-                ConversationView(threadID: thread) { step in
+                ConversationView(threadID: thread, wide: wide, sideTool: $sideTool, showSession: { navigationPath = [$0] }) { step in
                     let ids = matchingSessions.filter { $0.live && $0.remoteTarget == nil }.map { $0.thread.id }
                     guard !session.demoPreview, let index = ids.firstIndex(of: thread), ids.indices.contains(index + step),
                           session.state == .live, session.pending == nil else { return }
@@ -251,8 +255,16 @@ struct SessionsView: View {
                 .id(SessionLibrary.key(profile: session.profile?.gatewayID ?? "",
                                        target: session.targetID ?? "", thread: thread))
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                if wide, let tool = sideTool, session.selectedThreadID == thread {
+                    Divider()
+                    WorkspaceSidePanel(tool: tool, selection: $sideTool)
+                        .id(session.operationScope)
+                        .frame(width: floor(window.size.width * 0.48))
+                }
             }
+            .onChange(of: wide) { _, expanded in if !expanded { sideTool = nil } }
         }
+        .onDisappear { sideTool = nil }
         .background(ZLTheme.background)
     }
 
@@ -904,7 +916,7 @@ private struct NewSessionView: View {
     @Environment(\.dismiss) private var dismiss
     @EnvironmentObject private var session: SessionManager
     @State private var title = ""
-    @State private var agentID = "zed-agent"
+    @State private var agentID = "Zed Agent"
     @State private var switching = false
     @State private var destination: String?
     @State private var choosingProject = false
@@ -935,7 +947,7 @@ private struct NewSessionView: View {
         }
         await session.loadCreateOptions()
         if !session.createAgents.contains(where: { $0.id == agentID }) {
-            agentID = session.createAgents.first?.id ?? "zed-agent"
+            agentID = session.createAgents.first?.id ?? "Zed Agent"
         }
     }
 
@@ -1099,6 +1111,9 @@ private struct SessionRow: View {
     @EnvironmentObject private var library: SessionLibrary
     @ObservedObject private var composerLibrary = ComposerLibrary.shared
     let threadID: String
+    let wide: Bool
+    @Binding var sideTool: WorkspaceSideTool?
+    let showSession: (String) -> Void
     let changeSession: (Int) -> Void
     @State private var showingQueue = false
     @State private var showingCommands = false
@@ -1112,6 +1127,7 @@ private struct SessionRow: View {
     @State private var showingRename = false
     @State private var showingUnexposeConfirmation = false
     @State private var showingContext = false
+    @State private var showingTerminal = false
     @State private var contextInitialTab: WorkspaceTab = .files
     @State private var reviewExpanded = false
     @State private var selectedChildID: String?
@@ -1142,6 +1158,8 @@ private struct SessionRow: View {
     @State private var rewindPoint: NativeRewindPoint?
     @State private var choosingImageFile = false
     @State private var showingSharedItems = false
+    @State private var showingDesktopPreviews = false
+    @State private var showingUsage = false
     @State private var composerPhoto: PhotosPickerItem?
     @State private var cachedVisibleCount = 24
     @State private var showingPhotoPicker = false
@@ -1307,7 +1325,7 @@ private struct SessionRow: View {
         case .prompts: promptScope = composerScope
         case .agent: showingModelControls = true
         case .files: contextInitialTab = .files; showingContext = true
-        case .terminal: contextInitialTab = .terminal; showingContext = true
+        case .terminal: composerFocused = false; showingTerminal = true
         case .changes: contextInitialTab = .changes; showingContext = true
         case .activity: contextInitialTab = .activity; showingContext = true
         case .reminder: break
@@ -1367,6 +1385,16 @@ private struct SessionRow: View {
             }
         }
         .sheet(isPresented: $showingSharedItems) { SharedItemsView(canImport: true) }
+        .sheet(isPresented: $showingDesktopPreviews) {
+            NavigationStack {
+                List { DesktopPreviews().id(session.operationScope) }
+                    .navigationTitle("Previews").navigationBarTitleDisplayMode(.inline)
+                    .toolbar { Button("Done") { showingDesktopPreviews = false } }
+            }
+        }
+        .sheet(isPresented: $showingUsage) {
+            NavigationStack { UsagePanel().toolbar { Button("Done") { showingUsage = false } } }
+        }
         .sheet(item: $imageToReview) { photo in
             ImageAnnotationView(image: photo.image, cancel: { imageToReview = nil }) { data in
                 let error = session.attachImage(data, replacing: photo.replacing, scope: photo.scope)
@@ -1408,7 +1436,13 @@ private struct SessionRow: View {
             Button("Run /" + (session.localCommandConfirmation?.name ?? "")) { Task { await session.confirmLocalCommand() } }
         } message: { Text(session.localCommandConfirmation?.confirmation ?? "Confirm this desktop action.") }
         .onChange(of: session.localExposureStopped) { _, stopped in if stopped { dismiss() } }
-        .sheet(isPresented: $showingContext) { NativeContextSheet(initialTab: contextInitialTab) }
+        .onChange(of: showingTerminal) { _, open in if open { sideTool = nil } }
+        .onChange(of: showingContext) { _, open in if open { sideTool = nil } }
+        .fullScreenCover(isPresented: $showingTerminal) { NativeTerminalScreen() }
+        .sheet(isPresented: $showingContext, onDismiss: {
+            if let selected = session.selectedThreadID, selected != threadID,
+               session.snapshot?.threadID == selected { showSession(selected) }
+        }) { NativeContextSheet(initialTab: contextInitialTab) }
         .task(id: showingPhotoPicker ? nil : composerPhoto) {
             guard !showingPhotoPicker, let item = composerPhoto else { return }
             let scope = photoScope
@@ -1607,12 +1641,23 @@ private struct SessionRow: View {
             .accessibilityIdentifier("conversation-reconnect")
     }
 
+    private var terminalShortcut: some View {
+        Button {
+            composerFocused = false
+            if wide { sideTool = sideTool == .terminal ? nil : .terminal }
+            else { showingTerminal = true }
+        } label: { Image(systemName: "terminal").frame(width: 44, height: 44) }
+        .accessibilityLabel("Toggle terminal").accessibilityIdentifier("chat-terminal")
+        .keyboardShortcut("\u{60}", modifiers: .command)
+    }
+
     private var conversationHeader: some View {
         VStack(spacing: 0) {
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 8) {
                     backButton
-                    headerTitle.frame(minWidth: 132, maxWidth: .infinity, alignment: .leading)
+                    headerTitle.frame(minWidth: 108, maxWidth: .infinity, alignment: .leading)
+                    if session.capabilities.contains("terminal.list") { terminalShortcut }
                     if !composerFocused {
                         changesButton
                         workspaceButton
@@ -1623,6 +1668,7 @@ private struct SessionRow: View {
                     HStack(spacing: 8) {
                         backButton
                         Spacer(minLength: 0)
+                        if session.capabilities.contains("terminal.list") { terminalShortcut }
                         changesButton
                         workspaceButton
                         headerActions
@@ -1686,6 +1732,25 @@ private struct SessionRow: View {
 
     private var headerActions: some View {
         Menu {
+            if session.state == .live && !session.demoPreview {
+                if !session.readOnly && session.capabilities.contains("page.list") {
+                    Button("Desktop previews", systemImage: "display") {
+                        composerFocused = false; showingDesktopPreviews = true
+                    }
+                }
+                Button("Model usage & hardware", systemImage: "chart.bar") {
+                    composerFocused = false; showingUsage = true
+                }
+            }
+            if wide && session.capabilities.contains("project.files") {
+                Button("Files beside chat", systemImage: "rectangle.split.2x1") { sideTool = .files }
+            }
+            if session.capabilities.contains("terminal.list") {
+                Button("Open terminal", systemImage: "terminal") {
+                    composerFocused = false
+                    showingTerminal = true
+                }
+            }
             Text(session.demoPreview ? "Demo preview · No connection" : "Connection: \(session.state.label)")
             if session.state == .live && !session.controlsIssue.isEmpty {
                 Text("Session controls: \(session.controlsIssue)")
@@ -1837,6 +1902,15 @@ private struct SessionRow: View {
             }
             .simultaneousGesture(DragGesture().onChanged { _ in userScrolling = true; followsConversation = false }.onEnded { _ in userScrolling = false })
             .scrollDismissesKeyboard(.interactively)
+            .overlay(alignment: .trailing) {
+                if !composerFocused && !followsConversation {
+                    PromptMap(prompts: PromptMark.marks(snapshot.entries, startingAt: snapshot.entryStartIndex)) { index in
+                        followScrollTask?.cancel()
+                        followsConversation = false
+                        searchJumpIndex = index
+                    }
+                }
+            }
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 if showReviewShortcut || !failures.isEmpty {
                     ScrollView(.horizontal, showsIndicators: false) {
@@ -2730,6 +2804,7 @@ private struct NativeContextSheet: View {
     @EnvironmentObject private var session: SessionManager
     @Environment(\.scenePhase) private var phase
     @State private var tab: WorkspaceTab
+    @State private var showingTerminal = false
     @State private var activityExpanded = true
     @State private var selectedDiffLine: Int? = nil
 
@@ -2745,7 +2820,8 @@ private struct NativeContextSheet: View {
                         ForEach(WorkspaceTab.allCases) { item in
                             Button {
                                 dismissZedLinkKeyboard()
-                                tab = item
+                                if item == .terminal { showingTerminal = true }
+                                else { tab = item }
                             } label: {
                                 ZLChoice(title: item.rawValue, selected: tab == item)
                             }
@@ -2767,7 +2843,7 @@ private struct NativeContextSheet: View {
                     case .changes:
                         changes
                     case .terminal:
-                        NativeTerminalScreen(embedded: true)
+                        Button("Open terminal") { showingTerminal = true }
                     case .debug:
                         debugger
                     case .benchmarks:
@@ -2803,8 +2879,8 @@ private struct NativeContextSheet: View {
                     await session.loadDiff()
                 }
             }
-            .task(id: phase == .active && tab == .debug && session.state == .live) {
-                guard phase == .active, tab == .debug, session.state == .live else { return }
+            .task(id: phase == .active && tab == .debug && session.state == .live && !showingTerminal) {
+                guard phase == .active, tab == .debug, session.state == .live, !showingTerminal else { return }
                 let scope = session.operationScope
                 while !Task.isCancelled {
                     do { try await Task.sleep(for: .seconds(5)) } catch { return }
@@ -2813,6 +2889,7 @@ private struct NativeContextSheet: View {
                 }
             }
             .onChange(of: session.changesRevision) { _, _ in selectedDiffLine = nil }
+            .fullScreenCover(isPresented: $showingTerminal) { NativeTerminalScreen() }
         }
         .presentationDetents([.large])
         .presentationDragIndicator(.visible)
@@ -3092,6 +3169,7 @@ struct NativeMessageView: View, Equatable {
                     if message.kind == .assistant { ZLGlyph(symbol: "sparkles", size: 26) }
                     SectionLabel(message.label)
                     Spacer(minLength: 0)
+                    if message.kind == .assistant && !message.body.isEmpty { ReadReplyButton(text: message.body) }
                     if !(message.kind == .assistant ? message.body : selectableText).isEmpty { copyMessageButton }
                 }
                 ForEach(Array(message.reasoning.enumerated()), id: \.offset) { _, thought in
@@ -3547,7 +3625,13 @@ private struct NativeElicitationView: View {
 }
 
 struct NativeTerminalScreen: View {
-    var embedded = false
+    var closePanel: (() -> Void)? = nil
+    @AppStorage("zedlink.terminalPalette") private var palette = TerminalPalette.oled
+    @AppStorage("zedlink.terminalSwipe") private var swipe = true
+    @AppStorage("zedlink.terminalDoubleTap") private var doubleTap = "focus"
+    @State private var previewPage: RemoteImage?
+    @State private var focusMode = UserDefaults.standard.bool(forKey: "zedlink.terminalStartFocused")
+    private var immersive: Bool { focusMode && session.terminalSnapshot != nil && session.state == .live }
     @Environment(\.dismiss) private var dismiss
     @EnvironmentObject private var session: SessionManager
     @Environment(\.scenePhase) private var scenePhase
@@ -3573,32 +3657,24 @@ struct NativeTerminalScreen: View {
     }
 
     var body: some View {
-        Group {
-            if embedded { content }
-            else { NavigationStack { content } }
-        }.presentationDetents([.large])
-    }
-
-    private var content: some View {
         terminalLayout
+            .background(palette.background.ignoresSafeArea())
+            .environment(\.colorScheme, .dark)
+            .tint(palette.accent)
+            .statusBarHidden(immersive && closePanel == nil)
             .onChange(of: keyboardFocused) { _, focused in
                 if focused { followOutput = true }
             }
             .onChange(of: session.terminalInputScope, initial: true) { _, scope in
                 restoreDraft(scope)
             }
-            .navigationTitle(embedded ? "Workspace" : "Terminal")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar(compactTyping ? .hidden : .automatic, for: .navigationBar)
-            .toolbar {
-                if !embedded {
-                    ToolbarItem(placement: .topBarTrailing) { Button("Done") { keyboardFocused = false; dismiss() } }
-                }
-            }
-            .task(id: scenePhase) {
-                guard scenePhase == .active, !session.demoPreview else { return }
+            .task(id: session.operationScope + [scenePhase == .active && session.state == .live ? "ready" : "paused"]) {
+                guard scenePhase == .active, session.state == .live, !session.demoPreview else { return }
+                let scope = session.operationScope
                 await session.loadProjectContext(page: .terminal)
-                if session.terminalSnapshot == nil, let terminal = session.terminals.first {
+                guard !Task.isCancelled, scope == session.operationScope else { return }
+                // Never redirect input to another shell if the previous one closed or failed to load.
+                if session.terminalSnapshot == nil, session.savedTerminalID == nil, let terminal = session.terminals.first {
                     await session.loadTerminal(terminal)
                 }
             }
@@ -3627,16 +3703,21 @@ struct NativeTerminalScreen: View {
 
     private var terminalLayout: some View {
         VStack(spacing: 0) {
-            if !embedded { SessionIssueBanner() }
-            if session.terminals.count > 1 && !keyboardFocused { TerminalTabs() }
-            if !compactTyping { terminalBar }
+            SessionIssueBanner()
+            if !immersive && !compactTyping { terminalBar }
+            if !immersive && session.terminals.count > 1 && !keyboardFocused { TerminalTabs() }
             terminalViewport
+            // Measure only the area above the input controls when resizing the desktop grid.
+            HStack(alignment: .bottom, spacing: 0) {
+                if immersive { focusButton.padding(.bottom, 11) }
+                composer
+            }.background(palette.background)
         }
-        .safeAreaInset(edge: .bottom, spacing: 0) { composer }
         .sheet(isPresented: $searchOutput) {
             TerminalSearch(output: session.terminalSnapshot?.content ?? "")
                 .id(session.terminalInputScope)
         }
+        .fullScreenCover(item: $previewPage) { ImageViewer(source: $0) }
         .sheet(isPresented: $showingClipboard) {
             let binding = draft(session.terminalInputScope)
             RemoteClipboardView { binding.wrappedValue = $0 }
@@ -3648,27 +3729,34 @@ struct NativeTerminalScreen: View {
             if session.terminalSnapshot != nil {
                 let scope = session.terminalInputScope
                 TerminalComposer(sending: $sending, focused: $keyboardFocused, input: draft(scope),
-                                 scope: scope, pointSize: fontSize)
+                                 scope: scope, pointSize: fontSize, immersive: immersive)
                     .id(scope)
                     .fixedSize(horizontal: false, vertical: true)
-                    .background(Color.black)
+                    .background(palette.background)
             }
         } else { Text("Enable Send Terminal Input in desktop ZedLink settings.").font(.caption).padding(10) }
     }
 
+    private var focusButton: some View {
+        Button { focusMode.toggle() } label: {
+            Image(systemName: immersive ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
+                .frame(width: 44, height: 44)
+        }
+        .accessibilityLabel(immersive ? "Show terminal controls" : "Hide terminal controls")
+        .accessibilityIdentifier("terminal-focus-toggle")
+        .keyboardShortcut("f", modifiers: [.command, .shift])
+    }
+
     private var terminalBar: some View {
-        HStack {
-            terminalSelector
+        HStack(spacing: 2) {
             Button {
                 keyboardFocused = false
-                Task { await session.createTerminal() }
-            } label: {
-                if session.creatingTerminal { ProgressView() }
-                else { Image(systemName: "plus").frame(width: 44, height: 44) }
-            }.accessibilityLabel("New terminal")
-                .disabled(session.creatingTerminal || session.state != .live || !session.capabilities.contains("terminal.create"))
-            terminalOptions
-            Spacer()
+                dismissZedLinkKeyboard()
+                if let closePanel { closePanel() } else { dismiss() }
+            } label: { Image(systemName: "chevron.down").frame(width: 44, height: 44) }
+            .accessibilityLabel("Close terminal view").accessibilityIdentifier("close-terminal")
+            terminalSelector
+            Spacer(minLength: 4)
             if session.demoPreview { Text("Demo").font(.caption) }
             else if session.state != .live { Text("Offline").font(.caption).foregroundStyle(ZLTheme.warning) }
             else if session.readOnly || !session.capabilities.contains("terminal.input") { Text("Read only").font(.caption) }
@@ -3677,12 +3765,10 @@ struct NativeTerminalScreen: View {
                     .foregroundStyle(session.terminalStreaming ? ZLTheme.healthy : ZLTheme.muted)
                     .accessibilityLabel(session.terminalStreaming ? "Streaming output" : "Periodic refresh")
             }
-            if !followOutput { Button("Latest") { followOutput = true }.font(.caption) }
-            if session.terminalSnapshot?.terminal.taskState == "running" && session.capabilities.contains("task.stop") {
-                Button("Stop", role: .destructive) { Task { await session.stopTerminalTask() } }.font(.caption)
-            }
+            if session.terminalSnapshot != nil && session.state == .live { focusButton }
+            terminalOptions
         }
-        .padding(.horizontal, 12)
+        .padding(.horizontal, 4)
     }
 
     private var terminalSelector: some View {
@@ -3706,12 +3792,35 @@ struct NativeTerminalScreen: View {
 
     private var terminalOptions: some View {
         Menu {
+            if session.capabilities.contains("terminal.create") {
+                Button("New terminal", systemImage: "plus") {
+                    keyboardFocused = false
+                    Task { await session.createTerminal() }
+                }.disabled(session.creatingTerminal || session.state != .live || session.readOnly)
+            }
+            if session.terminalSnapshot?.terminal.taskState == "running" && session.capabilities.contains("task.stop") {
+                Button("Stop task", role: .destructive) { Task { await session.stopTerminalTask() } }
+                    .disabled(session.state != .live || session.readOnly)
+            }
             Picker("Text size", selection: $size) {
-                ForEach([12, 15, 18, 21, 24], id: \.self) { value in
+                ForEach(TerminalDisplay.sizes, id: \.self) { value in
                     Text("\(value) pt").tag(value)
                 }
             }
             Toggle("Wrap output", isOn: $wrapOutput)
+            if session.capabilities.contains("page.preview"), !session.readOnly, session.state == .live {
+                let pages = LocalPage.links(in: String((session.terminalSnapshot?.content ?? "").suffix(12000)))
+                if !pages.isEmpty {
+                    Menu("Desktop web previews") {
+                        ForEach(pages, id: \.self) { page in
+                            Button(page.absoluteString) {
+                                keyboardFocused = false
+                                previewPage = RemoteImage(scope: session.operationScope, location: .page(page))
+                            }
+                        }
+                    }
+                }
+            }
             Button("Find in output", systemImage: "magnifyingglass") {
                 keyboardFocused = false
                 searchOutput = true
@@ -3736,14 +3845,40 @@ struct NativeTerminalScreen: View {
         let fontSize: CGFloat
     }
 
+    private func moveTerminal(_ drag: DragGesture.Value) {
+        let distance = drag.translation
+        guard swipe, wrapOutput, !sending, !session.creatingTerminal, session.state == .live,
+              abs(distance.width) > 80, abs(distance.width) > abs(distance.height) * 2,
+              let current = session.terminals.firstIndex(where: { $0.id == session.terminalSnapshot?.terminal.id }),
+              session.terminals.count > 1 else { return }
+        let index = (current + (distance.width < 0 ? 1 : -1) + session.terminals.count) % session.terminals.count
+        let terminal = session.terminals[index]
+        keyboardFocused = false
+        Task { await session.loadTerminal(terminal) }
+    }
+
     private var terminalViewport: some View {
         GeometryReader { geometry in
             let viewport = Viewport(scope: session.terminalInputScope, size: geometry.size, fontSize: fontSize)
             outputScrollView(size: geometry.size)
+                .simultaneousGesture(DragGesture(minimumDistance: 50).onEnded(moveTerminal))
+                .simultaneousGesture(TapGesture(count: 2).onEnded {
+                    if doubleTap == "focus" { focusMode.toggle() }
+                    if doubleTap == "latest" { followOutput = true }
+                }, including: doubleTap == "off" ? .subviews : .all)
+                .simultaneousGesture(MagnifyGesture().onEnded { value in
+                    size = TerminalDisplay.zoom(size, scale: value.magnification)
+                })
+                .overlay(alignment: .bottomTrailing) {
+                    if !followOutput {
+                        Button("Latest", systemImage: "arrow.down") { followOutput = true }
+                            .font(.caption.bold()).buttonStyle(.borderedProminent).padding(6)
+                    }
+                }
                 .task(id: viewport) { await resize(viewport) }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(Color.black)
+        .background(palette.background)
     }
 
     private func resize(_ viewport: Viewport) async {
@@ -3762,11 +3897,12 @@ struct NativeTerminalScreen: View {
             ScrollView(axes) {
                 VStack(alignment: .leading, spacing: 0) {
                     terminalContents
+                        .frame(width: wrapOutput ? max(0, size.width) : nil, alignment: .leading)
                     Color.clear.frame(height: 1).id("terminal-bottom")
                 }
             }
-            .background(Color.black)
-            .foregroundStyle(Color.white)
+            .background(palette.background)
+            .foregroundStyle(palette.ink)
             .scrollDismissesKeyboard(.interactively)
             .simultaneousGesture(DragGesture().onChanged { _ in followOutput = false })
             .onChange(of: session.terminalSnapshot?.content) { _, _ in
@@ -3793,7 +3929,11 @@ struct NativeTerminalScreen: View {
             ContentUnavailableView {
                 Label("No terminal selected", systemImage: "terminal")
             } description: {
-                Text(session.capabilities.contains("terminal.create") ? "Start a terminal in this Zed workspace." : "Open one in desktop Zed. Remote creation requires an updated bridge and terminal viewing/input permissions.")
+                if !session.terminals.isEmpty {
+                    Text("Choose a terminal above to resume work.")
+                } else {
+                    Text(session.capabilities.contains("terminal.create") ? "Start a terminal in this Zed workspace." : "Open one in desktop Zed. Remote creation requires an updated bridge and terminal viewing/input permissions.")
+                }
             } actions: {
                 if session.capabilities.contains("terminal.create") {
                     Button(session.creatingTerminal ? "Starting terminal…" : "New terminal") { Task { await session.createTerminal() } }
@@ -3819,7 +3959,7 @@ private let terminalFontRegistered: Bool = {
     return CTFontManagerRegisterFontsForURL(url as CFURL, .process, nil)
 }()
 
-private func terminalColor(_ hex: String) -> Color? {
+func terminalColor(_ hex: String) -> Color? {
     guard hex.count == 7, hex.first == "#", let value = UInt32(hex.dropFirst(), radix: 16) else { return nil }
     return Color(red: Double((value >> 16) & 255) / 255, green: Double((value >> 8) & 255) / 255, blue: Double(value & 255) / 255)
 }

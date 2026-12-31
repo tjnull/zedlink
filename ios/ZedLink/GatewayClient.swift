@@ -213,12 +213,12 @@ struct GatewayClient {
         guard response["enabled"] as? Bool == true else { throw GatewayFailure.native("TURN_UNAVAILABLE") }
     }
 
-    func apnsStatus() async throws -> (supported: Bool, enabled: Bool, topic: String?, test: String?) {
+    func apnsStatus() async throws -> (supported: Bool, enabled: Bool, topic: String?, test: String?, opened: Bool) {
         try await verifyIdentity()
         let result = try await call("/v1/notifications/apns", authorized: true)
         guard let supported = result["supported"] as? Bool,
               let enabled = result["enabled"] as? Bool else { throw GatewayFailure.invalidResponse }
-        return (supported, enabled, result["topic"] as? String, result["last_test"] as? String)
+        return (supported, enabled, result["topic"] as? String, result["last_test"] as? String, result["opened"] as? Bool == true)
     }
 
     func registerAPNs(token: String, environment: String) async throws {
@@ -231,6 +231,13 @@ struct GatewayClient {
         try await verifyIdentity()
         let result = try await call("/v1/notifications/apns", authorized: true, method: "DELETE")
         guard result["enabled"] as? Bool == false else { throw GatewayFailure.invalidResponse }
+    }
+
+    func acknowledgeTestTap(_ receipt: UUID) async throws {
+        try await verifyIdentity()
+        let result = try await call("/v1/notifications/apns/opened",
+                                    payload: ["receipt": receipt.uuidString], authorized: true)
+        guard result["opened"] as? Bool == true else { throw GatewayFailure.invalidResponse }
     }
 
     func testAPNs() async throws -> Bool {

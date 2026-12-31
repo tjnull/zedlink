@@ -37,6 +37,7 @@ async fn connect_local(path: impl AsRef<Path>) -> std::io::Result<LocalStream> {
 }
 
 mod agent_artwork;
+mod apns_test;
 mod delivery;
 mod fcm;
 mod host;
@@ -116,7 +117,7 @@ struct Inner {
     push_failures: Mutex<HashMap<Uuid, u64>>,
     activities: Mutex<live_activity::Subscriptions>,
     web_tests: Mutex<HashMap<Uuid, WebPushTest>>,
-    apns_tests: Mutex<HashMap<Uuid, (Uuid, &'static str)>>,
+    apns_tests: Mutex<HashMap<Uuid, apns_test::Test>>,
     pairing: Mutex<Option<Pairing>>,
     pairing_updates: broadcast::Sender<PairingUpdate>,
     probe_limit: Arc<Semaphore>,
@@ -364,6 +365,7 @@ fn application(state: Gateway) -> Router {
             post(live_activity::follow).delete(live_activity::stop),
         )
         .route("/v1/notifications/apns/test", post(apns_test))
+        .route("/v1/notifications/apns/opened", post(apns_test::opened))
         .layer(DefaultBodyLimit::max(MAX_RPC))
         .with_state(state)
 }
@@ -622,13 +624,17 @@ async fn main() -> Result<()> {
                 "device-policy" if args.len() == 6 => {
                     json!({"method":"device-policy","device_id":args[3],"targets":args[4],"lifetime":args[5]})
                 }
+                "apns-status" if args.len() == 3 => json!({"method":"apns-status"}),
+                "apns-test" if args.len() == 5 => {
+                    json!({"method":"apns-test","device_id":args[3],"environment":args[4]})
+                }
                 "devices" if args.len() == 3 => json!({"method":"devices"}),
                 "reload-targets" if args.len() == 3 => json!({"method":"reload-targets"}),
                 "reload-tls" if args.len() == 3 => json!({"method":"reload-tls"}),
                 "shutdown" if args.len() == 3 => json!({"method":"shutdown"}),
                 "revoke" if args.len() == 4 => json!({"method":"revoke","device_id":args[3]}),
                 _ => bail!(
-                    "admin STATE_DIR pair-code|pair-short-code|devices|access-history|device-policy DEVICE_ID all|none|only:ID,ID never|SECONDS|reload-targets|reload-tls|shutdown|revoke DEVICE_ID|access DEVICE_ID view|control"
+                    "admin STATE_DIR pair-code|pair-short-code|devices|apns-status|apns-test DEVICE_ID sandbox|production|access-history|device-policy DEVICE_ID all|none|only:ID,ID never|SECONDS|reload-targets|reload-tls|shutdown|revoke DEVICE_ID|access DEVICE_ID view|control"
                 ),
             };
             let mut stream = connect_local(Path::new(&args[1]).join("admin.sock")).await?;
@@ -642,7 +648,7 @@ async fn main() -> Result<()> {
             Ok(())
         }
         _ => bail!(
-            "serve PRIVATE_IP:PORT CERT_PEM KEY_PEM PROBE_SOCKET STATE_DIR | serve-routes LISTENERS_JSON PROBE_SOCKET STATE_DIR | serve-targets LISTENERS_JSON TARGETS_JSON STATE_DIR | admin STATE_DIR pair-code|pair-short-code|devices|access-history|device-policy DEVICE_ID all|none|only:ID,ID never|SECONDS|reload-targets|reload-tls|shutdown|revoke DEVICE_ID|access DEVICE_ID view|control"
+            "serve PRIVATE_IP:PORT CERT_PEM KEY_PEM PROBE_SOCKET STATE_DIR | serve-routes LISTENERS_JSON PROBE_SOCKET STATE_DIR | serve-targets LISTENERS_JSON TARGETS_JSON STATE_DIR | admin STATE_DIR pair-code|pair-short-code|devices|apns-status|apns-test DEVICE_ID sandbox|production|access-history|device-policy DEVICE_ID all|none|only:ID,ID never|SECONDS|reload-targets|reload-tls|shutdown|revoke DEVICE_ID|access DEVICE_ID view|control"
         ),
     }
 }
@@ -1595,6 +1601,17 @@ impl Gateway {
                     json!({"updated":true, "read_only":read_only})
                 } else {
                     json!({"updated":false})
+                }
+            }
+            Some("apns-status") => apns_test::status(self).await,
+            Some("apns-test") => {
+                let id = Uuid::parse_str(request["device_id"].as_str().context("missing device")?)?;
+                let environment = request["environment"]
+                    .as_str()
+                    .context("missing environment")?;
+                match apns_test::schedule(self, id, Some(environment)).await {
+                    Ok(id) => json!({"test_id":id}),
+                    Err(error) => json!({"error":error}),
                 }
             }
             Some("devices") => {
@@ -2652,8 +2669,9 @@ async fn apns_status(State(state): State<Gateway>, headers: HeaderMap) -> impl I
     let mut status = json!({"supported":state.0.apns.is_some(), "enabled":enabled});
     if let Some(provider) = &state.0.apns {
         status["topic"] = json!(provider.topic);
-        if let Some((_, result)) = state.0.apns_tests.lock().await.get(&device_id) {
-            status["last_test"] = json!(result);
+        if let Some(test) = state.0.apns_tests.lock().await.get(&device_id) {
+            status["last_test"] = json!(test.result);
+            status["opened"] = json!(test.opened);
         }
     }
     (StatusCode::OK, Json(status))
@@ -2708,7 +2726,14 @@ async fn apns_register(
         );
     }
     *persisted = next;
-    state.0.apns_tests.lock().await.remove(&device_id);
+    // Moving a token between pairings also invalidates the previous owner's test.
+    state.0.apns_tests.lock().await.retain(|id, _| {
+        *id != device_id
+            && persisted
+                .apns_devices
+                .iter()
+                .any(|row| row.device_id == *id)
+    });
     (StatusCode::OK, Json(json!({"enabled":true})))
 }
 
@@ -2752,6 +2777,21 @@ async fn apns_test(
             Json(json!({"error":"APNS_NOT_CONFIGURED"})),
         );
     };
+    if !body.is_empty() {
+        let options = serde_json::from_slice::<Value>(&body).unwrap_or(Value::Null);
+        if options == json!({"delay_seconds":10}) {
+            return match apns_test::schedule(&state, device_id, None).await {
+                Ok(_) => (StatusCode::OK, Json(json!({"scheduled":true}))),
+                Err(error) => (StatusCode::CONFLICT, Json(json!({"error":error}))),
+            };
+        }
+        if options != json!({}) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error":"INVALID_REQUEST"})),
+            );
+        }
+    }
     let registration = state
         .0
         .persisted
@@ -2768,69 +2808,6 @@ async fn apns_test(
         );
     };
     let gateway_id = state.0.persisted.lock().await.gateway_id.to_string();
-    if !body.is_empty() {
-        let options = serde_json::from_slice::<Value>(&body).unwrap_or(Value::Null);
-        if options == json!({"delay_seconds":10}) {
-            let id = Uuid::new_v4();
-            let mut tests = state.0.apns_tests.lock().await;
-            if tests
-                .get(&device_id)
-                .is_some_and(|(_, status)| *status == "scheduled")
-            {
-                return (StatusCode::CONFLICT, Json(json!({"error":"TEST_PENDING"})));
-            }
-            tests.insert(device_id, (id, "scheduled"));
-            drop(tests);
-            let gateway = state.clone();
-            tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_secs(10)).await;
-                // Disabling alerts, rotating the registration or revoking the device cancels this test.
-                let current = gateway
-                    .0
-                    .persisted
-                    .lock()
-                    .await
-                    .apns_devices
-                    .contains(&registration);
-                let mut tests = gateway.0.apns_tests.lock().await;
-                if tests.get(&device_id).map(|test| test.0) != Some(id) {
-                    return;
-                }
-                if !current {
-                    tests.remove(&device_id);
-                    return;
-                }
-                drop(tests);
-                let Some(provider) = &gateway.0.apns else {
-                    return;
-                };
-                let outcome = provider
-                    .send(
-                        &registration,
-                        "Background test from your ZedLink gateway.",
-                        &gateway_id,
-                        None,
-                        None,
-                    )
-                    .await;
-                let mut tests = gateway.0.apns_tests.lock().await;
-                if let Some(test) = tests.get_mut(&device_id).filter(|test| test.0 == id) {
-                    test.1 = match outcome {
-                        PushOutcome::Sent => "accepted",
-                        PushOutcome::Stale => "expired",
-                        _ => "failed",
-                    };
-                }
-            });
-            return (StatusCode::OK, Json(json!({"scheduled":true})));
-        }
-        if options != json!({}) {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({"error":"INVALID_REQUEST"})),
-            );
-        }
-    }
     match provider
         .send(
             &registration,
@@ -2889,6 +2866,8 @@ fn apply_device_access(info: &mut Value, read_only: bool) {
         && items.iter().any(|item| item == "project.image")
     {
         items.push(json!("page.preview"));
+        #[cfg(unix)]
+        items.extend([json!("page.list"), json!("simulator.preview")]);
     }
     if read_only && let Some(items) = info["capabilities"].as_array_mut() {
         items.retain(|item| {
@@ -2990,6 +2969,8 @@ async fn scoped_rpc(
             | "session.resume"
             | "diagram.render"
             | "page.preview"
+            | "page.list"
+            | "simulator.preview"
             | "instance.info"
             | "thread.list"
             | "thread.create"
@@ -3104,9 +3085,13 @@ async fn scoped_rpc(
             );
         }
     }
-    if method == "page.preview" {
+    if matches!(
+        method.as_str(),
+        "page.preview" | "page.list" | "simulator.preview"
+    ) {
         return page_preview::render(
             state,
+            &method,
             target_id.as_deref(),
             &request["params"],
             device_id,

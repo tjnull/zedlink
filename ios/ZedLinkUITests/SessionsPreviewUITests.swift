@@ -3,6 +3,26 @@ import UIKit
 
 /// Isolated presentation fixture, never evidence of native agent integration.
 final class SessionsPreviewUITests: XCTestCase {
+    func testDashboardSearchOpensSelectedConversation() {
+        let app = XCUIApplication()
+        app.launchArguments = ["--zedlink-demo"]
+        app.launch()
+        let dashboard = app.buttons["session-dashboard"]
+        XCTAssertTrue(dashboard.waitForExistence(timeout: 10))
+        dashboard.tap()
+        let search = app.searchFields.firstMatch
+        XCTAssertTrue(search.waitForExistence(timeout: 5))
+        search.tap()
+        search.typeText("navigation")
+        let match = app.buttons["dashboard-demo-nav"]
+        XCTAssertTrue(match.waitForExistence(timeout: 5))
+        XCTAssertFalse(app.buttons["dashboard-demo-docs"].exists)
+        capture("Dashboard-search-demo", in: app)
+        match.tap()
+        XCTAssertTrue(app.textViews["composer"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["stop-current-turn"].exists)
+    }
+
     func testInboxShowsPendingAndRecentAlertsAcrossProjects() {
         let app = XCUIApplication()
         app.launchArguments = ["--zedlink-demo"]
@@ -295,7 +315,7 @@ final class SessionsPreviewUITests: XCTestCase {
 
     func testTerminalPreservesLiteralDraftWithoutSending() {
         let app = XCUIApplication()
-        app.launchArguments = ["--zedlink-terminal-demo"]
+        app.launchArguments = ["--zedlink-terminal-demo", "-zedlink.terminalStartFocused", "NO"]
         app.launch()
         let editor = app.textViews["terminal-draft"]
         XCTAssertTrue(editor.waitForExistence(timeout: 12))
@@ -311,9 +331,31 @@ final class SessionsPreviewUITests: XCTestCase {
         }
         XCTAssertTrue(app.frame.contains(editor.frame))
         capture("Terminal-draft-demo", in: app)
+        let focus = app.buttons["terminal-focus-toggle"]
+        let close = app.buttons["close-terminal"]
+        XCTAssertTrue(close.isHittable)
+        focus.tap()
+        XCTAssertTrue(close.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(focus.waitForExistence(timeout: 5))
+        XCTAssertEqual(editor.value as? String, command)
+        if app.keyboards.firstMatch.exists {
+            XCTAssertLessThanOrEqual(editor.frame.maxY, app.keyboards.firstMatch.frame.minY + 1)
+        }
+        capture("Terminal-focus-demo", in: app)
+        focus.tap()
+        XCTAssertTrue(close.waitForExistence(timeout: 5))
+        XCTAssertEqual(editor.value as? String, command)
         editor.typeText("\nnext")
         XCTAssertEqual(editor.value as? String, command + "\nnext")
         XCTAssertFalse(app.buttons["run-terminal-draft"].isEnabled)
+        app.buttons["terminal-pad"].tap()
+        XCTAssertTrue(app.staticTexts["Keys go directly to Zed"].waitForExistence(timeout: 5))
+        let up = app.buttons["Up"]
+        XCTAssertTrue(up.exists)
+        XCTAssertFalse(up.isEnabled)
+        app.buttons["close-terminal-pad"].tap()
+        XCTAssertTrue(focus.waitForExistence(timeout: 5))
+        XCTAssertEqual(editor.value as? String, command + "\nnext")
         app.buttons["clear-terminal-draft"].tap()
         XCTAssertTrue((editor.value as? String ?? "").isEmpty)
     }
@@ -329,9 +371,47 @@ final class SessionsPreviewUITests: XCTestCase {
         capture("Activity-demo", in: app)
         XCTAssertGreaterThan(tabs["Benchmarks"].frame.midX, tabs["Activity"].frame.midX)
         tabs["Benchmarks"].tap()
+        XCTAssertTrue(app.buttons["benchmark-setup"].waitForExistence(timeout: 5))
+        capture("Benchmarks-demo", in: app)
+        for _ in 0..<3 where !app.buttons["Review benchmark"].exists { app.swipeUp() }
         XCTAssertTrue(app.buttons["Review benchmark"].waitForExistence(timeout: 5))
         XCTAssertFalse(app.buttons["Review benchmark"].isEnabled)
-        capture("Benchmarks-demo", in: app)
+    }
+
+    func testBenchmarkPickerSwitchesFromExternalAgentToNativeModel() {
+        let app = XCUIApplication()
+        app.launchArguments = ["--zedlink-demo", "--zedlink-benchmark-demo"]
+        app.launch()
+        let tab = app.tabBars.buttons["Benchmarks"]
+        XCTAssertTrue(tab.waitForExistence(timeout: 8))
+        tab.tap()
+        let picker = app.buttons["benchmark-setup"]
+        XCTAssertTrue(picker.waitForExistence(timeout: 5))
+        picker.tap()
+        let sessions = app.segmentedControls.buttons["Sessions"]
+        XCTAssertTrue(sessions.waitForExistence(timeout: 5))
+        sessions.tap()
+        let external = app.buttons["Update the project documentation"]
+        XCTAssertTrue(external.waitForExistence(timeout: 5))
+        external.tap()
+        XCTAssertTrue(app.staticTexts["Codex"].waitForExistence(timeout: 5))
+        picker.tap()
+        let model = app.buttons["Brain 256K · Demo"]
+        XCTAssertTrue(model.waitForExistence(timeout: 5))
+        capture("Benchmark-models-demo", in: app)
+        model.tap()
+        let native = app.buttons["Local test project"]
+        XCTAssertTrue(native.waitForExistence(timeout: 5))
+        native.tap()
+        let confirm = app.buttons["Use Brain 256K · Demo"]
+        XCTAssertTrue(confirm.waitForExistence(timeout: 5))
+        confirm.tap()
+        XCTAssertTrue(app.staticTexts["demo · Zed Agent"].waitForExistence(timeout: 5))
+        capture("Benchmark-native-demo", in: app)
+        let review = app.buttons["Review benchmark"]
+        for _ in 0..<3 where !review.exists { app.swipeUp() }
+        XCTAssertTrue(review.exists)
+        XCTAssertFalse(review.isEnabled)
     }
 
     func testConnectionOverviewAndDetails() {
@@ -340,6 +420,45 @@ final class SessionsPreviewUITests: XCTestCase {
 
     func testConnectionOverviewAndDetailsAtAccessibilitySize() {
         checkConnections(theme: "light", largeText: true)
+    }
+
+    func testCompletedConnectionCheckKeepsActiveWorkspaceVisible() {
+        checkConnectionResult(passed: true)
+    }
+
+    func testFailedConnectionCheckAtAccessibilitySize() {
+        checkConnectionResult(passed: false)
+    }
+
+    private func checkConnectionResult(passed: Bool) {
+        let app = XCUIApplication()
+        app.launchArguments = ["--zedlink-demo", passed ? "--zedlink-check-passed" : "--zedlink-check-failed",
+                               "-zedlink.appearance", passed ? "dark" : "light"]
+        if !passed {
+            app.launchArguments += ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityL"]
+        }
+        app.launch()
+        let tab = app.tabBars.buttons["Connections"]
+        XCTAssertTrue(tab.waitForExistence(timeout: 10))
+        tab.tap()
+        let check = app.buttons["check-connection"]
+        XCTAssertTrue(check.waitForExistence(timeout: 5))
+        XCTAssertTrue(check.label.contains("Check connection"))
+        let result = (check.value as? String) ?? ""
+        XCTAssertTrue(result.contains(passed ? "Passed" : "Failed"))
+        XCTAssertGreaterThanOrEqual(check.frame.height, 44)
+        XCTAssertLessThanOrEqual(check.frame.height, passed ? 88 : 210)
+        XCTAssertLessThanOrEqual(check.frame.maxX, app.frame.maxX)
+        let selected = app.buttons["switch-target-demo-workspace"]
+        XCTAssertTrue(selected.waitForExistence(timeout: 5))
+        XCTAssertGreaterThanOrEqual(selected.frame.minY, check.frame.maxY - 1)
+        XCTAssertLessThan(selected.frame.minY, app.tabBars.firstMatch.frame.minY)
+        if passed {
+            let offline = app.buttons["switch-target-demo-offline"]
+            XCTAssertTrue(offline.exists)
+            XCTAssertGreaterThan(offline.frame.minY, selected.frame.minY)
+        }
+        capture(passed ? "Connections-passed-demo" : "Connections-failed-large-demo", in: app)
     }
 
     private func checkConnections(theme: String, largeText: Bool) {

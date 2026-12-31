@@ -20,7 +20,7 @@ final class ShareViewController: UIViewController {
         caption.textColor = .secondaryLabel
         caption.font = .preferredFont(forTextStyle: .footnote)
         caption.numberOfLines = 0
-        status.numberOfLines = 5
+        status.numberOfLines = 0
         status.font = .preferredFont(forTextStyle: .body)
         status.text = "Preparing…"
         preview.contentMode = .scaleAspectFit
@@ -69,6 +69,26 @@ final class ShareViewController: UIViewController {
             provider.loadFileRepresentation(forTypeIdentifier: UTType.image.identifier) { [weak self] url, _ in
                 let data = url.flatMap { Self.thumbnail($0) }
                 Task { @MainActor in self?.show(data.map { SharedDraft(jpeg: $0) }) }
+            }
+        } else if provider.hasItemConformingToTypeIdentifier(UTType.pdf.identifier) ||
+                    provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) ||
+                    provider.registeredTypeIdentifiers.contains(where: { UTType($0)?.conforms(to: .data) == true &&
+                        UTType($0)?.conforms(to: .url) != true && $0 != UTType.plainText.identifier &&
+                        $0 != UTType.utf8PlainText.identifier }) && !provider.canLoadObject(ofClass: NSString.self) {
+            let type = provider.registeredTypeIdentifiers.first { id in
+                guard let type = UTType(id) else { return false }
+                return type.conforms(to: .data) && !type.conforms(to: .url)
+            } ?? UTType.fileURL.identifier
+            if type == UTType.fileURL.identifier {
+                provider.loadItem(forTypeIdentifier: type, options: nil) { [weak self] value, _ in
+                    let item = (value as? URL).flatMap { SharedDocument.read($0, requireScope: true) }
+                    Task { @MainActor in self?.show(item) }
+                }
+            } else {
+                provider.loadFileRepresentation(forTypeIdentifier: type) { [weak self] url, _ in
+                    let item = url.flatMap { SharedDocument.read($0) }
+                    Task { @MainActor in self?.show(item) }
+                }
             }
         } else if provider.hasItemConformingToTypeIdentifier(UTType.url.identifier) {
             provider.loadObject(ofClass: NSURL.self) { [weak self] value, _ in

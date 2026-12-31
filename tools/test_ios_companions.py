@@ -69,12 +69,15 @@ def verify_sources():
     assert plist("ZedLinkActivity")["NSExtension"]["NSExtensionPointIdentifier"] == "com.apple.widgetkit-extension"
     group = "com.apple.security.application-groups"
     assert plist("ZedLink", "CODE_SIGN_ENTITLEMENTS")[group] == [f"group.{base}"]
+    assert plist("ZedLinkActivity", "CODE_SIGN_ENTITLEMENTS")[group] == [f"group.{base}"]
+    assert "ZedLink/AgentSummary.swift" in targets["ZedLinkActivity"]["sources"]
     entitlements = plist("ZedLinkShare", "CODE_SIGN_ENTITLEMENTS")
     assert entitlements[group] == [f"group.{base}"] and "aps-environment" not in entitlements
     extension = plist("ZedLinkShare")["NSExtension"]
     assert extension["NSExtensionPointIdentifier"] == "com.apple.share-services"
     rules = extension["NSExtensionAttributes"]["NSExtensionActivationRule"]
     assert rules["NSExtensionActivationSupportsText"]
+    assert rules["NSExtensionActivationSupportsFileWithMaxCount"] == 1
     assert rules["NSExtensionActivationSupportsImageWithMaxCount"] == 1
     assert rules["NSExtensionActivationSupportsWebURLWithMaxCount"] == 1
     assert "ZedLink/ShareInbox.swift" in targets["ZedLinkShare"]["sources"]

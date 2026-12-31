@@ -90,10 +90,12 @@ targets:
     sources:
       - ZedLinkActivity/ZedLinkActivity.swift
       - ZedLink/AgentActivityAttributes.swift
+      - ZedLink/AgentSummary.swift
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: dev.zedlink.app.activity
         INFOPLIST_FILE: ZedLinkActivity/Info.plist
+        CODE_SIGN_ENTITLEMENTS: ZedLinkActivity/ZedLinkActivity.entitlements
         SKIP_INSTALL: YES
         APPLICATION_EXTENSION_API_ONLY: YES
         TARGETED_DEVICE_FAMILY: "1,2"

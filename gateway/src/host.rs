@@ -36,6 +36,52 @@ pub(super) fn policy(directory: &Path) -> Option<Policy> {
     serde_json::from_slice(&fs::read(path).ok()?).ok()
 }
 
+// Optional counters exported by an existing local provider integration. No
+// credential or upstream HTTP access. Reject unknown fields and stale windows.
+#[derive(Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct ProviderLimit {
+    provider: String,
+    unit: String,
+    limit: u64,
+    remaining: u64,
+    observed: u64,
+    reset: u64,
+}
+
+impl ProviderLimit {
+    fn current(&self, now: u64) -> bool {
+        (1..=80).contains(&self.provider.len())
+            && self
+                .provider
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"-._".contains(&c))
+            && matches!(self.unit.as_str(), "tokens" | "requests")
+            && (1..=1_000_000_000_000).contains(&self.limit)
+            && self.remaining <= self.limit
+            && self.observed <= now
+            && now - self.observed <= 300
+            && self.reset > now
+            && self.reset - now <= 366 * 86400
+    }
+}
+
+fn provider_limits(directory: &Path) -> Option<Value> {
+    let path = directory.join("provider-limits.json");
+    let info = path.symlink_metadata().ok()?;
+    if !info.is_file() || !super::private(&path) || info.len() > 8192 {
+        return None;
+    }
+    let rows: Vec<ProviderLimit> = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
+    let now = super::unix_seconds();
+    let active: Vec<_> = rows
+        .into_iter()
+        .filter(|row| row.current(now))
+        .take(16)
+        .collect();
+    (!active.is_empty()).then(|| json!(active))
+}
+
 // Counters describe the gateway host. Never enumerate process names or read
 // command lines, user information, network addresses or GPU identifiers.
 pub(super) fn metrics(directory: &Path) -> Option<Value> {
@@ -95,6 +141,9 @@ pub(super) fn metrics(directory: &Path) -> Option<Value> {
                 })
                 .collect(),
         );
+    }
+    if let Some(limits) = provider_limits(directory) {
+        data["provider_limits"] = limits;
     }
     sampler.last = Some((Instant::now(), data.clone()));
     Some(data)
@@ -209,6 +258,27 @@ pub(super) fn send(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn provider_counters_are_recent_and_bounded() {
+        let mut entry = ProviderLimit {
+            provider: "demo".into(),
+            unit: "tokens".into(),
+            limit: 100,
+            remaining: 40,
+            observed: 500,
+            reset: 1000,
+        };
+        assert!(entry.current(550));
+        assert!(!entry.current(499));
+        assert!(!entry.current(801));
+        assert!(!entry.current(1000));
+        entry.remaining = 101;
+        assert!(!entry.current(550));
+        entry.remaining = 40;
+        entry.provider = "invalid/path".into();
+        assert!(!entry.current(550));
+    }
+
     #[test]
     fn gpu_requires_reported_counters() {
         let dir = std::env::temp_dir().join(Uuid::new_v4().to_string());

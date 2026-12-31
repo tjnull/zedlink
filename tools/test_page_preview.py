@@ -66,6 +66,9 @@ def exercise_preview(directory, paired, scope):
             until(lambda: path.is_socket() or process.poll() is not None)
             assert path.is_socket(), "Publisher failed"
             assert "page.preview" in paired("instance.info")["capabilities"]
+            def pages():
+                return paired("page.list", scope, target="default")["pages"]
+            until(lambda: pages() == [{"url": url + "/", "interactive": False}])
             for suffix in ("", "/"):
                 result = preview(url + suffix)
                 assert result["mime_type"] == "image/jpeg"
@@ -84,7 +87,7 @@ def exercise_preview(directory, paired, scope):
         finally:
             process.terminate()
             process.wait(timeout=12)
-        assert not path.exists()
+        assert not path.exists() and not pages()
         rejected(url, "PAGE_NOT_SHARED")
         print("PASS local JS page via paired Zed session, recapture, exact URL, stale scope, exposure and stop sharing")
 
@@ -96,6 +99,7 @@ def exercise_preview(directory, paired, scope):
         try:
             until(lambda: live.is_socket() or process.poll() is not None)
             assert live.is_socket()
+            until(lambda: pages() == [{"url": url + "/", "interactive": True}])
             rejected(url, "PAGE_NOT_SHARED")
             rejected(url, "PREVIEW_ACCESS_DENIED", interactive=True, epoch="wrong")
             first = preview(url, interactive=True)
@@ -105,6 +109,10 @@ def exercise_preview(directory, paired, scope):
             rejected(url, "STALE_PREVIEW", interactive=True, frame=first["frame"], action="click", index=0)
             assert not outside
             form = act(second, "click", index=0)
+            previous = act(form, "back")
+            assert previous["path"] == first["path"]
+            form = act(previous, "forward")
+            rejected(url, "STALE_PREVIEW", interactive=True, frame=previous["frame"], action="forward")
             assert form["path"] == "/form" and [c["kind"] for c in form["controls"]] == ["text","select","click"]
             form = act(form, "text", index=0, value="Hello")
             form = act(form, "select", index=1, option=1)
@@ -119,3 +127,5 @@ def exercise_preview(directory, paired, scope):
             process.terminate()
             process.wait(timeout=15)
             server.shutdown()
+    from test_simulator_preview import exercise_simulator
+    exercise_simulator(state, paired, scope)

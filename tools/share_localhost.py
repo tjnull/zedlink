@@ -100,6 +100,9 @@ def share(directory, target, page, interactive=False):
             try:
                 path.chmod(0o600)
                 listener.listen(2)
+                # Avoid advertising query tokens or URL fragments.
+                if "?" not in page and "#" not in page:
+                    path.with_suffix(".listing").write_text(page, encoding="ascii")
                 mode = "an interactive origin for the first device and session" if interactive else "a read-only page"
                 print(f"Sharing {mode} in {target}. Press Ctrl+C to stop.", flush=True)
                 while True:
@@ -121,6 +124,7 @@ def share(directory, target, page, interactive=False):
                                 pass
             finally:
                 path.unlink(missing_ok=True)
+                path.with_suffix(".listing").unlink(missing_ok=True)
 
 
 def main():

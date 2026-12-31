@@ -107,6 +107,8 @@ struct ReviewIndex {
 }
 
 struct CodeReviewView: View {
+    @EnvironmentObject private var session: SessionManager
+    @State private var comment: ReviewComment?
     let content: String
     var title = "File"
     var diff = false
@@ -145,6 +147,13 @@ struct CodeReviewView: View {
                     if diff, !index.sections.isEmpty {
                         Menu("Jump to file") { ForEach(index.sections) { section in Button(section.title) { jump(section.id) } } }
                     }
+                    if diff {
+                        Menu("Jump to hunk") {
+                            ForEach(index.lines.filter { $0.text.hasPrefix("@@") }) { line in
+                                Button(String(line.text.prefix(90))) { jump(line.id) }
+                            }
+                        }
+                    }
                     if allowsExpansion { Button("Expand") { expanded = true } }
                     Button("Copy text") { UIPasteboard.general.string = content }
                 } label: { Image(systemName: "ellipsis").frame(width: 44, height: 44) }
@@ -155,7 +164,17 @@ struct CodeReviewView: View {
                     LazyVStack(alignment: .leading, spacing: 0) {
                         ForEach(index.lines) { line in
                             HStack(alignment: .top, spacing: 10) {
-                                Text("\(line.id)").foregroundStyle(ZLTheme.muted).frame(width: 38, alignment: .trailing)
+                                if diff {
+                                    Button {
+                                        let file = index.sections.last { $0.id <= line.id }?.title ?? title
+                                        comment = ReviewComment(file: file, line: line, scope: session.operationScope,
+                                                                revision: session.changesRevision)
+                                    } label: {
+                                        Text("\(line.id)").frame(width: 44, alignment: .trailing).contentShape(Rectangle())
+                                    }.accessibilityLabel("Comment on diff line \(line.id)")
+                                } else {
+                                    Text("\(line.id)").foregroundStyle(ZLTheme.muted).frame(width: 38, alignment: .trailing)
+                                }
                                 Text(diff ? AttributedString(line.text.isEmpty ? " " : line.text) : highlighted[line.id] ?? AttributedString(line.text))
                                     .foregroundStyle(diff ? lineColor(line) : Color.primary)
                                     .frame(maxWidth: wrap ? .infinity : nil, alignment: .leading)
@@ -181,6 +200,7 @@ struct CodeReviewView: View {
             }
             if truncated { Label("Partial content · native size limit", systemImage: "exclamationmark.triangle").font(.caption).padding(8) }
         }
+        .sheet(item: $comment) { ReviewCommentEditor(comment: $0) }
         .alert("Jump to line", isPresented: $showingJump) {
             TextField("Line number", text: $lineNumber).keyboardType(.numberPad)
             Button("Go") { if let line = Int(lineNumber), (1...max(1, index.lines.count)).contains(line) { jump(line) } }

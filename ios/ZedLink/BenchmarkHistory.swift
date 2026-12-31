@@ -11,6 +11,7 @@ struct BenchmarkSample: Codable, Identifiable, Equatable {
     let tools: Int
     let agents: Int
     let passed: Bool
+    let outcome: String?
     let startingContextTokens: Int?
     let hardware: BenchmarkHardware?
 
@@ -25,6 +26,7 @@ struct BenchmarkSample: Codable, Identifiable, Equatable {
         tools = run.tools
         agents = run.children
         passed = run.passed
+        outcome = run.outcome
         startingContextTokens = run.plan.configuration?.usedTokens
         hardware = run.hardware.samples > 0 ? run.hardware : nil
     }
@@ -87,7 +89,7 @@ struct BenchmarkArchive {
 struct BenchmarkHistory: View {
     let archive: BenchmarkArchive
     let kind: BenchmarkKind
-    let recent: [BenchmarkRun]
+    let recent: [BenchmarkSample]
     @State private var saved: [BenchmarkSample] = []
     @State private var enabled = false
     @State private var unavailable = false
@@ -96,7 +98,7 @@ struct BenchmarkHistory: View {
 
     private var samples: [BenchmarkSample] {
         var seen = Set<UUID>()
-        return (recent.compactMap { BenchmarkSample($0) } + saved).filter {
+        return (recent + saved).filter {
             $0.kind == kind.rawValue && seen.insert($0.id).inserted
         }
     }
