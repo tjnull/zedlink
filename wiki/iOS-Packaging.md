@@ -1,6 +1,6 @@
 # iOS distribution packaging
 
-[Build 27](iOS-Release-1.0.26.md) was the previous internal release.
+[Build 28](iOS-Release-1.0.27.md) adds an App Group grant to the Activity widget.
 `tools/package_ios_release.py` is the local four-product packaging entry point.
 It needs installed Xcode, iPhoneOS/watchOS SDKs, XcodeGen, Python 3.12+ and PyYAML.
 It never downloads toolchains or dispatches hosted builds.

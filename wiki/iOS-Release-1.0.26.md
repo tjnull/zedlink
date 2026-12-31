@@ -1,8 +1,8 @@
 # ZedLink iOS 1.0.26 (27) release status
 
 **Build 27 is available on internal TestFlight.** Apple processed 1.0.26 (27)
-and confirmed access for the internal group. The external ZedLink Testers group
-still has build 23 awaiting beta review.
+and confirmed access for the internal group. On December 30, the external ZedLink Testers group
+had builds 23 and 27 awaiting Apple beta review.
 
 ## Source
 
@@ -140,8 +140,9 @@ The internal group's build assignment and the testing notes were verified.
 Internal availability does not confirm a physical installation.
 
 The [ZedLink Testers enrollment link](https://testflight.apple.com/join/zsq5tjtX) is enabled.
-Build 23 remains **WAITING_FOR_BETA_REVIEW** for this separate external group.
-Build 27 is **READY_FOR_BETA_SUBMISSION** and has only been distributed internally.
+On December 30, we submitted build 27 for external review and retained build 23.
+Apple reports **WAITING_FOR_BETA_REVIEW** for both builds. The public group
+has no enrollment cap and automatic notifications are enabled.
 Public downloads remain unconfirmed. Physical Watch synchronization, Share
 Sheet operation, push and Live Activity delivery, and a live gateway round trip
 still need device checks. Android and Google Play delivery remain separate.

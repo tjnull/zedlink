@@ -6,9 +6,9 @@ The SwiftUI and Jetpack Compose apps are native clients for the same ZedLink gat
 
 The [UI assessment below](#ui-assessment-of-zed-mobile) compares ZedLink with another Zed Android companion. The source implementation status and remaining device gates are recorded beneath it.
 
-## iOS workspace tools in development
+## iOS 1.0.27 (28) workspace tools
 
-These features require the updated iOS client. Desktop previews and quota reports also require the matching gateway. They are pending native iOS validation.
+These features require the updated iOS client. Desktop previews and quota reports also require the matching gateway. The [local simulator suite and unsigned device archive](iOS-Release-1.0.27.md) passed. Distribution signing and live device checks are pending.
 
 ### Find and follow work
 
@@ -60,7 +60,7 @@ This source update needs an iOS 17+ phone, a paired watchOS 10+ Watch for the co
 [Build 27](iOS-Release-1.0.26.md) is available on internal TestFlight.
 The local simulator and CI each passed 91 unit and 20 UI tests. The local
 run skipped 11 paired-gateway tests. The signed IPA passed checks for all
-four products. External testers still await Apple beta review of build 23.
+four products. External testers still await Apple beta review of builds 23 and 27.
 
 | Feature | How to try it |
 | --- | --- |
