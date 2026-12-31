@@ -1,6 +1,6 @@
 # iOS distribution packaging
 
-[Build 28](iOS-Release-1.0.27.md) adds an App Group grant to the Activity widget.
+[Build 28](iOS-Release-1.0.27.md) shares optional agent counts with the Activity widget.
 `tools/package_ios_release.py` is the local four-product packaging entry point.
 It needs installed Xcode, iPhoneOS/watchOS SDKs, XcodeGen, Python 3.12+ and PyYAML.
 It never downloads toolchains or dispatches hosted builds.
@@ -20,8 +20,13 @@ outside the checkout. The private JSON configuration has:
 
 The four IDs are `dev.zedlink.app`, `dev.zedlink.app.activity`,
 `dev.zedlink.app.share` and `dev.zedlink.app.watchkitapp`.
-For build 28, the phone, Share and Activity profiles must grant `group.dev.zedlink.app`. The phone
-also needs production APNs; the companions do not request APNs.
+Only the phone and Share extension use `group.dev.zedlink.app` for the inbox.
+Only the phone needs production APNs. The phone and Activity extension each
+keep their own application identifier first in `keychain-access-groups`. Their
+second group is `$(AppIdentifierPrefix)dev.zedlink.agent-summary`. Each profile
+must authorize both groups. The exporter checks the signed group order and
+the resolved `ZedLinkSummaryAccessGroup` in each Info.plist. This configuration
+requires the app identifier prefix to match the signing team ID.
 
 The local test receipt contains `source_commit`, `conclusion`, `passed_tests`,
 `failed_tests`, the run/evidence URL and explicit test selection. For build 28,

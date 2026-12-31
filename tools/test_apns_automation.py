@@ -14,11 +14,12 @@ import uuid
 import apns
 import apns_install
 import zedlink_manager as manager
-from test_connection_routes import free_port, generate_certificate
 
 
 class AutomationTests(unittest.TestCase):
     def test_manager_setup_restart_and_doctor(self):
+        from test_connection_routes import free_port, generate_certificate
+
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             state = root / "state"
@@ -90,19 +91,29 @@ class AutomationTests(unittest.TestCase):
             apns_install.stage_project(root, topic)
             self.assertIn(topic + ".watchkitapp", (root / "project.yml").read_text())
             self.assertIn("group." + topic, (root / "ZedLink/ShareInbox.swift").read_text())
-            self.assertIn("group." + topic, (root / "ZedLink/AgentSummary.swift").read_text())
-            for name in ["ZedLink", "ZedLinkShare", "ZedLinkActivity"]:
+            self.assertIn(topic + ".agent-summary", (root / "ZedLink/AgentSummary.swift").read_text())
+            for name in ["ZedLink", "ZedLinkShare"]:
                 entitlements = plistlib.loads((root / name / (name + ".entitlements")).read_bytes())
                 self.assertEqual(entitlements["com.apple.security.application-groups"], ["group." + topic])
+            widget = plistlib.loads((root / "ZedLinkActivity/ZedLinkActivity.entitlements").read_bytes())
+            self.assertNotIn("com.apple.security.application-groups", widget)
+            self.assertEqual(widget["keychain-access-groups"][1], "$(AppIdentifierPrefix)" + topic + ".agent-summary")
             with patch.object(apns_install, "verify_bundle"), patch.object(subprocess, "run"), \
                     patch.object(subprocess, "check_output") as output, patch("builtins.print"):
                 def signature(suffix, environment="development"):
                     return plistlib.dumps({"aps-environment": environment,
                         "application-identifier": "TEAM123456." + topic + suffix,
                         "com.apple.developer.team-identifier": "TEAM123456",
-                        "com.apple.security.application-groups": ["group." + topic]})
+                        "keychain-access-groups": ["TEAM123456." + topic + suffix,
+                                                  "TEAM123456." + topic + ".agent-summary"] if suffix in ("", ".activity") else [],
+                        "com.apple.security.application-groups": ["group." + topic] if suffix in ("", ".share") else []})
                 output.side_effect = [signature(s) for s in ("", ".share", ".activity", ".watchkitapp")]
                 apns_install.verify_signing(root, "TEAM123456", topic)
+                bad_widget = plistlib.loads(signature(".activity"))
+                bad_widget["keychain-access-groups"][0] = "TEAM123456." + topic
+                output.side_effect = [signature(""), signature(".share"), plistlib.dumps(bad_widget)]
+                with self.assertRaisesRegex(ValueError, "Keychain"):
+                    apns_install.verify_signing(root, "TEAM123456", topic)
                 output.side_effect = [signature("", "production")]
                 with self.assertRaisesRegex(ValueError, "development"):
                     apns_install.verify_signing(root, "TEAM123456", topic)

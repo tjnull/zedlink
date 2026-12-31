@@ -1,43 +1,45 @@
 # ZedLink iOS 1.0.27 (28)
 
-On December 30, 2026, the local simulator suite and unsigned Release archive
-passed. **Build 28 has not been uploaded.** The Activity widget needs a new
-distribution profile granting the shared App Group.
+**Build 28 is available on internal TestFlight.** Net Works Lab LLC signed
+and uploaded the build on December 30, 2026. Apple reported `VALID` and
+`IN_BETA_TESTING`. Internal group membership and testing notes were verified.
 
 ## Source and validation
 
-[TJ’s source](https://github.com/tjnull/zedlink/commit/c9b00c026db2367d5a366fa6e441405db4f373a4)
-still declared 1.0.26 (27), already used on TestFlight. The
-[release commit](https://github.com/tjnull/zedlink/commit/55f186a10ad51a3eaea40b10983f807132fc6814)
-changes only the version and build under `ios/`. The distribution checks now
-require the widget App Group and at least 125 passing tests.
+[TJ’s mobile revision](https://github.com/tjnull/zedlink/commit/c9b00c026db2367d5a366fa6e441405db4f373a4)
+declared 1.0.26 (27), already in use on TestFlight. The
+[signed release source](https://github.com/tjnull/zedlink/commit/84c17fe76f4df4d6367f50479fb605fe25c020e2)
+includes the 1.0.27 (28) version change and the widget storage fix.
+The simulator suite and distribution archive used the same release commit.
 
 | Check | Result |
 | --- | --- |
-| [Existing CI run](https://github.com/tjnull/zedlink/actions/runs/52695839686) on the upstream revision | 101 unit and 24 selected UI tests passed |
-| Local build 28 on the iPhone 17 Pro Max simulator, iOS 26.5 | 101 unit and 24 UI tests passed, zero failures, 12 paired-gateway tests skipped |
-| Packaging regression tests | Seven passed, including rejection of missing or unrelated groups |
-| Simulator and device archive | Embedded Activity, Share and Watch executables and versions verified |
-| Unsigned device Release archive | Device platforms, SDK 26.5, version 1.0.27, build 28 and asset catalogs checked |
+| [Existing CI run](https://github.com/tjnull/zedlink/actions/runs/52695839686) on TJ’s revision | 101 unit and 24 selected UI tests passed |
+| Local iPhone 17 Pro Max simulator, iOS 26.5 | 102 unit and 24 UI tests passed, zero failures, 12 paired-gateway tests skipped |
+| Packaging regressions | Nine passed, including checks for missing groups and a shared default Keychain group |
+| Local Release archive and App Store Connect export | iPhone, Watch, Share and Activity all signed and verified as 1.0.27 (28) |
+| Exported IPA | All four executables, platforms, profiles, distribution certificate and signed entitlements verified |
 
-The two simulator runs exercise overlapping tests. Live gateway integration,
-physical installation, Watch synchronization, Share Sheet behavior, push and
-widget updates still need device checks. See [workspace tools](Mobile-Apps.md)
-for the matching gateway requirements.
+The CI and local runs overlap. Physical installation, Watch synchronization,
+Share Sheet behavior, push delivery, widget refresh and a live gateway round
+trip still need device checks.
 
-## Signing
+## Widget and Live Activities
 
-The new Agent status widget reads opt-in, short-lived counts from
-`group.dev.zedlink.app`. Xcode enabled App Groups on `dev.zedlink.app.activity`,
-but the generated profile contained an empty group list. In Apple Developer,
-[assign the existing group](https://developer.apple.com/help/account/identifiers/enable-app-capabilities)
-to the Activity identifier, then regenerate its distribution profile.
-Keep the current phone, Share and Watch profiles. Verify all four signatures
-and the three App Group grants before upload.
+The Activity distribution profile listed no App Groups. The widget now reads
+only the two optional agent counts and their timestamp through a dedicated
+device-only Keychain group. The phone and widget each retain their own private
+default group. The Share inbox App Group belongs to the app and Share extension.
+See [packaging checks](iOS-Packaging.md) for the exact signing requirements.
 
-## TestFlight
+In Settings, turn on **Share agent counts with Siri and widgets** and add
+**ZedLink → Agent status** on the Home Screen. Samples expire after 90 seconds.
+Widget refresh timing depends on iOS. Check the Lock Screen separately for
+Live Activities while a task is running.
 
-[Build 27](iOS-Release-1.0.26.md) is available internally. The
-[ZedLink Testers link](https://testflight.apple.com/join/zsq5tjtX) is enabled
-without a tester limit. Apple reports builds 23 and 27 waiting for external
-beta review. The public page still declines enrollment.
+## External testing
+
+[ZedLink Testers](https://testflight.apple.com/join/zsq5tjtX) is the separate
+external group. Builds 23 and 27 are waiting for beta review. The link is
+enabled and the join page still declines enrollment. Build 28 is ready for
+external submission and has not been submitted for that separate review.

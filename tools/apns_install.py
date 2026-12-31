@@ -28,13 +28,21 @@ def stage_project(stage, topic):
         shutil.copyfile(IOS / name, stage / name)
     # Keep the companion, extension IDs and shared container under the same identity.
     for name in ("project.yml", "ZedLink/ZedLink.entitlements", "ZedLinkShare/ZedLinkShare.entitlements",
-                 "ZedLinkActivity/ZedLinkActivity.entitlements", "ZedLink/ShareInbox.swift",
-                 "ZedLink/AgentSummary.swift"):
+                 "ZedLink/ShareInbox.swift"):
         path = stage / name
         source = path.read_text()
         if "dev.zedlink.app" not in source:
             raise ValueError(f"Check the bundle reference in {name} before installing.")
         path.write_text(source.replace("dev.zedlink.app", topic))
+    # A development bundle ID must not share widget state with the release app.
+    if topic != "dev.zedlink.app":
+        for name in ("ZedLink/ZedLink.entitlements", "ZedLinkActivity/ZedLinkActivity.entitlements",
+                     "ZedLink-Info.plist", "ZedLinkActivity/Info.plist", "ZedLink/AgentSummary.swift"):
+            path = stage / name
+            source = path.read_text()
+            if "dev.zedlink.agent-summary" not in source:
+                raise ValueError(f"Missing widget group reference in {name}.")
+            path.write_text(source.replace("dev.zedlink.agent-summary", topic + ".agent-summary"))
 
 
 def verify_signing(app, team, topic):
@@ -51,8 +59,13 @@ def verify_signing(app, team, topic):
             raise ValueError(f"Unexpected signing team or identity for {bundle.name}.")
         if not suffix and entitlements.get("aps-environment") != "development":
             raise ValueError("Enable development Push Notifications for the app in Apple Developer.")
-        if suffix in ("", ".share", ".activity") and "group." + topic not in entitlements.get("com.apple.security.application-groups", []):
+        groups = ["group." + topic] if suffix in ("", ".share") else []
+        if entitlements.get("com.apple.security.application-groups", []) != groups:
             raise ValueError("Provision the same App Group on the app and Share extension.")
+        if suffix in ("", ".activity"):
+            summary = "dev.zedlink.agent-summary" if topic == "dev.zedlink.app" else topic + ".agent-summary"
+            if entitlements.get("keychain-access-groups") != [team + "." + identity, team + "." + summary]:
+                raise ValueError("Check private and shared widget Keychain groups.")
     print("PASS signed development APNs entitlement, app group and embedded identities")
 
 

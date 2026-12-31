@@ -8,7 +8,7 @@ The [UI assessment below](#ui-assessment-of-zed-mobile) compares ZedLink with an
 
 ## iOS 1.0.27 (28) workspace tools
 
-These features require the updated iOS client. Desktop previews and quota reports also require the matching gateway. The [local simulator suite and unsigned device archive](iOS-Release-1.0.27.md) passed. Distribution signing and live device checks are pending.
+These features require the updated iOS client. Desktop previews and quota reports also require the matching gateway. [Build 28 is on internal TestFlight](iOS-Release-1.0.27.md). Live device checks are pending.
 
 ### Find and follow work
 
@@ -25,7 +25,9 @@ Use the Share Sheet or **+ → Shared items** in a conversation. Review the cont
 
 Ask Siri to “Draft a message in ZedLink”. The authenticated shortcut accepts an optional destination label. Choose the actual conversation and review the message in Shared items when parked. The shortcut cannot send or approve work.
 
-Enable **Share agent counts with Siri and widgets** in Settings. Ask Siri to “Check agent status in ZedLink” or add the **Agent status** widget. On compatible iOS 26 CarPlay systems, select the car in Settings → General → CarPlay and add the small widget. Only the latest running and attention counts and sample time are shared. The freshness window is 90 seconds. Widget refresh timing depends on iOS. This uses WidgetKit and Siri, with no dedicated in-car app. Provision `group.dev.zedlink.app` for the app, Share extension and widget.
+Enable **Share agent counts with Siri and widgets** in Settings. Ask Siri to “Check agent status in ZedLink” or add the **Agent status** widget. On compatible iOS 26 CarPlay systems, select the car in Settings → General → CarPlay and add the small widget. Only the latest running and attention counts and sample time are shared. The freshness window is 90 seconds. Widget refresh timing depends on iOS. This uses WidgetKit and Siri, with no dedicated in-car app.
+
+The widget uses a dedicated device-only Keychain group for those counts. The app and Share extension use `group.dev.zedlink.app` for the inbox. See [iOS packaging](iOS-Packaging.md) for signing requirements.
 
 ### View a development page or virtual device
 
