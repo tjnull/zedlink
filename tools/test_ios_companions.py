@@ -69,7 +69,13 @@ def verify_sources():
     assert plist("ZedLinkActivity")["NSExtension"]["NSExtensionPointIdentifier"] == "com.apple.widgetkit-extension"
     group = "com.apple.security.application-groups"
     assert plist("ZedLink", "CODE_SIGN_ENTITLEMENTS")[group] == [f"group.{base}"]
-    assert plist("ZedLinkActivity", "CODE_SIGN_ENTITLEMENTS")[group] == [f"group.{base}"]
+    assert group not in plist("ZedLinkActivity", "CODE_SIGN_ENTITLEMENTS")
+    for target in ("ZedLink", "ZedLinkActivity"):
+        assert plist(target, "CODE_SIGN_ENTITLEMENTS")["keychain-access-groups"] == [
+            "$(AppIdentifierPrefix)$(PRODUCT_BUNDLE_IDENTIFIER)",
+            "$(AppIdentifierPrefix)dev.zedlink.agent-summary",
+        ]
+        assert plist(target)["ZedLinkSummaryAccessGroup"] == "$(DEVELOPMENT_TEAM).dev.zedlink.agent-summary"
     assert "ZedLink/AgentSummary.swift" in targets["ZedLinkActivity"]["sources"]
     entitlements = plist("ZedLinkShare", "CODE_SIGN_ENTITLEMENTS")
     assert entitlements[group] == [f"group.{base}"] and "aps-environment" not in entitlements

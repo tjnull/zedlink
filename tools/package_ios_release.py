@@ -27,6 +27,8 @@ PRODUCTS = {
 }
 GROUP_KEY = "com.apple.security.application-groups"
 GROUP = "group.dev.zedlink.app"
+SUMMARY_TARGETS = ("dev.zedlink.app", "dev.zedlink.app.activity")
+SUMMARY_GROUP = "dev.zedlink.agent-summary"
 SOURCE_PATHS = ["ios", "tools/test_ios_companions.py", ".github/workflows/ios-preview.yml"]
 
 
@@ -56,15 +58,27 @@ def decode_profile(path):
     ], stderr=subprocess.DEVNULL))
 
 
-def check_entitlements(ent, identifier, team):
+def check_entitlements(ent, identifier, team, *, profile=False):
     require(ent.get("application-identifier") == f"{team}.{identifier}",
             f"Wrong application identifier: {identifier}")
     require(ent.get("com.apple.developer.team-identifier") == team,
             f"Wrong entitlement team: {identifier}")
     require(ent.get("get-task-allow") is False, f"Not distribution entitlements: {identifier}")
-    expected_groups = [GROUP] if identifier in ("dev.zedlink.app", "dev.zedlink.app.share", "dev.zedlink.app.activity") else []
+    expected_groups = [GROUP] if identifier in ("dev.zedlink.app", "dev.zedlink.app.share") else []
     require(ent.get(GROUP_KEY, []) == expected_groups,
             f"App Group mismatch: {identifier}; expected {expected_groups}")
+    grants = ent.get("keychain-access-groups", [])
+    private = f"{team}.{identifier}"
+    shared = f"{team}.{SUMMARY_GROUP}"
+    if identifier in SUMMARY_TARGETS:
+        if profile:
+            require(isinstance(grants, list) and (f"{team}.*" in grants or {private, shared}.issubset(grants)),
+                    f"Profile lacks summary Keychain access: {identifier}")
+        else:
+            # The first group is the default for private keys and credentials.
+            require(grants == [private, shared], f"Unsafe Keychain groups: {identifier}")
+    elif not profile:
+        require(grants in ([], [private]), f"Unexpected Keychain access: {identifier}")
     if identifier == "dev.zedlink.app":
         require(ent.get("aps-environment") == "production", "Phone must use production APNs")
     else:
@@ -80,7 +94,7 @@ def check_profile(profile, identifier, config, now=None):
     require(profile.get("TeamIdentifier") == [config["team_id"]], f"Wrong profile team: {identifier}")
     require(not profile.get("ProvisionedDevices") and not profile.get("ProvisionsAllDevices"),
             f"Profile is not for App Store distribution: {identifier}")
-    check_entitlements(profile["Entitlements"], identifier, config["team_id"])
+    check_entitlements(profile["Entitlements"], identifier, config["team_id"], profile=True)
     certificate = config["signing_identity"].upper()
     require(len(certificate) == 40 and all(c in "0123456789ABCDEF" for c in certificate),
             "signing_identity must be the distribution certificate SHA-1 fingerprint")
@@ -222,6 +236,9 @@ def verify_ipa(ipa, out, config, report):
             run(["codesign", "--verify", "--deep", "--strict", bundle], stderr=subprocess.STDOUT)
             ent = plistlib.loads(run(["codesign", "-d", "--entitlements", ":-", bundle], stderr=subprocess.DEVNULL))
             check_entitlements(ent, identifier, config["team_id"])
+            if identifier in SUMMARY_TARGETS:
+                require(info.get("ZedLinkSummaryAccessGroup") == ent["keychain-access-groups"][1],
+                        f"Widget runtime Keychain group mismatch: {target}")
             profile = decode_profile(bundle / "embedded.mobileprovision")
             check_profile(profile, identifier, config)
             require(profile["UUID"] == report["profiles"][identifier]["uuid"], f"Unexpected exported profile: {target}")

@@ -2,6 +2,8 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+    <key>ZedLinkSummaryAccessGroup</key>
+    <string>$(DEVELOPMENT_TEAM).dev.zedlink.agent-summary</string>
     <key>NSUserActivityTypes</key>
     <array><string>dev.zedlink.app.open-workspace</string></array>
     <key>CFBundleURLTypes</key>

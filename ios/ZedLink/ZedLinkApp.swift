@@ -103,14 +103,9 @@ import WidgetKit
     }
 
     private func updateSummary(_ summary: AgentSummary?) {
-        guard let defaults = UserDefaults(suiteName: AgentSummary.suite) else { return }
         let old = AgentSummary.read()
-        if let summary, let data = try? JSONEncoder().encode(summary) {
-            defaults.set(data, forKey: AgentSummary.kind)
-        } else {
-            defaults.removeObject(forKey: AgentSummary.kind)
-        }
-        if old?.running != summary?.running || old?.attention != summary?.attention || summary == nil {
+        let saved = AgentSummary.store(summary)
+        if !saved || old?.running != summary?.running || old?.attention != summary?.attention || summary == nil {
             WidgetCenter.shared.reloadTimelines(ofKind: AgentSummary.kind)
         }
     }

@@ -4,7 +4,8 @@ import datetime as dt
 import hashlib
 import unittest
 
-from package_ios_release import GROUP, GROUP_KEY, PRODUCTS, check_device_binary, check_info, check_profile
+from package_ios_release import (GROUP, GROUP_KEY, PRODUCTS, check_device_binary,
+                                 check_entitlements, check_info, check_profile)
 
 
 class ReleaseGateTests(unittest.TestCase):
@@ -17,7 +18,8 @@ class ReleaseGateTests(unittest.TestCase):
     def profile(self, identifier):
         ent = {"application-identifier": f"{self.team}.{identifier}",
                "com.apple.developer.team-identifier": self.team, "get-task-allow": False}
-        if identifier in ("dev.zedlink.app", "dev.zedlink.app.share", "dev.zedlink.app.activity"):
+        ent["keychain-access-groups"] = [f"{self.team}.*", "com.apple.token"]
+        if identifier in ("dev.zedlink.app", "dev.zedlink.app.share"):
             ent[GROUP_KEY] = [GROUP]
         if identifier == "dev.zedlink.app":
             ent["aps-environment"] = "production"
@@ -43,7 +45,7 @@ class ReleaseGateTests(unittest.TestCase):
                 self.check(self.profile(identifier), identifier)
 
     def test_capability_without_assigned_group_is_rejected(self):
-        for bid in ("dev.zedlink.app", "dev.zedlink.app.share", "dev.zedlink.app.activity"):
+        for bid in ("dev.zedlink.app", "dev.zedlink.app.share"):
             for group in (None, [], ["group.example.unrelated"]):
                 with self.subTest(bid=bid, group=group):
                     p = self.profile(bid)
@@ -53,6 +55,28 @@ class ReleaseGateTests(unittest.TestCase):
                         p["Entitlements"][GROUP_KEY] = group
                     with self.assertRaisesRegex(ValueError, "App Group mismatch"):
                         self.check(p, bid)
+
+    def test_widget_profile_requires_shared_keychain_grant(self):
+        for bid in ("dev.zedlink.app", "dev.zedlink.app.activity"):
+            p = self.profile(bid)
+            p["Entitlements"]["keychain-access-groups"] = [f"{self.team}.{bid}"]
+            with self.assertRaisesRegex(ValueError, "Keychain"):
+                self.check(p, bid)
+            p["Entitlements"]["keychain-access-groups"].append(f"{self.team}.dev.zedlink.agent-summary")
+            self.check(p, bid)
+
+    def test_signed_default_keychain_group_stays_private(self):
+        shared = f"{self.team}.dev.zedlink.agent-summary"
+        for bid in ("dev.zedlink.app", "dev.zedlink.app.activity"):
+            ent = self.profile(bid)["Entitlements"]
+            private = f"{self.team}.{bid}"
+            ent["keychain-access-groups"] = [private, shared]
+            check_entitlements(ent, bid, self.team)
+            for wrong in ([shared], [shared, private], [private], [f"{self.team}.*"],
+                          [private, shared, f"{self.team}.dev.zedlink.app"]):
+                ent["keychain-access-groups"] = wrong
+                with self.assertRaisesRegex(ValueError, "Keychain"):
+                    check_entitlements(ent, bid, self.team)
 
     def test_wrong_distribution_profile_is_rejected(self):
         bid = "dev.zedlink.app.watchkitapp"
@@ -76,6 +100,7 @@ class ReleaseGateTests(unittest.TestCase):
                  ("dev.zedlink.app.watchkitapp", "application-identifier", f"{self.team}.dev.zedlink.app"),
                  ("dev.zedlink.app.activity", "aps-environment", "production"),
                  ("dev.zedlink.app.watchkitapp", GROUP_KEY, [GROUP]),
+                 ("dev.zedlink.app.activity", GROUP_KEY, [GROUP]),
                  ("dev.zedlink.app.activity", "get-task-allow", True)]
         for bid, key, value in cases:
             with self.subTest(bid=bid, key=key):

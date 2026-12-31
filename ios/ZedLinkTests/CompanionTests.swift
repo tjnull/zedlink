@@ -1,4 +1,5 @@
 import XCTest
+import Security
 import UIKit
 @testable import ZedLink
 
@@ -157,12 +158,27 @@ extension CompanionTests {
         XCTAssertTrue(plan.destinations.isEmpty)
     }
 
+    func testWidgetKeychainScopeIsExplicitAndSeparate() throws {
+        let group = "ABCDE12345." + AgentSummary.kind
+        let request = try XCTUnwrap(AgentSummary.query(group: group))
+        XCTAssertEqual(request[kSecAttrAccessGroup as String] as? String, group)
+        XCTAssertEqual(request[kSecAttrService as String] as? String, AgentSummary.kind)
+        XCTAssertNil(AgentSummary.query(group: nil))
+        XCTAssertNil(AgentSummary.query(group: "." + AgentSummary.kind))
+        XCTAssertNil(AgentSummary.query(group: "ABCDE12345.dev.zedlink.app"))
+    }
+
     func testAnonymousWidgetExpiryAndProviderFreshness() throws {
         let now = Date(timeIntervalSince1970: 2000)
         let summary = AgentSummary(sampled: now, running: 3, attention: 1)
         let data = try JSONEncoder().encode(summary)
         let object = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
         XCTAssertEqual(Set(object.keys), ["sampled", "running", "attention"])
+        XCTAssertEqual(AgentSummary.decode(data, now: now), summary)
+        XCTAssertNil(AgentSummary.decode(data, now: now.addingTimeInterval(90)))
+        XCTAssertNil(AgentSummary.decode(Data(), now: now))
+        let invalid = AgentSummary(sampled: now, running: -1, attention: 1)
+        XCTAssertNil(AgentSummary.decode(try JSONEncoder().encode(invalid), now: now))
         XCTAssertTrue(summary.current(at: now))
         XCTAssertFalse(summary.current(at: now.addingTimeInterval(-1)))
         XCTAssertFalse(summary.current(at: now.addingTimeInterval(90)))
