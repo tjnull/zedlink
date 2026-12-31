@@ -17,7 +17,7 @@ class ReleaseGateTests(unittest.TestCase):
     def profile(self, identifier):
         ent = {"application-identifier": f"{self.team}.{identifier}",
                "com.apple.developer.team-identifier": self.team, "get-task-allow": False}
-        if identifier in ("dev.zedlink.app", "dev.zedlink.app.share"):
+        if identifier in ("dev.zedlink.app", "dev.zedlink.app.share", "dev.zedlink.app.activity"):
             ent[GROUP_KEY] = [GROUP]
         if identifier == "dev.zedlink.app":
             ent["aps-environment"] = "production"
@@ -43,7 +43,7 @@ class ReleaseGateTests(unittest.TestCase):
                 self.check(self.profile(identifier), identifier)
 
     def test_capability_without_assigned_group_is_rejected(self):
-        for bid in ("dev.zedlink.app", "dev.zedlink.app.share"):
+        for bid in ("dev.zedlink.app", "dev.zedlink.app.share", "dev.zedlink.app.activity"):
             for group in (None, [], ["group.example.unrelated"]):
                 with self.subTest(bid=bid, group=group):
                     p = self.profile(bid)
@@ -74,6 +74,8 @@ class ReleaseGateTests(unittest.TestCase):
         cases = [("dev.zedlink.app", "aps-environment", "development"),
                  ("dev.zedlink.app.share", "aps-environment", "production"),
                  ("dev.zedlink.app.watchkitapp", "application-identifier", f"{self.team}.dev.zedlink.app"),
+                 ("dev.zedlink.app.activity", "aps-environment", "production"),
+                 ("dev.zedlink.app.watchkitapp", GROUP_KEY, [GROUP]),
                  ("dev.zedlink.app.activity", "get-task-allow", True)]
         for bid, key, value in cases:
             with self.subTest(bid=bid, key=key):

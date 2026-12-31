@@ -62,7 +62,7 @@ def check_entitlements(ent, identifier, team):
     require(ent.get("com.apple.developer.team-identifier") == team,
             f"Wrong entitlement team: {identifier}")
     require(ent.get("get-task-allow") is False, f"Not distribution entitlements: {identifier}")
-    expected_groups = [GROUP] if identifier in ("dev.zedlink.app", "dev.zedlink.app.share") else []
+    expected_groups = [GROUP] if identifier in ("dev.zedlink.app", "dev.zedlink.app.share", "dev.zedlink.app.activity") else []
     require(ent.get(GROUP_KEY, []) == expected_groups,
             f"App Group mismatch: {identifier}; expected {expected_groups}")
     if identifier == "dev.zedlink.app":
@@ -127,8 +127,8 @@ def preflight(repo, config, receipt):
     spec = yaml.safe_load((repo / "ios/project.yml").read_text())
     source = run(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
     require(not run(["git", "status", "--porcelain"], cwd=repo, text=True).strip(), "Commit the reviewed changes first")
-    require(receipt.get("conclusion") == "success" and receipt.get("passed_tests", 0) >= 111
-            and receipt.get("failed_tests") == 0, "Missing successful build-27 test evidence")
+    require(receipt.get("conclusion") == "success" and receipt.get("passed_tests", 0) >= 125
+            and receipt.get("failed_tests") == 0, "Missing successful build-28 test evidence")
     tested = receipt["source_commit"]
     require(len(tested) == 40 and all(c in "0123456789abcdef" for c in tested), "Invalid tested commit")
     require(not run(["git", "diff", tested, source, "--", *SOURCE_PATHS], cwd=repo),

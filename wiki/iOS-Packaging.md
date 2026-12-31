@@ -1,6 +1,6 @@
 # iOS distribution packaging
 
-[Build 27 status](iOS-Release-1.0.26.md) records the current evidence and blockers.
+[Build 27](iOS-Release-1.0.26.md) was the previous internal release.
 `tools/package_ios_release.py` is the local four-product packaging entry point.
 It needs installed Xcode, iPhoneOS/watchOS SDKs, XcodeGen, Python 3.12+ and PyYAML.
 It never downloads toolchains or dispatches hosted builds.
@@ -20,12 +20,12 @@ outside the checkout. The private JSON configuration has:
 
 The four IDs are `dev.zedlink.app`, `dev.zedlink.app.activity`,
 `dev.zedlink.app.share` and `dev.zedlink.app.watchkitapp`.
-Both phone and Share profiles must grant `group.dev.zedlink.app`. The phone
+For build 28, the phone, Share and Activity profiles must grant `group.dev.zedlink.app`. The phone
 also needs production APNs; the companions do not request APNs.
 
 The local test receipt contains `source_commit`, `conclusion`, `passed_tests`,
-`failed_tests`, the run/evidence URL and explicit test selection. For build 27,
-the recorded threshold is 111 passing selected tests with zero failures.
+`failed_tests`, the run/evidence URL and explicit test selection. For build 28,
+the recorded threshold is 125 passing selected tests with zero failures.
 The release operator must verify the receipt against the original logs. It is
 a local evidence record, not a cryptographic attestation. Any iOS source, project,
 companion-checker or workflow difference from that commit blocks preparation.
